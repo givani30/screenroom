@@ -23,6 +23,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import androidx.compose.foundation.*
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.*
@@ -38,7 +40,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.semantics.contentDescription
@@ -81,6 +83,42 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+private val canvasColor = Color(0xff0a0d13)
+private val surfaceColor = Color(0xff181d26)
+private val primaryText = Color(0xfff1f0ee)
+private val secondaryText = Color(0xffaeb5c0)
+private val focusColor = Color(0xffe6ebf4)
+private val cardShape = RoundedCornerShape(9.dp)
+private val controlShape = RoundedCornerShape(50)
+private val shelfGutter = 36.dp
+private const val focusDuration = 190
+private const val previewDuration = 230
+private const val immersiveBackdropHeight = .79f
+private const val reducedBackdropHeight = .49f
+
+@Composable
+private fun Modifier.tvFocus(focused: Boolean, shape: RoundedCornerShape = cardShape,
+    highlighted: Boolean = false): Modifier {
+    val progress by animateFloatAsState(if (focused) 1f else 0f,
+        tween(focusDuration, easing = FastOutSlowInEasing), label = "Focus")
+    val outlineAlpha = if (highlighted) .6f else progress * .84f
+    return zIndex(if (focused) 1f else 0f)
+        .graphicsLayer {
+            scaleX = 1f + progress * .026f
+            scaleY = scaleX
+        }
+        .shadow(8.dp * progress, shape, clip = false,
+            ambientColor = focusColor.copy(alpha = .45f), spotColor = focusColor.copy(alpha = .34f))
+        .clip(shape)
+        .border(1.dp, focusColor.copy(alpha = outlineAlpha), shape)
+        .drawWithContent {
+            drawContent()
+            if (progress > 0f) {
+                drawRect(Brush.verticalGradient(listOf(Color.White.copy(alpha = .08f * progress), Color.Transparent)))
+            }
+        }
+}
+
 private val displayFont = FontFamily(Font(R.font.instrument_serif))
 @OptIn(androidx.compose.ui.text.ExperimentalTextApi::class)
 private val interfaceFont = FontFamily(
@@ -119,11 +157,28 @@ open class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             val base = remember { Typography() }
-            MaterialTheme(typography = base.copy(
-                bodyLarge = base.bodyLarge.copy(fontFamily = interfaceFont),
-                bodyMedium = base.bodyMedium.copy(fontFamily = interfaceFont),
-                labelLarge = base.labelLarge.copy(fontFamily = interfaceFont)
-            )) { Screen() }
+            val systemDensity = LocalDensity.current
+            var compactUi by remember { mutableStateOf(store.getBoolean("compactUi", false)) }
+            BoxWithConstraints(Modifier.fillMaxSize()) {
+                // Keep TV proportions when the system density is unusually high.
+                val standardDensity = minOf(systemDensity.density, constraints.maxWidth / 960f)
+                val launcherDensity = Density(
+                    density = standardDensity * if (compactUi) .9f else 1f,
+                    fontScale = systemDensity.fontScale
+                )
+                CompositionLocalProvider(LocalDensity provides launcherDensity) {
+                    MaterialTheme(typography = base.copy(
+                        bodyLarge = base.bodyLarge.copy(fontFamily = interfaceFont),
+                        bodyMedium = base.bodyMedium.copy(fontFamily = interfaceFont),
+                        labelLarge = base.labelLarge.copy(fontFamily = interfaceFont)
+                    )) {
+                        Screen(compactUi) {
+                            compactUi = !compactUi
+                            store.edit().putBoolean("compactUi", compactUi).apply()
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -161,17 +216,17 @@ open class MainActivity : ComponentActivity() {
     private fun notice(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
 
     @Composable
-    private fun Screen() {
+    private fun Screen(compactUi: Boolean, toggleUiScale: () -> Unit) {
         var pins by remember { mutableStateOf(store.getString("pins", null)?.split(',') ?: defaults) }
-        var recent by remember { mutableStateOf(store.getString("recent", "")!!.split(',')) }
+        var favoritesEditorParent by remember { mutableStateOf("Settings") }
         var panel by remember { mutableStateOf("") }
         var appOptionsParent by remember { mutableStateOf("") }
         var drawerApp by remember { mutableStateOf<String?>(null) }
         var selected by remember { mutableStateOf<TvApp?>(null) }
         var moving by remember { mutableStateOf<List<String>?>(null) }
-        val defaultRows = listOf("Continue Watching", "Recommendations", "Recently used", "More apps")
-        var rowOrder by remember { mutableStateOf(store.getString("rowOrder", null)?.split('|') ?: defaultRows) }
-        var hiddenRows by remember { mutableStateOf(store.getStringSet("hiddenRows", emptySet()).orEmpty()) }
+        val defaultRows = listOf("Continue Watching", "Recommendations")
+        var rowOrder by remember { mutableStateOf(store.getString("rowOrder", null)?.split('|')?.filter { it in defaultRows } ?: defaultRows) }
+        var hiddenRows by remember { mutableStateOf(store.getStringSet("hiddenRows", emptySet()).orEmpty().intersect(defaultRows.toSet())) }
         var clock24 by remember { mutableStateOf(store.getBoolean("clock24", true)) }
         var glow by remember { mutableStateOf(store.getBoolean("glow", true)) }
         var manual by remember { mutableIntStateOf(0) }
@@ -208,16 +263,16 @@ open class MainActivity : ComponentActivity() {
         val scene = remember { mutableStateOf(HeroScene()) }
         val config = LocalConfiguration.current
         val aspect = config.screenWidthDp.toFloat() / config.screenHeightDp.coerceAtLeast(1)
-        val backdropHeight = if (glow) .67f else .41f
-        val bg = Color(0xff101214)
+        val backdropHeight = if (glow) immersiveBackdropHeight else reducedBackdropHeight
+        val bg = canvasColor
         LaunchedEffect(cards, glow, aspect) {
             snapshotFlow { previewTarget.value }.collectLatest { id ->
                 val card = cards.find { it.id == id } ?: cards.firstOrNull()
-                if (card != null && card.id == id) delay(180)
+                if (card != null && card.id == id) delay(150)
                 scene.value = loadHero(card, glow, aspect, bg)
             }
         }
-        val cream = Color(0xffffdb99)
+        val cream = secondaryText
         var clock by remember { mutableStateOf("") }
         val pinnedOrder = moving ?: pins
 
@@ -226,27 +281,24 @@ open class MainActivity : ComponentActivity() {
             store.edit().putString("pins", value.joinToString(",")).apply()
         }
 
-        fun rememberApp(id: String) {
-            recent = (listOf(id) + recent.filter { it.isNotBlank() && it != id }).take(3)
-            store.edit().putString("recent", recent.joinToString(",")).apply()
-        }
-
         fun launch(id: String, card: MediaCard? = null) {
             val app = apps.find { it.id == id }
-            if (card?.link != null && card.launchIntent()?.let { openInAppTask(it) } == true) {
-                rememberApp(id)
-            } else if (card?.link != null && app != null) {
-                panel = "Open app"
-                selected = app
-            } else if (app != null && openInAppTask(app.intent, launcherEntry = true)) {
-                rememberApp(id)
-            } else notice("App unavailable")
+            if (card?.link != null) {
+                if (card.launchIntent()?.let { openInAppTask(it) } == true) return
+                if (app != null) {
+                    panel = "Open app"
+                    selected = app
+                    return
+                }
+            } else if (app != null && openInAppTask(app.intent, launcherEntry = true)) return
+            notice("App unavailable")
         }
 
         fun closePanel() {
             moving = null
             panel = when (panel) {
-                "Home rows", "Sources", "Edit favorites", "Home button" -> "Settings"
+                "Home rows", "Sources", "Home button" -> "Settings"
+                "Edit favorites" -> favoritesEditorParent
                 "Move favorite" -> "App options"
                 "App options" -> appOptionsParent
                 else -> ""
@@ -316,33 +368,40 @@ open class MainActivity : ComponentActivity() {
         }
         Box(Modifier.fillMaxSize().background(bg)) {
             if (panel.isEmpty()) {
-                HeroBackdrop(scene, backdropHeight, bg, Modifier.matchParentSize())
+                HeroBackdrop(scene, if (scene.value.card == null) .38f else backdropHeight, bg, Modifier.matchParentSize())
                 Column(Modifier.fillMaxSize()) {
-                    BoxWithConstraints(Modifier.fillMaxWidth().weight(.41f)) {
+                    BoxWithConstraints(Modifier.fillMaxWidth().weight(if (scene.value.card == null) .27f else .43f)) {
                         val compactHero = maxHeight < 235.dp
+                        val tightHero = maxHeight < 150.dp
                         Box(Modifier.fillMaxSize()) {
-                            Column(Modifier.fillMaxSize().padding(start = 36.dp, end = 36.dp, top = 12.dp, bottom = 19.dp)) {
+                            Column(Modifier.fillMaxSize().padding(start = shelfGutter, end = shelfGutter, top = 12.dp, bottom = if (tightHero) 8.dp else 19.dp)) {
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                                        Text("Screenroom", color = Color(0xfffaf5e9), fontSize = 22.sp,
+                                        Text("Screenroom", color = primaryText, fontSize = 22.sp,
                                             fontWeight = FontWeight.Bold, letterSpacing = (-.65).sp)
                                         Text(".", color = cream, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                                     }
-                                    val all = homeControlFocus.getOrPut("all") { FocusRequester() }
-                                    ToolbarIcon("All apps", if (favorites.isEmpty()) first else all, grid = true) { origin = if (favorites.isEmpty()) first else all; panel = "All apps" }
-                                    val settings = homeControlFocus.getOrPut("settings") { FocusRequester() }
-                                    ToolbarIcon("Settings", settings) { origin = settings; panel = "Settings" }
+                                    Row(Modifier.background(Color(0x99141923), RoundedCornerShape(50))
+                                        .padding(4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        val all = homeControlFocus.getOrPut("all") { FocusRequester() }
+                                        ToolbarButton("All apps", all, first) { origin = all; panel = "All apps" }
+                                        val settings = homeControlFocus.getOrPut("settings") { FocusRequester() }
+                                        ToolbarButton("Settings", settings, first) { origin = settings; panel = "Settings" }
+                                    }
                                     Text(clock, Modifier.padding(start = 9.dp), color = Color(0xfff0e9de), fontSize = 14.sp, fontWeight = FontWeight.Medium)
                                 }
                                 Spacer(Modifier.weight(1f))
-                                HeroCopy(scene, cream, compactHero)
+                                Crossfade(scene.value.card, animationSpec = tween(focusDuration), label = "Preview text") { card ->
+                                    Column { HeroCopy(card, cream, compactHero, tightHero) }
+                                }
                             }
                         }
                     }
 
                     CompositionLocalProvider(LocalBringIntoViewSpec provides shelfFocus) {
                     LazyColumn(
-                        Modifier.fillMaxWidth().weight(.59f).drawWithContent {
+                        Modifier.fillMaxWidth().weight(if (scene.value.card == null) .73f else .57f).drawWithContent {
                             drawContent()
                             if (!glow && scroll.canScrollBackward) {
                                 drawRect(Brush.verticalGradient(
@@ -361,7 +420,7 @@ open class MainActivity : ComponentActivity() {
                                 items(values, key = { it.id }) { app ->
                                     val focus = if (initial && app == values.first()) first else
                                         homeControlFocus.getOrPut("$title:${app.id}") { FocusRequester() }
-                                    AppTile(app, focus, onLongPress = {
+                                    AppTile(app, focus, modifier = Modifier.width(126.dp), showLabel = false, onLongPress = {
                                         origin = focus
                                         selected = app
                                         appOptionsParent = ""
@@ -375,12 +434,22 @@ open class MainActivity : ComponentActivity() {
                     fun mediaRow(title: String, values: List<MediaCard>) {
                         if (values.isEmpty()) return
                         item(title) {
-                            Rail(title, horizontalFocus, shelfReset) {
+                            val label = when (title) {
+                                "Stremio · Continue Watching" -> "Continue Watching"
+                                "SmartTube · Recommended" -> "Recommended"
+                                else -> title
+                            }
+                            val provider = when (title) {
+                                "Stremio · Continue Watching" -> "Stremio"
+                                "SmartTube · Recommended" -> "SmartTube"
+                                else -> null
+                            }
+                            Rail(label, horizontalFocus, shelfReset, provider) {
                                 items(values, key = { it.id }) { card ->
                                     val focus = homeControlFocus.getOrPut(card.id) { FocusRequester() }
                                     val source = card.source.substringBefore(" · ")
-                                    Tile(card.title, focus, 212.dp, artwork = card.artwork, progress = card.progress,
-                                        subtitle = if (title == "Continue Watching") source else null,
+                                    MediaTile(card, focus,
+                                        source = if (title == "Continue Watching") source else null,
                                         onFocus = { previewTarget.value = card.id }) {
                                         origin = focus
                                         launch(card.packageId, card)
@@ -390,15 +459,21 @@ open class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    appRow("Favorites", favorites, true)
+                    if (favorites.isEmpty()) {
+                        item("Choose favorites") {
+                            Box(Modifier.padding(horizontal = shelfGutter, vertical = 10.dp)) {
+                                Tile("Choose favorites", first) {
+                                    origin = first
+                                    favoritesEditorParent = ""
+                                    panel = "Edit favorites"
+                                }
+                            }
+                        }
+                    } else appRow("Favorites", favorites, true)
                     rowOrder.filterNot(hiddenRows::contains).forEach { row ->
                         when (row) {
                             "Continue Watching" -> watchRows.forEach { (title, values) -> mediaRow(title, values) }
                             "Recommendations" -> mediaRow("SmartTube · Recommended", recommended)
-                            "Recently used" -> appRow(row, recent.mapNotNull { id -> apps.find { it.id == id } })
-                            "More apps" -> appRow(row, apps.filter {
-                                it.id in listOf("com.spotify.tv.android", "com.google.android.youtube.tv") && it.id !in pins
-                            })
                         }
                     }
                     }
@@ -406,12 +481,12 @@ open class MainActivity : ComponentActivity() {
                 }
             } else if (panel == "All apps") {
                 Column(Modifier.fillMaxSize().background(
-                    Brush.verticalGradient(listOf(Color(0xff25232a), bg), endY = 420f)
-                ).padding(horizontal = 36.dp)) {
+                    Brush.verticalGradient(listOf(Color(0xff1a2030), bg), endY = 420f)
+                ).padding(horizontal = shelfGutter)) {
                     Row(Modifier.fillMaxWidth().padding(top = 20.dp, bottom = 12.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                         Tile("‹  Home", modalFirst) { closePanel() }
-                        Text("All apps", color = Color(0xfffaf5e9), fontSize = 32.sp, fontFamily = displayFont)
+                        Text("All apps", color = primaryText, fontSize = 32.sp, fontFamily = displayFont)
                     }
                     LazyVerticalGrid(
                         columns = GridCells.Adaptive(136.dp), state = drawerScroll,
@@ -421,32 +496,28 @@ open class MainActivity : ComponentActivity() {
                     ) {
                         items(apps, key = { it.id }) { app ->
                             val focus = homeControlFocus.getOrPut("drawer:${app.id}") { FocusRequester() }
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                AppTile(app, focus, onLongPress = {
-                                    drawerApp = app.id
-                                    selected = app
-                                    appOptionsParent = "All apps"
-                                    panel = "App options"
-                                }, onFocus = { drawerApp = app.id }, modifier = Modifier.fillMaxWidth()) { launch(app.id) }
-                                Text(app.label, Modifier.padding(top = 7.dp), color = Color(0xffddd6cd), fontSize = 12.sp,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
+                            AppTile(app, focus, onLongPress = {
+                                drawerApp = app.id
+                                selected = app
+                                appOptionsParent = "All apps"
+                                panel = "App options"
+                            }, onFocus = { drawerApp = app.id }, modifier = Modifier.fillMaxWidth()) { launch(app.id) }
                         }
                     }
                 }
             } else {
                 Column(Modifier.fillMaxSize().background(
-                    Brush.verticalGradient(listOf(Color(0xff25232a), bg), endY = 420f)
-                ).verticalScroll(rememberScrollState()).padding(horizontal = 36.dp, vertical = 20.dp),
+                    Brush.verticalGradient(listOf(Color(0xff1a2030), bg), endY = 420f)
+                ).verticalScroll(rememberScrollState()).padding(horizontal = shelfGutter, vertical = 20.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                         Tile("‹  Back", modalFirst) { closePanel() }
-                        Text(panel, color = Color(0xfffaf5e9), fontSize = 32.sp, fontFamily = displayFont)
+                        Text(panel, color = primaryText, fontSize = 32.sp, fontFamily = displayFont)
                     }
                     when (panel) {
                         "Edit favorites" -> apps.forEach { app ->
-                            Tile(if (app.id in pins) app.label + " · Pinned" else app.label) {
+                            Setting(app.label, if (app.id in pins) "Pinned" else "Available to pin") {
                                 selected = app
                                 appOptionsParent = "Edit favorites"
                                 panel = "App options"
@@ -458,7 +529,7 @@ open class MainActivity : ComponentActivity() {
                                 Row(verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                                     AppTile(app)
-                                    Text(app.label, color = Color(0xfffaf5e9), fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(app.label, color = primaryText, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
                                 }
                                 if (app.id in pins) {
                                     Setting("Move favorite", "Change its position on Home") {
@@ -547,14 +618,9 @@ open class MainActivity : ComponentActivity() {
                             Row(Modifier.fillMaxWidth().padding(top = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                                 SettingsGroup("Home", Modifier.weight(1f)) {
-                                    Setting("Edit favorites", "Pin, remove, or reorder apps") { panel = "Edit favorites" }
+                                    Setting("Edit favorites", "Pin, remove, or reorder apps") { favoritesEditorParent = "Settings"; panel = "Edit favorites" }
                                     Setting("Home rows", "Choose and reorder your shelves") { panel = "Home rows" }
                                     Setting("Sources", "TV channels and Jellyfin") { panel = "Sources" }
-                                    Setting("Clear recents", "Reset the recently used shelf") {
-                                        recent = emptyList()
-                                        store.edit().remove("recent").apply()
-                                        notice("Recents cleared")
-                                    }
                                 }
                                 SettingsGroup("System and appearance", Modifier.weight(1f)) {
                                     Setting("Home button", "Set up Screenroom for your remote") { panel = "Home button" }
@@ -562,6 +628,7 @@ open class MainActivity : ComponentActivity() {
                                         clock24 = !clock24
                                         store.edit().putBoolean("clock24", clock24).apply()
                                     }
+                                    Setting("UI scale", if (compactUi) "Compact" else "Standard", toggleUiScale)
                                     Setting("Ambient glow", if (glow) "On" else "Off") {
                                         glow = !glow
                                         store.edit().putBoolean("glow", glow).apply()
@@ -616,7 +683,7 @@ open class MainActivity : ComponentActivity() {
     @Composable
     private fun SettingsGroup(title: String, modifier: Modifier, content: @Composable ColumnScope.() -> Unit) {
         Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(title, Modifier.padding(start = 4.dp, bottom = 3.dp), color = Color(0xffffdb99),
+            Text(title, Modifier.padding(start = 4.dp, bottom = 3.dp), color = secondaryText,
                 fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
             content()
         }
@@ -625,97 +692,63 @@ open class MainActivity : ComponentActivity() {
     @Composable
     private fun Setting(title: String, subtitle: String, action: () -> Unit) {
         var focused by remember { mutableStateOf(false) }
-        val shape = RoundedCornerShape(10.dp)
-        Row(Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }.clip(shape)
-            .background(if (focused) Color(0xff41382e) else Color(0xff212328))
-            .border(if (focused) 2.dp else 1.dp, if (focused) Color(0xffffdb99) else Color(0x30ffffff), shape)
+        Row(Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }
+            .tvFocus(focused).background(surfaceColor)
             .clickable(onClick = action).padding(horizontal = 15.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(title, color = Color(0xfffaf5e9), fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                Text(subtitle, color = Color(0xffd1c9bd), fontSize = 12.sp)
+                Text(title, color = primaryText, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text(subtitle, color = secondaryText, fontSize = 12.sp)
             }
-            Text("›", Modifier.padding(start = 10.dp), color = Color(0xffffdb99), fontSize = 20.sp)
+            Text("›", Modifier.padding(start = 10.dp), color = secondaryText, fontSize = 20.sp)
         }
     }
 
     @Composable
-    private fun ToolbarIcon(label: String, focus: FocusRequester, grid: Boolean = false, action: () -> Unit) {
+    private fun ToolbarButton(label: String, focus: FocusRequester, shelf: FocusRequester, action: () -> Unit) {
         var focused by remember { mutableStateOf(false) }
-        val shape = RoundedCornerShape(50)
-        val ink = if (focused) Color(0xff171510) else Color(0xfff8f1e6)
-        Box(Modifier.size(38.dp).focusRequester(focus).onFocusChanged { focused = it.isFocused }
-            .semantics { contentDescription = label }.clip(shape)
-            .background(if (focused) Color(0xffffde9e) else Color(0x79202226))
-            .border(1.dp, Color(0x55ffffff), shape).clickable(onClick = action),
-            contentAlignment = Alignment.Center) {
-            Canvas(Modifier.size(17.dp)) {
-                if (grid) {
-                    val cell = size.width * .35f
-                    for (x in listOf(0f, size.width - cell)) for (y in listOf(0f, size.height - cell)) {
-                        drawRoundRect(ink, Offset(x, y), Size(cell, cell), CornerRadius(1.dp.toPx()))
-                    }
-                } else {
-                    val stroke = 1.6.dp.toPx()
-                    drawCircle(ink, size.minDimension * .31f, style = androidx.compose.ui.graphics.drawscope.Stroke(stroke))
-                    drawCircle(ink, size.minDimension * .11f)
-                    for (tooth in 0 until 8) {
-                        val angle = tooth * kotlin.math.PI / 4
-                        val direction = Offset(kotlin.math.cos(angle).toFloat(), kotlin.math.sin(angle).toFloat())
-                        drawLine(ink, center + direction * (size.minDimension * .32f),
-                            center + direction * (size.minDimension * .48f), stroke, StrokeCap.Round)
-                    }
-                }
-            }
+        Box(Modifier.height(36.dp).focusRequester(focus).focusProperties { down = shelf }
+            .onFocusChanged { focused = it.isFocused }.tvFocus(focused, controlShape)
+            .clickable(onClick = action).padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
+            Text(label, color = primaryText,
+                fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
         }
     }
 
     @Composable
     private fun AppTile(app: TvApp, focus: FocusRequester? = null, onLongPress: (() -> Unit)? = null,
-        onFocus: () -> Unit = {}, modifier: Modifier = Modifier.width(136.dp), highlighted: Boolean = false,
-        action: (() -> Unit)? = null) {
+        onFocus: () -> Unit = {}, modifier: Modifier = Modifier.width(154.dp), highlighted: Boolean = false,
+        showLabel: Boolean = true, action: (() -> Unit)? = null) {
         var focused by remember { mutableStateOf(false) }
-        val emphasis = focused || highlighted
-        val scale by animateFloatAsState(if (focused) 1.045f else 1f, tween(115), label = "App focus")
-        val accent = when (app.id) {
-            "org.smarttube.stable", "org.smarttube.beta" -> Color(0xfffa6664)
-            "com.netflix.ninja" -> Color(0xffd6263b)
-            "com.crunchyroll.crunchyroid" -> Color(0xfff48737)
-            "org.jellyfin.androidtv" -> Color(0xffa387f3)
-            "com.stremio.one" -> Color(0xff8974ed)
-            "com.amazon.amazonvideo.livingroom" -> Color(0xff56b6ef)
-            "com.spotify.tv.android" -> Color(0xff56d391)
-            "com.google.android.youtube.tv" -> Color(0xfff44951)
-            else -> Color(0xffb4c1cc)
+        val banner = remember(app.id, app.intent.component) {
+            app.intent.component?.let { component ->
+                runCatching { packageManager.getActivityBanner(component) }.getOrNull()
+            } ?: runCatching { packageManager.getApplicationBanner(app.id) }.getOrNull()
         }
-        val drawable = remember(app.id) {
+        val icon = if (banner == null) remember(app.id) {
             icons.getOrPut(app.id) {
                 runCatching { packageManager.getApplicationIcon(app.id) }.getOrNull()
             }
-        }
-        val shape = RoundedCornerShape(11.dp)
-        val surface = Color(0xff181a20)
-        val artworkGradient = remember(accent, emphasis) {
-            Brush.linearGradient(listOf(
-                lerp(surface, accent, if (emphasis) .37f else .24f),
-                lerp(surface, accent, .09f),
-                Color(0xff13161a)
-            ))
-        }
-        val shapeModifier = modifier.height(68.dp).zIndex(if (focused) 1f else 0f)
-            .graphicsLayer { scaleX = scale; scaleY = scale }
-            .clip(shape).background(artworkGradient)
-            .border(if (emphasis) 2.dp else 1.dp, if (emphasis) Color(0xffffe0a4) else Color(0x40ffffff), shape)
+        } else null
+        val tile = modifier.aspectRatio(16f / 9f)
+            .tvFocus(focused, highlighted = highlighted).background(surfaceColor)
         val interaction = if (focus != null && action != null) {
             Modifier.focusRequester(focus).onFocusChanged { focused = it.isFocused; if (focused) onFocus() }
                 .semantics { contentDescription = app.label }
                 .combinedClickable(onClick = action, onLongClick = onLongPress)
         } else Modifier
-        Box(shapeModifier.then(interaction), contentAlignment = Alignment.Center) {
-            if (drawable != null) {
-                AsyncImage(drawable, null, Modifier.size(38.dp))
+        Box(tile.then(interaction), contentAlignment = Alignment.Center) {
+            if (banner != null) {
+                AsyncImage(banner, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
             } else {
-                Text(app.label, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(Modifier.padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    icon?.let { AsyncImage(it, null, Modifier.size(if (showLabel) 30.dp else 40.dp)) }
+                    if (showLabel || icon == null) {
+                        Text(app.label, color = primaryText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
             }
         }
     }
@@ -723,22 +756,29 @@ open class MainActivity : ComponentActivity() {
     @Composable
     private fun HeroBackdrop(scene: State<HeroScene>, heightFraction: Float, bg: Color, modifier: Modifier) {
         BoxWithConstraints(modifier) {
-            val backdrop = scene.value.backdrop
-            val art = Modifier.fillMaxWidth().height(maxHeight * heightFraction)
-            if (backdrop != null) {
-                Image(backdrop, null, art, contentScale = ContentScale.FillBounds)
-            } else {
-                Box(art.clipToBounds()) {
-                    Image(painterResource(R.drawable.backdrop), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                    Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(bg.copy(alpha = .65f), bg))))
-                }
+            val artwork = Modifier.fillMaxWidth().height(maxHeight * heightFraction)
+            Crossfade(scene.value.backdrop, modifier = artwork,
+                animationSpec = tween(previewDuration), label = "Preview artwork") { backdrop ->
+                BackdropLayer(backdrop, bg, Modifier.fillMaxSize())
             }
         }
     }
 
     @Composable
-    private fun HeroCopy(scene: State<HeroScene>, cream: Color, compactHero: Boolean) {
-        val current = scene.value.card ?: return
+    private fun BackdropLayer(backdrop: ImageBitmap?, bg: Color, modifier: Modifier) {
+        if (backdrop != null) {
+            Image(backdrop, null, modifier, contentScale = ContentScale.FillBounds)
+        } else {
+            Box(modifier.clipToBounds().background(bg)) {
+                Image(painterResource(R.drawable.backdrop), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(bg.copy(alpha = .65f), bg))))
+            }
+        }
+    }
+
+    @Composable
+    private fun HeroCopy(card: MediaCard?, cream: Color, compactHero: Boolean, tightHero: Boolean) {
+        val current = card ?: return
         val context = if (current.played != null || current.source.endsWith("Continue Watching")) {
             "Continue watching"
         } else "Recommended"
@@ -748,11 +788,11 @@ open class MainActivity : ComponentActivity() {
         val framedVideo = current.source.startsWith("SmartTube")
         val longTitle = title.length > if (framedVideo) 27 else 34
         Text(title, Modifier.fillMaxWidth(if (framedVideo) .51f else if (longTitle) .74f else .64f),
-            color = Color(0xfffaf5e9), fontSize = if (longTitle) 39.sp else if (compactHero) 49.sp else 55.sp,
-            fontFamily = displayFont, maxLines = if (longTitle) 2 else 1,
-            letterSpacing = (-1).sp, lineHeight = if (longTitle) 38.sp else 53.sp,
+            color = primaryText, fontSize = if (tightHero) 27.sp else if (longTitle) 39.sp else if (compactHero) 49.sp else 55.sp,
+            fontFamily = displayFont, maxLines = if (longTitle && !tightHero) 2 else 1,
+            letterSpacing = (-1).sp, lineHeight = if (tightHero) 28.sp else if (longTitle) 38.sp else 53.sp,
             overflow = TextOverflow.Ellipsis)
-        current.description?.takeIf { it.isNotBlank() }?.let {
+        current.description?.takeIf { !tightHero && it.isNotBlank() }?.let {
             Text(it, Modifier.fillMaxWidth(if (framedVideo) .49f else .58f).padding(top = 2.dp),
                 color = Color(0xffdedbd5), fontSize = 13.sp,
                 maxLines = if (compactHero || longTitle) 1 else 2,
@@ -800,7 +840,7 @@ open class MainActivity : ComponentActivity() {
         source: Bitmap, accent: Color, bg: Color, glow: Boolean, aspect: Float, textHeavy: Boolean
     ): Bitmap {
         val width = source.width.coerceIn(960, 1280)
-        val height = (width * (if (glow) .67f else .41f) / aspect.coerceAtLeast(1f)).toInt().coerceAtLeast(1)
+        val height = (width * (if (glow) immersiveBackdropHeight else reducedBackdropHeight) / aspect.coerceAtLeast(1f)).toInt().coerceAtLeast(1)
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = BitmapCanvas(bitmap)
         if (textHeavy) {
@@ -817,9 +857,9 @@ open class MainActivity : ComponentActivity() {
             floatArrayOf(0f, .42f, 1f), Shader.TileMode.CLAMP)
         canvas.drawPaint(paint)
         val tones = if (glow) intArrayOf(0xb0101214.toInt(), 0,
-            bg.copy(alpha = .37f).toArgb(), lerp(bg, accent, .23f).copy(alpha = .91f).toArgb(), bg.toArgb())
+            bg.copy(alpha = .34f).toArgb(), lerp(bg, accent, .13f).copy(alpha = .82f).toArgb(), bg.toArgb())
         else intArrayOf(0xb0101214.toInt(), 0, bg.toArgb())
-        val stops = if (glow) floatArrayOf(0f, .24f, .49f, .79f, 1f) else floatArrayOf(0f, .36f, 1f)
+        val stops = if (glow) floatArrayOf(0f, .24f, .47f, .76f, 1f) else floatArrayOf(0f, .36f, 1f)
         paint.shader = LinearGradient(0f, 0f, 0f, height.toFloat(), tones, stops, Shader.TileMode.CLAMP)
         canvas.drawPaint(paint)
         return bitmap
@@ -828,7 +868,7 @@ open class MainActivity : ComponentActivity() {
     private fun drawFramedVideo(canvas: BitmapCanvas, source: Bitmap, bg: Color, accent: Color, glow: Boolean) {
         val width = canvas.width.toFloat()
         val height = canvas.height.toFloat()
-        val headerHeight = if (glow) height * (.41f / .67f) else height
+        val headerHeight = if (glow) height * (.43f / immersiveBackdropHeight) else height
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         paint.shader = RadialGradient(width * .77f, headerHeight * .42f, width * .62f,
             intArrayOf(lerp(bg, accent, if (glow) .46f else .25f).toArgb(), bg.toArgb()),
@@ -872,52 +912,62 @@ open class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun Rail(label: String, horizontalFocus: BringIntoViewSpec, reset: Int, body: androidx.compose.foundation.lazy.LazyListScope.() -> Unit) {
-        Text(label, Modifier.padding(start = 34.dp, top = 13.dp, bottom = 4.dp), color = Color(0xfff5eee4),
-            fontSize = 18.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-.35).sp)
+    private fun Rail(label: String, horizontalFocus: BringIntoViewSpec, reset: Int, provider: String? = null,
+        body: androidx.compose.foundation.lazy.LazyListScope.() -> Unit) {
+        Row(Modifier.padding(start = shelfGutter, top = 14.dp, bottom = 3.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+            Text(label, color = primaryText, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            provider?.let { Text(it, color = secondaryText, fontSize = 11.sp) }
+        }
         CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalFocus) {
             key(reset) {
-                LazyRow(contentPadding = PaddingValues(horizontal = 34.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp), content = body)
+                LazyRow(contentPadding = PaddingValues(horizontal = shelfGutter, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp), content = body)
             }
         }
     }
 
     @Composable
-    private fun Tile(label: String, focus: FocusRequester = remember { FocusRequester() }, width: Dp = Dp.Unspecified,
-        artwork: String? = null, progress: Float? = null, subtitle: String? = null, onFocus: () -> Unit = {},
-        longAction: (() -> Unit)? = null, keyAction: (KeyEvent) -> Boolean = { false }, action: () -> Unit) {
+    private fun MediaTile(card: MediaCard, focus: FocusRequester, source: String?,
+        onFocus: () -> Unit, action: () -> Unit) {
         var focused by remember { mutableStateOf(false) }
-        val shape = RoundedCornerShape(if (width == Dp.Unspecified) 20.dp else 10.dp)
-        val color = if (focused) Color(0xffffdb99) else Color.White
-        Box(Modifier.then(if (width != Dp.Unspecified) Modifier.width(width) else Modifier)
-            .height(if (artwork != null || subtitle != null) 116.dp else 34.dp).focusRequester(focus)
-            .onFocusChanged { focused = it.isFocused; if (focused) onFocus() }
-            .onPreviewKeyEvent(keyAction)
-            .clip(shape)
-            .background(if (focused) Color(0xff41382c) else Color(0xff1b2022))
-            .border(if (focused) 2.dp else 1.dp, if (focused) Color(0xffffdb99) else Color(0x28ffffff), shape)
-            .combinedClickable(onClick = action, onLongClick = longAction)) {
-            if (artwork != null) {
-                Artwork(artwork, Modifier.fillMaxSize(), 360, 202)
-                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent,Color(0xf2080b11)))))
-            }
-            Row(Modifier.align(if (artwork == null && subtitle == null) Alignment.CenterStart else Alignment.BottomStart).padding(horizontal = 12.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                Column {
-                    Text(label, color = color, fontSize = 14.sp, maxLines = 1,
-                        fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
-                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                    if (subtitle != null) Text(subtitle, color = Color(0xffe3d8ca), fontSize = 11.sp, maxLines = 1,
-                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+        Box(Modifier.width(198.dp).aspectRatio(16f / 9f)
+            .focusRequester(focus).onFocusChanged { focused = it.isFocused; if (focused) onFocus() }
+            .tvFocus(focused).background(surfaceColor).clickable(onClick = action)) {
+            card.artwork?.let { Artwork(it, Modifier.fillMaxSize(), 400, 225) }
+            Box(Modifier.matchParentSize().background(Brush.verticalGradient(
+                .42f to Color.Transparent, 1f to Color(0xd8090c12))))
+            Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                MediaTitle(card.title)
+                source?.let { Text(it, color = secondaryText, fontSize = 10.sp, maxLines = 1) }
+                card.progress?.let { fraction ->
+                    Box(Modifier.padding(top = 3.dp).fillMaxWidth().height(2.dp)
+                        .clip(controlShape).background(Color(0x36ffffff))) {
+                        Box(Modifier.fillMaxWidth(fraction.coerceIn(0f, 1f)).fillMaxHeight()
+                            .background(Color(0xa8e6ebf4), controlShape))
+                    }
                 }
             }
-            progress?.let { fraction ->
-                Box(Modifier.align(Alignment.BottomCenter).padding(horizontal = 11.dp, vertical = 3.dp)
-                    .fillMaxWidth().height(2.dp).background(Color(0x44ffffff))) {
-                    Box(Modifier.fillMaxWidth(fraction.coerceIn(0f, 1f)).fillMaxHeight().background(Color(0xffffdb99)))
-                }
-            }
+        }
+    }
+
+    @Composable
+    private fun MediaTitle(title: String) {
+        Text(title, color = primaryText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+
+    @Composable
+    private fun Tile(label: String, focus: FocusRequester = remember { FocusRequester() },
+        keyAction: (KeyEvent) -> Boolean = { false }, action: () -> Unit) {
+        var focused by remember { mutableStateOf(false) }
+        Box(Modifier.heightIn(min = 40.dp).focusRequester(focus)
+            .onFocusChanged { focused = it.isFocused }.onPreviewKeyEvent(keyAction)
+            .tvFocus(focused).background(surfaceColor)
+            .clickable(onClick = action).padding(horizontal = 14.dp, vertical = 9.dp),
+            contentAlignment = Alignment.CenterStart) {
+            MediaTitle(label)
         }
     }
 }
