@@ -40,7 +40,9 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.semantics.contentDescription
@@ -90,6 +92,7 @@ private val secondaryText = Color(0xffaeb5c0)
 private val focusColor = Color(0xffe6ebf4)
 private val cardShape = RoundedCornerShape(9.dp)
 private val controlShape = RoundedCornerShape(50)
+private val mediaScrim = Brush.verticalGradient(.42f to Color.Transparent, 1f to Color(0xd8090c12))
 private val shelfGutter = 36.dp
 private const val focusDuration = 190
 private const val previewDuration = 230
@@ -99,22 +102,32 @@ private const val reducedBackdropHeight = .49f
 @Composable
 private fun Modifier.tvFocus(focused: Boolean, shape: RoundedCornerShape = cardShape,
     highlighted: Boolean = false): Modifier {
-    val progress by animateFloatAsState(if (focused) 1f else 0f,
+    val progress = animateFloatAsState(if (focused) 1f else 0f,
         tween(focusDuration, easing = FastOutSlowInEasing), label = "Focus")
-    val outlineAlpha = if (highlighted) .6f else progress * .84f
     return zIndex(if (focused) 1f else 0f)
         .graphicsLayer {
-            scaleX = 1f + progress * .026f
+            val fraction = progress.value
+            scaleX = 1f + fraction * .026f
             scaleY = scaleX
+            shadowElevation = 8.dp.toPx() * fraction
+            this.shape = shape
+            clip = true
+            ambientShadowColor = focusColor.copy(alpha = .45f)
+            spotShadowColor = focusColor.copy(alpha = .34f)
         }
-        .shadow(8.dp * progress, shape, clip = false,
-            ambientColor = focusColor.copy(alpha = .45f), spotColor = focusColor.copy(alpha = .34f))
-        .clip(shape)
-        .border(1.dp, focusColor.copy(alpha = outlineAlpha), shape)
-        .drawWithContent {
-            drawContent()
-            if (progress > 0f) {
-                drawRect(Brush.verticalGradient(listOf(Color.White.copy(alpha = .08f * progress), Color.Transparent)))
+        .drawWithCache {
+            val outline = shape.createOutline(size, layoutDirection, this)
+            val stroke = Stroke(width = 2.dp.toPx())
+            val illumination = Brush.verticalGradient(listOf(Color.White, Color.Transparent))
+            onDrawWithContent {
+                drawContent()
+                val fraction = progress.value
+                if (fraction > 0f) drawRect(illumination, alpha = .08f * fraction)
+                if (highlighted || fraction > 0f) {
+                    // The layer clips the outer half of the stroke, leaving a 1 dp ring.
+                    val alpha = if (highlighted) .6f else fraction * .84f
+                    drawOutline(outline, focusColor.copy(alpha = alpha), style = stroke)
+                }
             }
         }
 }
@@ -130,10 +143,14 @@ private val neutralAccent = Color(0xff687894)
 
 private data class HeroScene(
     val card: MediaCard? = null,
-    val backdrop: ImageBitmap? = null
+    val backdrop: ImageBitmap? = null,
+    val needsCatalogBackdrop: Boolean = false
 )
 
-private data class BackdropKey(val artwork: List<String>, val immersive: Boolean, val aspect: Float, val textHeavy: Boolean)
+private data class RenderedBackdrop(val image: ImageBitmap, val wide: Boolean)
+
+private data class BackdropKey(val artwork: List<String>, val immersive: Boolean, val aspect: Float,
+    val textHeavy: Boolean, val stremio: Boolean, val ambientFallback: Boolean)
 
 data class TvApp(val id: String, val label: String, val intent: Intent)
 class HomeActivity : MainActivity()
@@ -143,8 +160,8 @@ open class MainActivity : ComponentActivity() {
     private val store by lazy { getSharedPreferences("screenroom", MODE_PRIVATE) }
     private val feeds by lazy { Feeds(this) }
     private val artworkColors = LruCache<String, Color>(24)
-    private val backdrops = object : LruCache<BackdropKey, ImageBitmap>(6 * 1024 * 1024) {
-        override fun sizeOf(key: BackdropKey, value: ImageBitmap): Int = value.width * value.height * 4
+    private val backdrops = object : LruCache<BackdropKey, RenderedBackdrop>(16 * 1024 * 1024) {
+        override fun sizeOf(key: BackdropKey, value: RenderedBackdrop): Int = value.image.width * value.image.height * 4
     }
     private val icons = mutableMapOf<String, android.graphics.drawable.Drawable?>()
     private val defaults = listOf("org.smarttube.stable","com.netflix.ninja","com.crunchyroll.crunchyroid","org.jellyfin.androidtv","com.stremio.one","com.amazon.amazonvideo.livingroom")
@@ -265,11 +282,31 @@ open class MainActivity : ComponentActivity() {
         val aspect = config.screenWidthDp.toFloat() / config.screenHeightDp.coerceAtLeast(1)
         val backdropHeight = if (glow) immersiveBackdropHeight else reducedBackdropHeight
         val bg = canvasColor
+        val catalogScene = remember(cards, glow, aspect) { mutableStateOf<HeroScene?>(null) }
+        val displayScene = remember(catalogScene) {
+            derivedStateOf {
+                val publisherScene = scene.value
+                catalogScene.value?.takeIf { it.card == publisherScene.card } ?: publisherScene
+            }
+        }
         LaunchedEffect(cards, glow, aspect) {
             snapshotFlow { previewTarget.value }.collectLatest { id ->
                 val card = cards.find { it.id == id } ?: cards.firstOrNull()
                 if (card != null && card.id == id) delay(150)
                 scene.value = loadHero(card, glow, aspect, bg)
+            }
+        }
+        if (BuildConfig.TMDB_ACCESS_TOKEN.isNotEmpty()) {
+            LaunchedEffect(catalogScene) {
+                snapshotFlow {
+                    scene.value.takeIf { it.needsCatalogBackdrop &&
+                        (previewTarget.value == null || it.card?.id == previewTarget.value) }?.card
+                }.collectLatest { card ->
+                    if (card == null) return@collectLatest
+                    val artwork = feeds.findTmdbBackdrop(card.artworkTitle) ?: return@collectLatest
+                    loadHero(card, glow, aspect, bg, catalogArtwork = artwork)
+                        .takeIf { it.backdrop != null }?.let { catalogScene.value = it }
+                }
             }
         }
         val cream = secondaryText
@@ -297,7 +334,7 @@ open class MainActivity : ComponentActivity() {
         fun closePanel() {
             moving = null
             panel = when (panel) {
-                "Home rows", "Sources", "Home button" -> "Settings"
+                "Home rows", "Sources", "Credits", "Home button" -> "Settings"
                 "Edit favorites" -> favoritesEditorParent
                 "Move favorite" -> "App options"
                 "App options" -> appOptionsParent
@@ -368,9 +405,9 @@ open class MainActivity : ComponentActivity() {
         }
         Box(Modifier.fillMaxSize().background(bg)) {
             if (panel.isEmpty()) {
-                HeroBackdrop(scene, if (scene.value.card == null) .38f else backdropHeight, bg, Modifier.matchParentSize())
+                HeroBackdrop(displayScene, if (displayScene.value.card == null) .38f else backdropHeight, bg, Modifier.matchParentSize())
                 Column(Modifier.fillMaxSize()) {
-                    BoxWithConstraints(Modifier.fillMaxWidth().weight(if (scene.value.card == null) .27f else .43f)) {
+                    BoxWithConstraints(Modifier.fillMaxWidth().weight(if (displayScene.value.card == null) .27f else .43f)) {
                         val compactHero = maxHeight < 235.dp
                         val tightHero = maxHeight < 150.dp
                         Box(Modifier.fillMaxSize()) {
@@ -392,8 +429,8 @@ open class MainActivity : ComponentActivity() {
                                     Text(clock, Modifier.padding(start = 9.dp), color = Color(0xfff0e9de), fontSize = 14.sp, fontWeight = FontWeight.Medium)
                                 }
                                 Spacer(Modifier.weight(1f))
-                                Crossfade(scene.value.card, animationSpec = tween(focusDuration), label = "Preview text") { card ->
-                                    Column { HeroCopy(card, cream, compactHero, tightHero) }
+                                Crossfade(displayScene.value.card, animationSpec = tween(focusDuration), label = "Preview text") { card ->
+                                    Column { HeroCopy(card, compactHero, tightHero) }
                                 }
                             }
                         }
@@ -401,7 +438,7 @@ open class MainActivity : ComponentActivity() {
 
                     CompositionLocalProvider(LocalBringIntoViewSpec provides shelfFocus) {
                     LazyColumn(
-                        Modifier.fillMaxWidth().weight(if (scene.value.card == null) .73f else .57f).drawWithContent {
+                        Modifier.fillMaxWidth().weight(if (displayScene.value.card == null) .73f else .57f).drawWithContent {
                             drawContent()
                             if (!glow && scroll.canScrollBackward) {
                                 drawRect(Brush.verticalGradient(
@@ -608,6 +645,7 @@ open class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
+                        "Credits" -> ArtworkCredits()
                         "Sources" -> {
                             Text(status, color = Color.White)
                             Tile("Allow TV listings") { listingsPermission.launch("android.permission.READ_TV_LISTINGS") }
@@ -621,6 +659,9 @@ open class MainActivity : ComponentActivity() {
                                     Setting("Edit favorites", "Pin, remove, or reorder apps") { favoritesEditorParent = "Settings"; panel = "Edit favorites" }
                                     Setting("Home rows", "Choose and reorder your shelves") { panel = "Home rows" }
                                     Setting("Sources", "TV channels and Jellyfin") { panel = "Sources" }
+                                    if (BuildConfig.TMDB_ACCESS_TOKEN.isNotEmpty()) {
+                                        Setting("Credits", "Artwork from TMDB") { panel = "Credits" }
+                                    }
                                 }
                                 SettingsGroup("System and appearance", Modifier.weight(1f)) {
                                     Setting("Home button", "Set up Screenroom for your remote") { panel = "Home button" }
@@ -777,74 +818,81 @@ open class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun HeroCopy(card: MediaCard?, cream: Color, compactHero: Boolean, tightHero: Boolean) {
-        val current = card ?: return
-        val context = if (current.played != null || current.source.endsWith("Continue Watching")) {
-            "Continue watching"
-        } else "Recommended"
-        Text(current.source.substringBefore(" · ") + "  ·  " + context,
-            color = cream, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-        val title = current.title
-        val framedVideo = current.source.startsWith("SmartTube")
-        val longTitle = title.length > if (framedVideo) 27 else 34
-        Text(title, Modifier.fillMaxWidth(if (framedVideo) .51f else if (longTitle) .74f else .64f),
-            color = primaryText, fontSize = if (tightHero) 27.sp else if (longTitle) 39.sp else if (compactHero) 49.sp else 55.sp,
-            fontFamily = displayFont, maxLines = if (longTitle && !tightHero) 2 else 1,
-            letterSpacing = (-1).sp, lineHeight = if (tightHero) 28.sp else if (longTitle) 38.sp else 53.sp,
-            overflow = TextOverflow.Ellipsis)
-        current.description?.takeIf { !tightHero && it.isNotBlank() }?.let {
-            Text(it, Modifier.fillMaxWidth(if (framedVideo) .49f else .58f).padding(top = 2.dp),
-                color = Color(0xffdedbd5), fontSize = 13.sp,
-                maxLines = if (compactHero || longTitle) 1 else 2,
-                overflow = TextOverflow.Ellipsis)
-        }
+    private fun HeroCopy(card: MediaCard?, compactHero: Boolean, tightHero: Boolean) {
+        val title = card?.title ?: return
+        val fontSize = if (tightHero) 27.sp else if (compactHero) 36.sp else 44.sp
+        Text(title, Modifier.fillMaxWidth(.50f),
+            color = primaryText, fontSize = fontSize, fontFamily = displayFont,
+            maxLines = if (tightHero) 1 else 2, letterSpacing = (-.6).sp,
+            lineHeight = fontSize, overflow = TextOverflow.Ellipsis)
     }
 
-    private suspend fun loadHero(card: MediaCard?, glow: Boolean, aspect: Float, bg: Color): HeroScene {
+    private fun MediaCard.usesCatalogArtwork() = played != null || source.endsWith("Continue Watching")
+
+    private suspend fun loadHero(card: MediaCard?, glow: Boolean, aspect: Float, bg: Color,
+        catalogArtwork: String? = null): HeroScene {
         if (card == null) return HeroScene()
-        val alternatives = card.heroArtwork.filter { it != card.artwork }.take(2)
-        val candidates = alternatives + listOfNotNull(card.artwork)
+        val candidates = if (catalogArtwork != null) listOf(catalogArtwork)
+            else (card.heroArtwork.take(2) + listOfNotNull(card.artwork)).distinct()
+        val alternatives = candidates.filter { it != card.artwork }
         val textHeavy = card.source.startsWith("SmartTube")
-        val key = BackdropKey(candidates, glow, aspect, textHeavy)
+        val stremio = card.packageId == "com.stremio.one"
+        val ambientFallback = card.usesCatalogArtwork() && !stremio && catalogArtwork == null
+        val key = BackdropKey(candidates, glow, aspect, textHeavy, stremio, ambientFallback)
         backdrops.get(key)?.let { cached ->
-            android.util.Log.d("ScreenroomArtwork", "${card.packageId} backdrop ${cached.width}x${cached.height} · cache hit")
-            return HeroScene(card, cached)
+            return HeroScene(card, cached.image, catalogArtwork == null && card.usesCatalogArtwork() && !cached.wide)
         }
-        val loaded = candidates.firstNotNullOfOrNull { uri ->
+        var fallback: Pair<String, Bitmap>? = null
+        var fullBleed: Pair<String, Bitmap>? = null
+        for (uri in candidates) {
             val request = ImageRequest.Builder(this).data(uri)
                 .size(1280, 720).precision(Precision.INEXACT).allowHardware(false).build()
-            val result = withTimeoutOrNull(if (uri in alternatives) 850L else 1700L) {
+            val timeout = when {
+                catalogArtwork != null -> 2500L
+                uri in alternatives -> 850L
+                else -> 1700L
+            }
+            val result = withTimeoutOrNull(timeout) {
                 imageLoader.execute(request)
             } as? SuccessResult
-            val image = (result?.drawable as? BitmapDrawable)?.bitmap
-            // Some videos return a tiny placeholder at the high-resolution address.
-            if (image != null && (uri !in alternatives || image.width >= 480)) uri to image else null
-        } ?: return HeroScene(card)
-        val (uri, bitmap) = loaded
+            val bitmap = (result?.drawable as? BitmapDrawable)?.bitmap ?: continue
+            // Alternate video URLs can resolve to a low-resolution placeholder.
+            if (textHeavy && uri in alternatives && bitmap.width < 480) continue
+            if (textHeavy || (bitmap.width >= 960 && bitmap.width >= bitmap.height * 1.5f)) {
+                fullBleed = uri to bitmap
+                break
+            }
+            if (fallback == null) fallback = uri to bitmap
+        }
+        val (uri, bitmap) = fullBleed ?: fallback?.takeIf { catalogArtwork == null }
+            ?: return HeroScene(card, needsCatalogBackdrop = catalogArtwork == null && card.usesCatalogArtwork())
+        val framed = textHeavy || (!stremio && fullBleed == null)
+        val ambientOnly = ambientFallback && fullBleed == null
         return withContext(Dispatchers.Default) {
             val accent = if (glow) artworkColors.get(uri) ?: run {
                 val palette = Palette.from(bitmap).resizeBitmapArea(4096).maximumColorCount(12).generate()
                 Color(palette.getMutedColor(palette.getVibrantColor(palette.getDominantColor(neutralAccent.toArgb()))))
                     .also { artworkColors.put(uri, it) }
             } else neutralAccent
-            val art = renderBackdrop(bitmap, accent, bg, glow, aspect, textHeavy).asImageBitmap()
-            backdrops.put(key, art)
+            val art = renderBackdrop(bitmap, accent, bg, glow, aspect, framed, ambientOnly).asImageBitmap()
+            backdrops.put(key, RenderedBackdrop(art, fullBleed != null))
             android.util.Log.d("ScreenroomArtwork",
                 "${card.packageId} source ${bitmap.width}x${bitmap.height} → backdrop ${art.width}x${art.height} · " +
-                    if (uri in alternatives) "alternate artwork" else "publisher artwork")
-            HeroScene(card, art)
+                    if (catalogArtwork != null) "TMDB backdrop"
+                    else if (uri in alternatives) "alternate artwork" else "publisher artwork")
+            HeroScene(card, art, catalogArtwork == null && card.usesCatalogArtwork() && fullBleed == null)
         }
     }
 
     private fun renderBackdrop(
-        source: Bitmap, accent: Color, bg: Color, glow: Boolean, aspect: Float, textHeavy: Boolean
+        source: Bitmap, accent: Color, bg: Color, glow: Boolean, aspect: Float, framed: Boolean, ambientOnly: Boolean
     ): Bitmap {
         val width = source.width.coerceIn(960, 1280)
         val height = (width * (if (glow) immersiveBackdropHeight else reducedBackdropHeight) / aspect.coerceAtLeast(1f)).toInt().coerceAtLeast(1)
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = BitmapCanvas(bitmap)
-        if (textHeavy) {
-            drawFramedVideo(canvas, source, bg, accent, glow)
+        if (framed) {
+            drawFramedArtwork(canvas, source, bg, accent, glow, ambientOnly)
             return bitmap
         }
         val scale = maxOf(width.toFloat() / source.width, height.toFloat() / source.height)
@@ -865,7 +913,8 @@ open class MainActivity : ComponentActivity() {
         return bitmap
     }
 
-    private fun drawFramedVideo(canvas: BitmapCanvas, source: Bitmap, bg: Color, accent: Color, glow: Boolean) {
+    private fun drawFramedArtwork(canvas: BitmapCanvas, source: Bitmap, bg: Color, accent: Color, glow: Boolean,
+        ambientOnly: Boolean) {
         val width = canvas.width.toFloat()
         val height = canvas.height.toFloat()
         val headerHeight = if (glow) height * (.43f / immersiveBackdropHeight) else height
@@ -878,6 +927,8 @@ open class MainActivity : ComponentActivity() {
             intArrayOf(0xaa101214.toInt(), 0, bg.toArgb()),
             floatArrayOf(0f, .29f, 1f), Shader.TileMode.CLAMP)
         canvas.drawPaint(paint)
+
+        if (ambientOnly) return
 
         val scale = minOf(width * .43f / source.width, headerHeight * .70f / source.height)
         val thumbnailWidth = source.width * scale
@@ -902,13 +953,18 @@ open class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun Artwork(uri: String, modifier: Modifier, width: Int, height: Int) {
+    private fun Artwork(uris: List<String>, modifier: Modifier) {
         val context = LocalContext.current
-        val request = remember(context, uri, width, height) {
-            ImageRequest.Builder(context).data(uri).size(width, height)
+        var index by remember(uris) { mutableIntStateOf(0) }
+        val uri = uris.getOrNull(index) ?: return
+        val request = remember(context, uri) {
+            ImageRequest.Builder(context).data(uri).size(400, 225)
                 .allowHardware(true).crossfade(false).build()
         }
-        AsyncImage(request, null, modifier, contentScale = ContentScale.Crop)
+        AsyncImage(request, null, modifier, contentScale = ContentScale.Crop, onError = {
+            // Advance only if this request is still the active candidate.
+            if (uris.getOrNull(index) == uri && index < uris.lastIndex) index++
+        })
     }
 
     @Composable
@@ -934,9 +990,13 @@ open class MainActivity : ComponentActivity() {
         Box(Modifier.width(198.dp).aspectRatio(16f / 9f)
             .focusRequester(focus).onFocusChanged { focused = it.isFocused; if (focused) onFocus() }
             .tvFocus(focused).background(surfaceColor).clickable(onClick = action)) {
-            card.artwork?.let { Artwork(it, Modifier.fillMaxSize(), 400, 225) }
-            Box(Modifier.matchParentSize().background(Brush.verticalGradient(
-                .42f to Color.Transparent, 1f to Color(0xd8090c12))))
+            val artwork = remember(card) {
+                val isContinueWatching = card.played != null || card.source.endsWith("Continue Watching")
+                val preferred = if (isContinueWatching) card.heroArtwork else emptyList()
+                (preferred + listOfNotNull(card.artwork)).distinct()
+            }
+            Artwork(artwork, Modifier.fillMaxSize())
+            Box(Modifier.matchParentSize().background(mediaScrim))
             Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(10.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 MediaTitle(card.title)
