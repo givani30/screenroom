@@ -43,8 +43,10 @@ SmartTube Recommended is the only discovery shelf. Continue Watching uses timest
 Focus a card to preview its artwork and press Select to open it. **Ambient glow** colors the surface behind the shelves using the focused artwork and can be turned off in Settings.
 
 
-## TMDB artwork
+## TMDB artwork and trending
 
 A local `.env` at the repository root can contain `TMDB_ACCESS_TOKEN` with a TMDB API Read Access Token. The build also accepts the existing `TVDB_LOCAL_ACCESS_TOKEN` variable name for a TMDB token. Every variant reads the same local file. Keep the file ignored, and build shared APKs from a checkout without it if you want to keep your token private. APKs built with the file contain the credential.
 
-When a Continue Watching entry lacks wide provider artwork, Screenroom sends the title to TMDB to look for an unambiguous series or film backdrop. Screenroom keeps its current preview if TMDB has no match or is unavailable. TMDB attribution appears under Settings → Credits.
+When you focus a Continue Watching entry, Screenroom looks for an unambiguous TMDB match using the title and any available release year, media type, or provider ID. Matched artwork can upgrade the card and fill in a missing wide hero backdrop. Publisher artwork stays available while TMDB loads or if it fails. Successful matches are cached for up to 30 days and misses for six hours.
+
+With a TMDB token, the home screen shows weekly Trending Movies and Trending TV shelves. Select a title to see its overview and TMDB rating where available. If Stremio is installed and TMDB supplies an IMDb ID, **Open in Stremio** opens the title there. You can hide or reorder both shelves in Settings → Home rows. TMDB attribution appears under Settings → Credits.
