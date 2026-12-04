@@ -1,0 +1,22 @@
+.gradle/
+.kotlin/
+**/build/
+local.properties
+tv-inventory.txt
+tv-inventory.*.txt
+# Local Android TV workspace
+/README.local.md
+/cleanup-*.tsv
+/debloat-plan.md
+/inventory.sh
+/setup.sh
+/mockups/
+/screenroom.zip
+/screenroom/*.html
+/screenroom/*.css
+/screenroom/*.js
+/screenroom/artwork/
+*.apk
+*.aab
+*.jks
+*.keystore
