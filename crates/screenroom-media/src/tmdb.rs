@@ -577,6 +577,147 @@ mod tests {
         assert_eq!(entry.id, 1);
     }
 
+    fn sample_entry(id: u64, year: u16) -> Entry {
+        Entry {
+            kind: Kind::Movie,
+            id,
+            title: "Example Movie".into(),
+            overview: Some("An example.".into()),
+            backdrop_path: Some("/example.jpg".into()),
+            poster_path: None,
+            rating: Some(7.5),
+            year: Some(year),
+        }
+    }
+
+    fn match_key(query: &Query<'_>, language: &str) -> String {
+        serde_json::json!([
+            normalize(query.title),
+            query.kind,
+            query.year,
+            query.tmdb_id,
+            query.imdb_id,
+            language
+        ])
+        .to_string()
+    }
+
+    /// Polls a future that must resolve without awaiting I/O, so the cache
+    /// tests stay free of a runtime.
+    fn cached<F: std::future::Future>(future: F) -> F::Output {
+        let waker = futures_util::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        for _ in 0..16 {
+            if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
+                return value;
+            }
+        }
+        panic!("cache lookups must not await a request");
+    }
+
+    #[test]
+    fn match_cache_serves_hits_and_expires_on_the_reference_lifetimes() {
+        let tmdb = Tmdb::new("token", "en-US").unwrap().unwrap();
+        let now = 1_800_000_000;
+        let query = Query {
+            title: "Example Movie",
+            kind: Some(Kind::Movie),
+            year: Some(2024),
+            tmdb_id: None,
+            imdb_id: None,
+        };
+        let entry = sample_entry(7, 2024);
+        let key = match_key(&query, "en-US");
+
+        let mut cache = MatchCache::default();
+        cache.records.insert(
+            key.clone(),
+            MatchRecord {
+                until: now + MATCH_TTL,
+                entry: Some(entry.clone()),
+            },
+        );
+        // A fresh hit is served without a request.
+        assert_eq!(
+            cached(tmdb.match_entry(&query, &mut cache, now, false)).unwrap(),
+            Some(entry.clone())
+        );
+
+        // A match is cached for 30 days, a miss for 6 hours.
+        assert_eq!(MATCH_TTL, 30 * 24 * 60 * 60);
+        assert_eq!(MISS_TTL, 6 * 60 * 60);
+
+        cache.records.insert(
+            key.clone(),
+            MatchRecord {
+                until: now,
+                entry: Some(entry),
+            },
+        );
+        assert_eq!(
+            cached(tmdb.match_entry(&query, &mut cache, now, false)).unwrap(),
+            None
+        );
+
+        cache.records.insert(
+            key,
+            MatchRecord {
+                until: now + MISS_TTL,
+                entry: None,
+            },
+        );
+        assert_eq!(
+            cached(tmdb.match_entry(&query, &mut cache, now, false)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn trending_shelf_expires_after_two_days_and_matches_the_language() {
+        let entry = sample_entry(11, 2025);
+        let cache = TrendingCache {
+            language: "en-US".into(),
+            movies: vec![CachedMovie {
+                entry: entry.clone(),
+                checked_at: 1_000,
+            }],
+            ..TrendingCache::default()
+        };
+        assert_eq!(
+            cache.cached_movies("en-US", 1_000 + MOVIE_SHELF_TTL - 1),
+            [entry]
+        );
+        assert!(
+            cache
+                .cached_movies("en-US", 1_000 + MOVIE_SHELF_TTL)
+                .is_empty()
+        );
+        assert!(cache.cached_movies("nl-NL", 1_100).is_empty());
+        assert_eq!(MOVIE_SHELF_TTL, 48 * 60 * 60);
+    }
+
+    #[test]
+    fn availability_refresh_uses_the_reference_lifetimes() {
+        let available = Availability {
+            available: true,
+            checked_at: 1_000,
+        };
+        let unavailable = Availability {
+            available: false,
+            checked_at: 1_000,
+        };
+        assert_eq!(available.refresh_ttl(), AVAILABLE_TTL);
+        assert_eq!(unavailable.refresh_ttl(), UNAVAILABLE_TTL);
+        assert_eq!(AVAILABLE_TTL, 6 * 60 * 60);
+        assert_eq!(UNAVAILABLE_TTL, 30 * 60);
+        let lifetime = available.refresh_ttl();
+        assert!(available.fresh(1_000 + lifetime - 1, lifetime));
+        assert!(!available.fresh(1_000 + lifetime, lifetime));
+        // A future timestamp is not treated as fresh.
+        assert!(!unavailable.fresh(999, unavailable.refresh_ttl()));
+    }
+
     #[test]
     fn movie_availability_requires_an_actual_digital_offer() {
         let empty: Offers =
