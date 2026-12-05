@@ -1,7 +1,11 @@
 package local.screenroom
 
 import android.app.role.RoleManager
+import android.content.ComponentName
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.drawable.Drawable
+import android.util.LruCache
 import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast
@@ -45,6 +49,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.*
 import androidx.tv.material3.*
 import coil.compose.AsyncImage
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -55,7 +61,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-data class TvApp(val id: String, val label: String, val intent: Intent)
+data class TvApp(val id: String, val label: String, val intent: Intent, val lastUpdate: Long)
 class HomeActivity : MainActivity()
 
 @OptIn(ExperimentalTvMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -63,7 +69,11 @@ open class MainActivity : ComponentActivity() {
     private val store by lazy { getSharedPreferences("screenroom", MODE_PRIVATE) }
     private val feeds by lazy { MediaRepository(this) }
     private val backdropRenderer by lazy { BackdropRenderer(this) }
-    private val icons = mutableMapOf<String, android.graphics.drawable.Drawable?>()
+    private data class ArtworkKey(val packageId: String, val component: ComponentName?,
+        val lastUpdate: Long, val configuration: Configuration)
+    private data class AppArtwork(val banner: Drawable?, val icon: Drawable?)
+    private val appArtwork = LruCache<ArtworkKey, AppArtwork>(48)
+    private val artworkLoads = mutableMapOf<ArtworkKey, Deferred<AppArtwork>>()
     private val defaults = listOf("org.smarttube.stable","com.netflix.ninja","com.crunchyroll.crunchyroid","org.jellyfin.androidtv","com.stremio.one","com.amazon.amazonvideo.livingroom")
     private var apps by mutableStateOf(emptyList<TvApp>())
     private var appRefresh: Job? = null
@@ -108,11 +118,13 @@ open class MainActivity : ComponentActivity() {
                 packageManager.queryIntentActivities(query, 0).mapNotNull {
                     val id = it.activityInfo.packageName
                     if (id == packageName) null else TvApp(id, it.loadLabel(packageManager).toString(),
-                        Intent(query).setClassName(id, it.activityInfo.name))
+                        Intent(query).setClassName(id, it.activityInfo.name),
+                        runCatching { packageManager.getPackageInfo(id, 0).lastUpdateTime }.getOrDefault(0))
                 }.distinctBy { it.id }.sortedBy { it.label.lowercase() }
             }
             if (installed.size != apps.size || installed.zip(apps).any { (new, old) ->
-                new.id != old.id || new.label != old.label || !new.intent.filterEquals(old.intent)
+                new.id != old.id || new.label != old.label || new.lastUpdate != old.lastUpdate ||
+                    !new.intent.filterEquals(old.intent)
             }) apps = installed
         }
         foreground++
@@ -463,13 +475,7 @@ open class MainActivity : ComponentActivity() {
             } else if (panel == "Details") {
                 details?.let { entry ->
                     val stremio = apps.firstOrNull { it.id == "com.stremio.one" }
-                    val icon = remember(stremio?.id) {
-                        stremio?.let { app ->
-                            icons.getOrPut(app.id) {
-                                runCatching { packageManager.getApplicationIcon(app.id) }.getOrNull()
-                            }
-                        }
-                    }
+                    val icon = packageArtwork(stremio, iconOnly = true)?.icon
                     CatalogDetailsScreen(entry, feeds.tmdb, modalFirst, ::closePanel, icon,
                         openStremio = stremio?.let { app ->
                             { uri ->
@@ -723,20 +729,49 @@ open class MainActivity : ComponentActivity() {
     }
 
     @Composable
+    private fun packageArtwork(app: TvApp?, iconOnly: Boolean = false): AppArtwork? {
+        val configuration = LocalConfiguration.current
+        val key = remember(app, iconOnly, configuration) {
+            app?.let {
+                ArtworkKey(it.id, it.intent.component.takeUnless { iconOnly }, it.lastUpdate,
+                    Configuration(configuration))
+            }
+        }
+        return key(key) {
+            val artwork by produceState(key?.let(appArtwork::get), key) {
+                if (key == null || value != null) return@produceState
+                val load = artworkLoads.getOrPut(key) {
+                    lifecycleScope.async {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                val banner = key.component?.let { component ->
+                                    runCatching { packageManager.getActivityBanner(component) }.getOrNull()
+                                        ?: runCatching { packageManager.getApplicationBanner(key.packageId) }.getOrNull()
+                                }
+                                val icon = if (banner == null) {
+                                    runCatching { packageManager.getApplicationIcon(key.packageId) }.getOrNull()
+                                } else null
+                                AppArtwork(banner, icon)
+                            }.also { appArtwork.put(key, it) }
+                        } finally {
+                            artworkLoads.remove(key)
+                        }
+                    }
+                }
+                value = load.await()
+            }
+            artwork
+        }
+    }
+
+    @Composable
     private fun AppTile(app: TvApp, focus: FocusRequester? = null, onLongPress: (() -> Unit)? = null,
         onFocus: () -> Unit = {}, modifier: Modifier = Modifier.width(154.dp), highlighted: Boolean = false,
         showLabel: Boolean = true, action: (() -> Unit)? = null) {
         var focused by remember { mutableStateOf(false) }
-        val banner = remember(app.id, app.intent.component) {
-            app.intent.component?.let { component ->
-                runCatching { packageManager.getActivityBanner(component) }.getOrNull()
-            } ?: runCatching { packageManager.getApplicationBanner(app.id) }.getOrNull()
-        }
-        val icon = if (banner == null) remember(app.id) {
-            icons.getOrPut(app.id) {
-                runCatching { packageManager.getApplicationIcon(app.id) }.getOrNull()
-            }
-        } else null
+        val artwork = packageArtwork(app)
+        val banner = artwork?.banner
+        val icon = artwork?.icon
         val tile = modifier.aspectRatio(16f / 9f)
             .tvFocus(focused, highlighted = highlighted).background(surfaceColor)
         val interaction = if (focus != null && action != null) {
