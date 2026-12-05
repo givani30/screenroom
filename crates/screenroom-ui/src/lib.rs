@@ -21,6 +21,8 @@ mod android;
 mod artwork;
 #[cfg(target_os = "android")]
 mod catalog;
+#[cfg(target_os = "linux")]
+mod demo;
 #[cfg(target_os = "android")]
 mod jellyfin;
 mod settings;
@@ -258,6 +260,8 @@ impl Home {
             use screenroom_core::launcher::TvApp;
             home.launcher.replace_apps(
                 [
+                    ("prime", "Prime Video"),
+                    ("screenroom", "Screenroom"),
                     ("music", "Music"),
                     ("photos", "Photos"),
                     ("videos", "Videos"),
@@ -268,6 +272,7 @@ impl Home {
                 })
                 .to_vec(),
             );
+            demo::install(&mut home);
         }
         home.sync_shelves();
         home
@@ -875,7 +880,12 @@ fn toolbar_button(label: &str, focused: bool) -> impl IntoElement {
         .child(label.to_owned())
 }
 
-fn card(label: &str, focused: bool, icon: Option<ImageSource>) -> impl IntoElement {
+fn card(
+    label: &str,
+    focused: bool,
+    icon: Option<ImageSource>,
+    progress: Option<f32>,
+) -> impl IntoElement {
     let media = matches!(icon, Some(ImageSource::Render(_)));
     div()
         .relative()
@@ -914,7 +924,24 @@ fn card(label: &str, focused: bool, icon: Option<ImageSource>) -> impl IntoEleme
                         .bg(rgb(0x171c24))
                         .px_2()
                 })
-                .child(label.to_owned()),
+                .child(label.to_owned())
+                .when_some(progress, |label, fraction| {
+                    label.child(
+                        div()
+                            .mt_1()
+                            .h(px(2.0))
+                            .w_full()
+                            .rounded_full()
+                            .bg(rgba(0x36ffffff))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(fraction.clamp(0.0, 1.0)))
+                                    .rounded_full()
+                                    .bg(rgb(0xa8e6ebf4)),
+                            ),
+                    )
+                }),
         )
 }
 
@@ -1043,7 +1070,7 @@ impl Render for Home {
                             .overflow_x_scroll()
                             .when_some(self.horizontal_scroll.get(&shelf.id), |row, scroll| row.track_scroll(scroll))
                             .when(shelf.items.is_empty(), |row| {
-                                row.child(card("Add favorites", row_focus == Some(None), None))
+                                row.child(card("Add favorites", row_focus == Some(None), None, None))
                             })
                             .children(
                                 shelf
@@ -1059,7 +1086,14 @@ impl Render for Home {
                                         let icon = self.icons.get(item).cloned().map(ImageSource::Image);
                                         #[cfg(target_os = "android")]
                                         let icon = tiles.get(item).cloned().map(ImageSource::Render).or(icon);
-                                        card(label, row_focus == Some(Some(item.as_str())), icon)
+                                        let progress =
+                                            self.listings.get(item).and_then(|listing| listing.progress);
+                                        card(
+                                            label,
+                                            row_focus == Some(Some(item.as_str())),
+                                            icon,
+                                            progress,
+                                        )
                                     }),
                             ),
                     )
@@ -1085,7 +1119,7 @@ impl Render for Home {
                             .bg(rgb(0x232934))
                             .p_6()
                             .child(item)
-                            .child(card("Open Settings", true, None)),
+                            .child(card("Open Settings", true, None, None)),
                     )
                 },
             )
