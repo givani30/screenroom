@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
@@ -203,6 +204,8 @@ open class MainActivity : ComponentActivity() {
                 watchRow to publisherCards.filter { it.played != null }
             ).filter { (_, items) -> items.isNotEmpty() }
         }
+        val topWatchRow = watchRows.firstOrNull()
+        val topShelfScroll = key(topWatchRow?.first, shelfReset) { rememberLazyListState() }
         val favoritesIndex = watchRows.size
         val recommended = remember(cards) {
             cards.filter { it.played == null && it.source == "SmartTube · Recommended" }
@@ -287,6 +290,16 @@ open class MainActivity : ComponentActivity() {
             runCatching { first.requestFocus() }
         }
 
+        suspend fun focusTopShelf() {
+            scroll.scrollToItem(0)
+            if (topWatchRow != null || favorites.isNotEmpty()) topShelfScroll.scrollToItem(0)
+            val target = topWatchRow?.second?.first()?.let { card ->
+                homeControlFocus.getOrPut(card.id) { FocusRequester() }
+            } ?: first
+            withFrameNanos {}
+            runCatching { target.requestFocus() }
+        }
+
         fun finishFavoriteEdit() {
             moving = null
             panel = appOptionsParent
@@ -366,7 +379,7 @@ open class MainActivity : ComponentActivity() {
                                         .padding(4.dp),
                                         horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                         val all = homeControlFocus.getOrPut("all") { FocusRequester() }
-                                        val focusShelf: () -> Unit = { scope.launch { focusFavorites() } }
+                                        val focusShelf: () -> Unit = { scope.launch { focusTopShelf() } }
                                         ToolbarButton("All apps", all, focusShelf) { origin = all; panel = "All apps" }
                                         val settings = homeControlFocus.getOrPut("settings") { FocusRequester() }
                                         ToolbarButton("Settings", settings, focusShelf) { origin = settings; panel = "Settings" }
@@ -398,7 +411,7 @@ open class MainActivity : ComponentActivity() {
                     fun appRow(title: String, values: List<TvApp>, initial: Boolean = false) {
                         if (values.isEmpty()) return
                         item(title) {
-                            Rail(title, horizontalFocus, shelfReset) {
+                            Rail(title, horizontalFocus, shelfReset, state = topShelfScroll.takeIf { initial && topWatchRow == null }) {
                                 items(values, key = { it.id }) { app ->
                                     val focus = if (initial && app == values.first()) first else
                                         homeControlFocus.getOrPut("$title:${app.id}") { FocusRequester() }
@@ -427,7 +440,7 @@ open class MainActivity : ComponentActivity() {
                                 "SmartTube · Recommended" -> "SmartTube"
                                 else -> null
                             }
-                            Rail(label, horizontalFocus, shelfReset, provider) {
+                            Rail(label, horizontalFocus, shelfReset, provider, topShelfScroll.takeIf { title == topWatchRow?.first }) {
                                 items(values, key = { it.id }) { card ->
                                     val focus = homeControlFocus.getOrPut(card.id) { FocusRequester() }
                                     val source = card.source.substringBefore(" · ")
@@ -798,6 +811,7 @@ open class MainActivity : ComponentActivity() {
 
     @Composable
     private fun Rail(label: String, horizontalFocus: BringIntoViewSpec, reset: Int, provider: String? = null,
+        state: LazyListState? = null,
         body: androidx.compose.foundation.lazy.LazyListScope.() -> Unit) {
         Row(Modifier.padding(start = shelfGutter, top = 14.dp, bottom = 3.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
@@ -806,7 +820,8 @@ open class MainActivity : ComponentActivity() {
         }
         CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalFocus) {
             key(reset) {
-                LazyRow(contentPadding = PaddingValues(horizontal = shelfGutter, vertical = 6.dp),
+                LazyRow(state = state ?: rememberLazyListState(),
+                    contentPadding = PaddingValues(horizontal = shelfGutter, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(14.dp), content = body)
             }
         }
