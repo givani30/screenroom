@@ -1,0 +1,44 @@
+# Screenroom Rust Preview
+
+The preview uses package `local.screenroom.v2` and Android API 29 or later. Its fallback service launches the preview's own Home activity. The Kotlin reference uses package `local.screenroom`.
+
+## Build and launch
+
+Install JDK 17 or later, Android SDK Platform 36, and NDK `27.2.12479018`. Set `ANDROID_HOME` to the SDK installation and `ANDROID_NDK_HOME` to its pinned NDK directory. If `ANDROID_SDK_ROOT` is set, point it to the same SDK installation. From the repository root:
+
+```sh
+rustup target add armv7-linux-androideabi
+cargo install cargo-ndk --version 4.1.2 --locked
+adb shell getprop ro.product.cpu.abilist
+cargo ndk -t armeabi-v7a -P 29 -o screenroom/preview/build/rust/jniLibs \
+    build --locked -p screenroom-ui --lib
+(cd screenroom && ./gradlew :preview:assembleDebug)
+adb install -r screenroom/preview/build/outputs/apk/debug/preview-debug.apk
+adb shell am start -n local.screenroom.v2/local.screenroom.HomeActivity
+adb logcat -s ScreenroomRust AndroidRuntime
+```
+
+Xiaomi MiTV AFMU0 firmware `V816.0.11.0.UZFAABX` reports `armeabi-v7a,armeabi`, Vulkan 1.3, and OpenGL ES 3.2. Its recorded Home component is `com.google.android.apps.tv.launcherx/.home.HomeActivity`. See the [TV setup guide](../README.md) for recording and restoring Home before testing routing.
+
+## Device evidence
+
+The API 29 ARMv7 debug preview installed alongside the reference and opened on the Xiaomi. GPUI selected Mali-G310 Vulkan and rendered the toolbar, focus border, Manrope text, and local artwork at 1920 × 1080. The physical remote test covered Up and Down, a held direction, Select on Settings, and Back from Android Settings. Logcat recorded Settings starting, followed by GPUI pause, stop, resume, and window initialization on return. This was a smoke test with an unoptimized build.
+
+Xiaomi continued resolving Google TV Home immediately after `set-home-activity` reported success for the preview. With the opt-in fallback temporarily enabled, an ADB Home key event brought the preview activity to the foreground. ActivityTaskManager logged the launch under the preview UID with the overlay permission. Google TV Home, disabled preview fallback, and default preview overlay permissions were verified after restoration.
+
+The physical long-Select test opened the Settings context menu on release. The drawer search accepted ADB text through the TV's Android keyboard and filtered the live app inventory. Selecting CloudStream from the application list opened its activity.
+
+The local-app checkpoint APK has SHA-256 `d211457b7a6f2fe9100e1c6f9580da46a71fb3be8ccc3edc928b772fdb949d61`. On this build, the favorites editor pinned CloudStream, moved it left in the saved order, and removed it after a cold process restart. The preview preference file showed the resulting order after each edit. The latest combined search-to-launch attempt opened Prime Video instead of the filtered Screenroom result, so that full sequence remains open.
+
+The pinned renderer enumerates Vulkan and GL adapters. The Android backend's preferred-renderer field does not select GL independently in this revision. GLES rendering, the physical Home button via the fallback, reboot, HDMI-CEC, and TalkBack still need acceptance. [GPUI Mobile renderer issue](https://github.com/itsbalamurali/gpui-mobile/issues/66)
+
+GPUI exposes an AccessKit 0.24.1 tree. The Android window in this GPUI Mobile revision leaves the GPUI accessibility callbacks unimplemented. AccessKit's Android adapter 0.7.5 uses the same tree types and can attach to the native host view. [AccessKit Android adapter](https://github.com/AccessKit/accesskit/tree/main/adapters/android)
+
+## Linux and core development
+
+```sh
+cargo run --locked -p screenroom-ui
+cargo test --locked -p screenroom-core
+```
+
+The preview pins GPUI and its renderer at 0.3.12 and GPUI Mobile at Git revision `5f6afdb570ac2d14f239c8b1e81e483392e9afdd`. The Java IME host comes from the same GPUI Mobile revision and is included under Apache 2.0.
