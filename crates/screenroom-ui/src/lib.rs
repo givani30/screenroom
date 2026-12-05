@@ -37,6 +37,11 @@ struct ResumeCard {
     progress: f32,
 }
 
+struct AppArtwork {
+    image: Arc<Image>,
+    banner: bool,
+}
+
 struct Home {
     keyboard_focus: FocusHandle,
     navigation: HomeNavigation,
@@ -53,7 +58,7 @@ struct Home {
     select_press: Option<(Instant, Focus)>,
     search: Entity<InputState>,
     launcher: Launcher,
-    icons: BTreeMap<String, Arc<Image>>,
+    app_artwork: BTreeMap<String, AppArtwork>,
     drawer_selection: Option<String>,
     drawer_press: Option<(Instant, String)>,
     app_action: usize,
@@ -222,7 +227,7 @@ impl Home {
             select_press: None,
             search,
             launcher: Launcher::default(),
-            icons: BTreeMap::new(),
+            app_artwork: BTreeMap::new(),
             drawer_selection: None,
             drawer_press: None,
             app_action: 0,
@@ -299,7 +304,7 @@ impl Home {
                 Ok(snapshot) => {
                     let _ = home.update(cx, |home, cx| {
                         home.launcher.replace_apps(snapshot.apps);
-                        home.icons = snapshot.icons;
+                        home.app_artwork = snapshot.artwork;
                         if !home.loaded_preferences {
                             let favorites = snapshot.favorites.unwrap_or_else(default_favorites);
                             home.launcher.restore_favorites(favorites);
@@ -964,6 +969,7 @@ fn toolbar_button(label: &str, focused: bool) -> impl IntoElement {
 #[derive(Clone, Copy)]
 enum CardKind {
     App,
+    AppBanner,
     Media,
     Action,
 }
@@ -976,7 +982,7 @@ fn card(
     progress: Option<f32>,
 ) -> impl IntoElement {
     let (width, media) = match kind {
-        CardKind::App | CardKind::Action => (7.875, false),
+        CardKind::App | CardKind::AppBanner | CardKind::Action => (7.875, false),
         CardKind::Media => (12.375, true),
     };
     let show_label = media || artwork.is_none() || matches!(kind, CardKind::Action);
@@ -994,13 +1000,18 @@ fn card(
         .border_color(rgba(if focused { 0xe6ebf4ff } else { 0xaeb5c04d }))
         .bg(rgb(if focused { 0x262d38 } else { 0x181d26 }))
         .when_some(artwork, |card, artwork| {
-            if media {
+            if media || matches!(kind, CardKind::AppBanner) {
+                let fit = if media {
+                    ObjectFit::Cover
+                } else {
+                    ObjectFit::Contain
+                };
                 card.child(
                     img(artwork)
                         .absolute()
                         .inset_0()
                         .size_full()
-                        .object_fit(ObjectFit::Cover),
+                        .object_fit(fit),
                 )
             } else {
                 card.child(img(artwork).size(rems(2.5)))
@@ -1092,11 +1103,15 @@ fn drawer_focus_respects_row_edges_and_the_search_field() {
 fn drawer_tile(
     label: &str,
     focused: bool,
-    icon: Option<ImageSource>,
+    artwork: Option<&AppArtwork>,
     editing: bool,
     pinned: bool,
 ) -> impl IntoElement {
+    let banner = artwork.filter(|image| image.banner && !editing);
+    let icon = artwork.filter(|image| !image.banner);
     div()
+        .relative()
+        .overflow_hidden()
         .flex()
         .items_center()
         .gap_3()
@@ -1107,9 +1122,20 @@ fn drawer_tile(
         .border_color(rgba(if focused { 0xe6ebf4ff } else { 0xaeb5c04d }))
         .bg(rgb(if focused { 0x262d38 } else { 0x181d26 }))
         .when_some(icon, |tile, icon| {
-            tile.child(img(icon).size(rems(1.875)).flex_none())
+            tile.child(img(icon.image.clone()).size(rems(1.875)).flex_none())
         })
-        .child(div().flex_1().min_w_0().truncate().child(label.to_owned()))
+        .when_some(banner, |tile, banner| {
+            tile.child(
+                img(banner.image.clone())
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            )
+        })
+        .when(banner.is_none(), |tile| {
+            tile.child(div().flex_1().min_w_0().truncate().child(label.to_owned()))
+        })
         .when(editing, |tile| {
             tile.child(div().text_sm().text_color(rgb(0xaeb5c0)).child(if pinned {
                 "Pinned"
@@ -1386,8 +1412,10 @@ impl Render for Home {
                                             .catalog
                                             .entry(item)
                                             .map_or(label, |entry| &entry.title);
-                                        let icon =
-                                            self.icons.get(item).cloned().map(ImageSource::Image);
+                                        let app_artwork = self.app_artwork.get(item);
+                                        let icon = app_artwork.map(|artwork| {
+                                            ImageSource::Image(artwork.image.clone())
+                                        });
                                         #[cfg(target_os = "android")]
                                         let icon = tiles
                                             .get(item)
@@ -1408,6 +1436,12 @@ impl Render for Home {
                                             label,
                                             row_focus == Some(Some(item.as_str())),
                                             match shelf.id.as_str() {
+                                                "favorites"
+                                                    if app_artwork
+                                                        .is_some_and(|artwork| artwork.banner) =>
+                                                {
+                                                    CardKind::AppBanner
+                                                }
                                                 "favorites" => CardKind::App,
                                                 "apps" => CardKind::Action,
                                                 _ => CardKind::Media,
@@ -1475,11 +1509,7 @@ impl Render for Home {
                                         row.iter().map(|app| {
                                             let focused =
                                                 self.drawer_selection.as_deref() == Some(&app.id);
-                                            let icon = self
-                                                .icons
-                                                .get(&app.id)
-                                                .cloned()
-                                                .map(ImageSource::Image);
+                                            let artwork = self.app_artwork.get(&app.id);
                                             let pinned = self.launcher.is_pinned(&app.id);
                                             div()
                                                 .relative()
@@ -1494,7 +1524,7 @@ impl Render for Home {
                                                 })
                                                 .when(editing, |tile| tile.max_w(rems(32.0)))
                                                 .child(drawer_tile(
-                                                    &app.label, focused, icon, editing, pinned,
+                                                    &app.label, focused, artwork, editing, pinned,
                                                 ))
                                         }),
                                     )
