@@ -171,7 +171,12 @@ pub fn element(
         .rounded_lg()
         .bg(rgb(0x232934))
         .p_5()
-        .child(div().text_xl().child(title.to_owned()))
+        .child(
+            div()
+                .text_xl()
+                .font_family("Instrument Serif")
+                .child(title.to_owned()),
+        )
         .children(controls.iter().map(|control| {
             div()
                 .p_2()
