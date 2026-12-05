@@ -159,10 +159,15 @@ pub fn element(
     controls: &[Control],
     selected: Control,
     preferences: &Preferences,
-) -> gpui::Div {
+    scroll: &gpui::ScrollHandle,
+) -> gpui::Stateful<gpui::Div> {
     div()
+        .id("settings-panel")
         .absolute()
-        .top(px(65.0))
+        .top(px(48.0))
+        .max_h(gpui::relative(0.82))
+        .overflow_y_scroll()
+        .track_scroll(scroll)
         .left(px(100.0))
         .right(px(100.0))
         .flex()
@@ -179,6 +184,7 @@ pub fn element(
         )
         .children(controls.iter().map(|control| {
             div()
+                .flex_none()
                 .p_2()
                 .rounded_md()
                 .bg(rgb(if *control == selected {
@@ -236,6 +242,7 @@ impl crate::Home {
         if inspect_home {
             self.refresh_home_status(cx);
         }
+        self.settings_scroll.scroll_to_item(0);
         cx.notify();
     }
 
@@ -307,6 +314,7 @@ impl crate::Home {
             if key == "escape" {
                 self.navigation.back();
                 self.settings_select = Control::Credits;
+                self.settings_scroll.scroll_to_item(ROOT.len());
                 cx.notify();
             }
             return;
@@ -384,6 +392,14 @@ impl crate::Home {
                 _ => {}
             },
             _ => return,
+        }
+        if let Some((_, controls)) = self.settings_controls()
+            && let Some(index) = controls
+                .iter()
+                .position(|control| *control == self.settings_select)
+        {
+            // The panel title is the first scroll child.
+            self.settings_scroll.scroll_to_item(index + 1);
         }
         cx.notify();
     }

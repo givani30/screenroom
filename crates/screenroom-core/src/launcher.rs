@@ -155,11 +155,6 @@ impl Launcher {
             .filter(move |app| app.label.to_lowercase().contains(&query))
     }
 
-    /// Resolves what a submitted drawer search would launch.
-    pub fn first_match(&self, query: &str) -> Option<&TvApp> {
-        self.matching_apps(query).next()
-    }
-
     /// Guards activation so a stale selection can never launch an app that the
     /// current query filters out.
     pub fn matches(&self, query: &str, id: &str) -> bool {
@@ -293,19 +288,23 @@ mod tests {
         // search is submitted; the query must win.
         assert_eq!(
             launcher
-                .first_match("screenroom")
+                .matching_apps("screenroom")
+                .next()
                 .map(|app| app.id.as_str()),
             Some("screenroom")
         );
         assert!(!launcher.matches("screenroom", "prime"));
         assert!(launcher.matches("screenroom", "screenroom"));
-        assert_eq!(launcher.first_match("no such app"), None);
+        assert_eq!(launcher.matching_apps("no such app").next(), None);
         assert!(!launcher.matches("no such app", "prime"));
 
         // An empty query keeps the previous behaviour: every app is a
         // candidate and nothing is blocked.
         assert_eq!(
-            launcher.first_match("  ").map(|app| app.id.as_str()),
+            launcher
+                .matching_apps("  ")
+                .next()
+                .map(|app| app.id.as_str()),
             Some("prime")
         );
         assert!(launcher.matches("", "settings"));
