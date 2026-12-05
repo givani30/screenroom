@@ -5,7 +5,7 @@ use screenroom_core::{
     tv_listings::{Listing, ShelfKind},
 };
 
-use crate::Home;
+use crate::{Home, ResumeCard};
 
 fn listing(
     id: &str,
@@ -45,6 +45,12 @@ fn listing(
 pub fn install(home: &mut Home) {
     home.launcher
         .restore_favorites(vec!["music".into(), "videos".into()]);
+    home.jellyfin_items = vec![ResumeCard {
+        id: "jellyfin:fixture".into(),
+        title: "Jellyfin fixture · In progress".into(),
+        played_at_ms: 1_760_100_000_000,
+        progress: 0.63,
+    }];
     let stremio = [
         ("tv:stremio:preview:1", "Stremio fixture · The Devil's Plan"),
         ("tv:stremio:preview:2", "Stremio fixture · Overgeared"),

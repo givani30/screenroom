@@ -29,6 +29,14 @@ mod settings;
 #[cfg(target_os = "android")]
 mod tmdb_token;
 
+#[derive(PartialEq)]
+struct ResumeCard {
+    id: String,
+    title: String,
+    played_at_ms: i64,
+    progress: f32,
+}
+
 struct Home {
     keyboard_focus: FocusHandle,
     navigation: HomeNavigation,
@@ -39,6 +47,7 @@ struct Home {
     media_artwork: artwork::MediaArtwork,
     preferences: settings::Preferences,
     settings_select: settings::Control,
+    settings_scroll: ScrollHandle,
     _clock: gpui::Task<()>,
     select_press: Option<(Instant, Focus)>,
     search: Entity<InputState>,
@@ -52,7 +61,7 @@ struct Home {
     horizontal_scroll: BTreeMap<String, ScrollHandle>,
     listings: BTreeMap<String, Listing>,
     listing_shelves: Vec<Shelf>,
-    jellyfin_items: Vec<(String, String, i64)>,
+    jellyfin_items: Vec<ResumeCard>,
     listings_denied: bool,
     #[cfg(target_os = "android")]
     loaded_preferences: bool,
@@ -102,15 +111,10 @@ impl Home {
                 home.drawer_selection = None;
                 home.drawer_press = None;
             }
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                let query = home.search.read(cx).value();
-                if query.trim().is_empty() {
-                    home.move_drawer_focus(true, window, cx);
-                } else {
-                    let selection = home.launcher.first_match(&query).map(|app| app.id.clone());
-                    home.drawer_selection = selection;
-                    home.activate_drawer_selection(cx);
-                }
+            if matches!(event, InputEvent::PressEnter { .. }) && home.drawer_open() {
+                home.drawer_selection = None;
+                home.drawer_press = None;
+                home.move_drawer_focus(true, window, cx);
             }
             #[cfg(target_os = "android")]
             match event {
@@ -143,12 +147,11 @@ impl Home {
                 .read(cx)
                 .items
                 .iter()
-                .map(|item| {
-                    (
-                        format!("jellyfin:{}", item.item_id),
-                        item.title.clone(),
-                        item.played_at_ms,
-                    )
+                .map(|item| ResumeCard {
+                    id: format!("jellyfin:{}", item.item_id),
+                    title: item.title.clone(),
+                    played_at_ms: item.played_at_ms,
+                    progress: item.progress,
                 })
                 .collect::<Vec<_>>();
             if home.jellyfin_items != items {
@@ -211,6 +214,7 @@ impl Home {
             media_artwork: artwork::MediaArtwork::default(),
             preferences: settings::Preferences::default(),
             settings_select: settings::Control::Favorites,
+            settings_scroll: ScrollHandle::new(),
             _clock: clock,
             select_press: None,
             search,
@@ -264,6 +268,7 @@ impl Home {
                 [
                     ("prime", "Prime Video"),
                     ("screenroom", "Screenroom"),
+                    ("screenroom-preview", "Screenroom Preview"),
                     ("music", "Music"),
                     ("photos", "Photos"),
                     ("videos", "Videos"),
@@ -400,7 +405,11 @@ impl Home {
                     .get(id)
                     .and_then(|item| item.played.map(|time| (id, time)))
             })
-            .chain(self.jellyfin_items.iter().map(|(id, _, time)| (id, *time)))
+            .chain(
+                self.jellyfin_items
+                    .iter()
+                    .map(|item| (&item.id, item.played_at_ms)),
+            )
             .collect::<Vec<_>>();
         watched.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
         let watched = (!watched.is_empty()).then(|| Shelf {
@@ -515,8 +524,9 @@ impl Home {
             return;
         }
         if self.navigation.route() == &Route::EditFavorites {
-            self.launcher.set_pinned(&id, !self.launcher.is_pinned(&id));
-            self.save_favorites(cx);
+            self.navigation.open(Route::AppActions(id));
+            self.app_action = 0;
+            cx.notify();
         } else {
             #[cfg(target_os = "android")]
             android::launch_app(&id);
@@ -636,7 +646,9 @@ impl Home {
                     if self.search.read(cx).focus_handle(cx).is_focused(window) {
                         return;
                     }
-                    if let Some(id) = self.drawer_selection.as_ref() {
+                    if !event.is_held
+                        && let Some(id) = self.drawer_selection.as_ref()
+                    {
                         self.drawer_press
                             .get_or_insert_with(|| (Instant::now(), id.clone()));
                     }
@@ -787,12 +799,8 @@ impl Home {
                     self.navigation.open(Route::AppActions(id));
                     self.app_action = 0;
                     cx.notify();
-                } else if self.navigation.route() == &Route::EditFavorites {
-                    self.launcher.set_pinned(&id, !self.launcher.is_pinned(&id));
-                    self.save_favorites(cx);
                 } else {
-                    #[cfg(target_os = "android")]
-                    android::launch_app(&id);
+                    self.activate_drawer_selection(cx);
                 }
                 cx.stop_propagation();
             }
@@ -1004,8 +1012,8 @@ impl Render for Home {
                 .or_else(|| {
                     self.jellyfin_items
                         .iter()
-                        .find(|(key, _, _)| key == id)
-                        .map(|(_, title, _)| title.as_str())
+                        .find(|item| &item.id == id)
+                        .map(|item| item.title.as_str())
                 }),
             _ => None,
         };
@@ -1156,8 +1164,8 @@ impl Render for Home {
                                             .or_else(|| {
                                                 self.jellyfin_items
                                                     .iter()
-                                                    .find(|(id, _, _)| id == item)
-                                                    .map(|(_, title, _)| title.as_str())
+                                                    .find(|entry| &entry.id == item)
+                                                    .map(|item| item.title.as_str())
                                             })
                                             .unwrap_or(item);
                                         #[cfg(target_os = "android")]
@@ -1176,7 +1184,13 @@ impl Render for Home {
                                         let progress = self
                                             .listings
                                             .get(item)
-                                            .and_then(|listing| listing.progress);
+                                            .and_then(|listing| listing.progress)
+                                            .or_else(|| {
+                                                self.jellyfin_items
+                                                    .iter()
+                                                    .find(|entry| &entry.id == item)
+                                                    .map(|entry| entry.progress)
+                                            });
                                         card(
                                             label,
                                             row_focus == Some(Some(item.as_str())),
@@ -1394,8 +1408,13 @@ impl Render for Home {
             _ => view,
         };
         let view = view.when_some(self.settings_controls(), |view, (title, controls)| {
-            let panel =
-                settings::element(title, &controls, self.settings_select, &self.preferences);
+            let panel = settings::element(
+                title,
+                &controls,
+                self.settings_select,
+                &self.preferences,
+                &self.settings_scroll,
+            );
             if title == "Home button" {
                 view.child(panel.children(self.home_status_lines()))
             } else {
