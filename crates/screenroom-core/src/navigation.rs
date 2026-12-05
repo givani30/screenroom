@@ -341,6 +341,141 @@ mod tests {
         assert_eq!(home.focus(), &Focus::Toolbar);
     }
 
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 33
+        }
+
+        fn below(&mut self, limit: usize) -> usize {
+            if limit == 0 {
+                0
+            } else {
+                (self.next() % limit as u64) as usize
+            }
+        }
+
+        fn chance(&mut self) -> bool {
+            self.next() & 1 == 0
+        }
+    }
+
+    fn assert_valid(navigation: &HomeNavigation) {
+        match navigation.focus() {
+            Focus::Toolbar | Focus::ToolbarSettings => {}
+            Focus::Shelf { row, item } => {
+                let shelf = navigation
+                    .shelves
+                    .iter()
+                    .find(|shelf| shelf.id == *row)
+                    .unwrap_or_else(|| panic!("focus points at missing row {row}"));
+                assert!(shelf.visible, "focus points at hidden row {row}");
+                if shelf.items.is_empty() {
+                    assert!(shelf.show_empty_target, "focus points at empty row {row}");
+                    assert!(item.is_none(), "empty row {row} focused an item");
+                } else {
+                    let item = item
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("row {row} has items but no focused item"));
+                    assert!(
+                        shelf.items.contains(item),
+                        "row {row} focused missing item {item}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn random_shelves(random: &mut Lcg) -> Vec<Shelf> {
+        let count = random.below(6);
+        let mut shelves = Vec::new();
+        for index in 0..count {
+            let id = if index == 0 && random.chance() {
+                "favorites".to_owned()
+            } else {
+                format!("row-{index}-{}", random.below(4))
+            };
+            if shelves.iter().any(|shelf: &Shelf| shelf.id == id) {
+                continue;
+            }
+            let items = (0..random.below(6))
+                .map(|item| format!("{id}-item-{item}"))
+                .collect::<Vec<_>>();
+            shelves.push(Shelf {
+                id,
+                items,
+                visible: random.chance(),
+                show_empty_target: index == 0 && random.chance(),
+            });
+        }
+        shelves
+    }
+
+    #[test]
+    fn random_navigation_sequences_always_leave_a_valid_focus_target() {
+        let mut random = Lcg(0x5eed_5c72_6e6d);
+        for _ in 0..200 {
+            let shelves = random_shelves(&mut random);
+            let mut navigation = HomeNavigation::new(shelves.clone());
+            assert_valid(&navigation);
+            for _ in 0..80 {
+                match random.below(9) {
+                    0 => navigation.move_focus(Direction::Up),
+                    1 => navigation.move_focus(Direction::Down),
+                    2 => navigation.move_focus(Direction::Left),
+                    3 => navigation.move_focus(Direction::Right),
+                    4 => navigation.open(Route::Settings),
+                    5 => navigation.open(Route::Details("random".into())),
+                    6 => {
+                        navigation.back();
+                    }
+                    7 => navigation.home(),
+                    _ => {
+                        let next = random_shelves(&mut random);
+                        navigation.replace_shelves(next);
+                    }
+                }
+                assert_valid(&navigation);
+            }
+        }
+    }
+
+    #[test]
+    fn refresh_keeps_focus_when_the_same_item_is_still_present() {
+        let mut random = Lcg(0xfeed_1234);
+        for _ in 0..400 {
+            let mut shelves = random_shelves(&mut random);
+            let mut navigation = HomeNavigation::new(shelves.clone());
+            for _ in 0..10 {
+                navigation.move_focus(Direction::Down);
+                navigation.move_focus(Direction::Right);
+            }
+            let origin = navigation.focus().clone();
+            if let Focus::Shelf {
+                row,
+                item: Some(item),
+            } = &origin
+            {
+                let mut reordered = shelves.clone();
+                reordered.reverse();
+                if let Some(shelf) = reordered.iter_mut().find(|shelf| shelf.id == *row) {
+                    shelf.visible = true;
+                    shelf.items.retain(|candidate| candidate != item);
+                    shelf.items.push(item.clone());
+                }
+                shelves = reordered;
+                navigation.replace_shelves(shelves.clone());
+                assert_eq!(navigation.focus(), &origin);
+                assert_valid(&navigation);
+            }
+        }
+    }
+
     #[test]
     fn modal_back_restores_origin_after_refresh_and_home_clears_nested_routes() {
         let mut home = HomeNavigation::new(vec![
