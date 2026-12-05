@@ -85,17 +85,44 @@ impl JellyfinPanel {
             cx.notify();
             return;
         };
-        let request = AbortOnDropHandle::new(runtime.spawn(async {
+        let (cached_sender, cached_receiver) = async_channel::bounded(1);
+        let request = AbortOnDropHandle::new(runtime.spawn(async move {
             let mut configured = tokio::task::spawn_blocking(android::jellyfin_settings)
                 .await
                 .map_err(|error| error.to_string())??;
-            let response = match configured.credentials() {
+            let credentials = configured.credentials();
+            if credentials.is_some()
+                && let Some(items) = configured
+                    .resume
+                    .as_deref()
+                    .and_then(|value| serde_json::from_str::<Vec<ResumeItem>>(value).ok())
+            {
+                let _ = cached_sender.try_send(items);
+            }
+            drop(cached_sender);
+            let response = match credentials {
                 Some(credentials) => Some(
                     match Jellyfin::new(&configured.address, &configured.device_id) {
-                        Ok(client) => client
-                            .resume(&credentials)
-                            .await
-                            .map_err(|error| error.to_string()),
+                        Ok(client) => {
+                            let items = client
+                                .resume(&credentials)
+                                .await
+                                .map_err(|error| error.to_string());
+                            if let Ok(items) = &items
+                                && let Ok(payload) = serde_json::to_string(items)
+                            {
+                                let address = configured.address.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    android::save_jellyfin_resume(
+                                        &address,
+                                        &credentials.user_id,
+                                        &payload,
+                                    )
+                                })
+                                .await;
+                            }
+                            items
+                        }
                         Err(error) => Err(error.to_string()),
                     },
                 ),
@@ -104,6 +131,16 @@ impl JellyfinPanel {
             Ok::<_, String>((configured.address, response))
         }));
         self.refresh = Some(cx.spawn_in(window, async move |panel, cx| {
+            if let Ok(items) = cached_receiver.recv().await {
+                let _ = panel.update(cx, |panel, cx| {
+                    if panel.items.is_empty() {
+                        panel.items = items;
+                        panel.paired = true;
+                        panel.status = "Using cached Jellyfin activity".into();
+                        cx.notify();
+                    }
+                });
+            }
             let outcome = request
                 .await
                 .map_err(|error| error.to_string())

@@ -187,6 +187,7 @@ pub struct JellyfinSettings {
     pub address: String,
     user: Option<String>,
     token: Option<String>,
+    pub resume: Option<String>,
 }
 
 impl JellyfinSettings {
@@ -223,6 +224,11 @@ pub fn save_jellyfin(address: &str, credentials: Credentials) -> Result<(), Stri
             .then_some(())
             .ok_or_else(|| "Could not save Jellyfin credentials".into())
     })
+}
+
+pub fn save_jellyfin_resume(address: &str, user: &str, resume: &str) {
+    let payload = serde_json::json!({"address": address, "user": user, "resume": resume});
+    send_string(jni_str!("saveJellyfinResume"), &payload.to_string());
 }
 
 pub fn disconnect_jellyfin() -> Result<(), String> {
@@ -344,4 +350,10 @@ pub fn read_catalog_matches() -> Option<String> {
 
 pub fn save_catalog_matches(payload: &str) {
     send_string(jni_str!("saveCatalogMatches"), payload);
+}
+
+pub fn artwork_cache_dir() -> Option<std::path::PathBuf> {
+    read_string(jni_str!("artworkCacheDir"))
+        .ok()
+        .map(Into::into)
 }
