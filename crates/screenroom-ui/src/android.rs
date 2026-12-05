@@ -62,12 +62,14 @@ struct ReportedApp {
 struct LauncherSnapshot {
     apps: Vec<ReportedApp>,
     favorites: Option<Vec<String>>,
+    settings: crate::settings::Preferences,
 }
 
 pub struct Snapshot {
     pub apps: Vec<TvApp>,
     pub icons: BTreeMap<String, Arc<Image>>,
     pub favorites: Option<Vec<String>>,
+    pub settings: crate::settings::Preferences,
 }
 
 pub fn launcher_snapshot() -> Result<Snapshot, String> {
@@ -95,6 +97,7 @@ pub fn launcher_snapshot() -> Result<Snapshot, String> {
         apps,
         icons,
         favorites: snapshot.favorites,
+        settings: snapshot.settings,
     })
 }
 
@@ -294,4 +297,51 @@ pub fn open_stremio(kind: &str, imdb: &str) {
     }) {
         log::error!("Could not open Stremio: {error}");
     }
+}
+
+pub fn save_settings(settings: &crate::settings::Preferences) {
+    match serde_json::to_string(settings) {
+        Ok(payload) => send_string(jni_str!("saveLauncherSettings"), &payload),
+        Err(error) => log::error!("Could not encode launcher settings: {error}"),
+    }
+}
+
+pub fn open_home_setting(control: crate::settings::Control) {
+    use crate::settings::Control;
+    match control {
+        Control::ChooseHome => send_action(jni_str!("chooseHome")),
+        Control::Overlay => send_action(jni_str!("openOverlaySettings")),
+        Control::Accessibility => send_action(jni_str!("openAccessibilitySettings")),
+        _ => {}
+    }
+}
+
+pub fn load_content_artwork(uri: &str) -> Option<Vec<u8>> {
+    with_env(|env| {
+        let activity = activity(env)?;
+        let uri = env.new_string(uri).map_err(|error| error.to_string())?;
+        let value = env
+            .call_method(
+                &activity,
+                jni_str!("loadContentArtwork"),
+                jni_sig!("(Ljava/lang/String;)[B"),
+                &[JValue::Object(&uri)],
+            )
+            .and_then(|result| result.l())
+            .map_err(|error| error.to_string())?;
+        let bytes = env
+            .cast_local::<jni::objects::JByteArray>(value)
+            .map_err(|error| error.to_string())?;
+        env.convert_byte_array(&bytes)
+            .map_err(|error| error.to_string())
+    })
+    .ok()
+}
+
+pub fn read_catalog_matches() -> Option<String> {
+    read_string(jni_str!("readCatalogMatches")).ok()
+}
+
+pub fn save_catalog_matches(payload: &str) {
+    send_string(jni_str!("saveCatalogMatches"), payload);
 }

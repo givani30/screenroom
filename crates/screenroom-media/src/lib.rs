@@ -1,3 +1,4 @@
+pub mod artwork;
 pub mod jellyfin;
 pub mod tmdb;
 

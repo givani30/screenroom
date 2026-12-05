@@ -1,8 +1,9 @@
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc, time::Instant};
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, KeyUpEvent,
-    Render, ScrollHandle, Subscription, Window, WindowOptions, div, img, prelude::*, px, rgb,
+    Animation, AnimationExt, App, Context, Entity, FocusHandle, Focusable, Image, ImageFormat,
+    ImageSource, KeyDownEvent, KeyUpEvent, ObjectFit, Render, ScrollHandle, Subscription, Window,
+    WindowOptions, div, img, linear_color_stop, linear_gradient, prelude::*, px, rems, rgb, rgba,
 };
 use gpui_kit::component::{
     Root, Theme, ThemeMode,
@@ -17,9 +18,12 @@ use screenroom_core::tv_listings::ShelfKind;
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(target_os = "android")]
+mod artwork;
+#[cfg(target_os = "android")]
 mod catalog;
 #[cfg(target_os = "android")]
 mod jellyfin;
+mod settings;
 
 struct Home {
     keyboard_focus: FocusHandle,
@@ -27,6 +31,11 @@ struct Home {
     shelves: Vec<Shelf>,
     scroll: ScrollHandle,
     artwork: Arc<Image>,
+    #[cfg(target_os = "android")]
+    media_artwork: artwork::MediaArtwork,
+    preferences: settings::Preferences,
+    settings_select: settings::Control,
+    _clock: gpui::Task<()>,
     select_press: Option<(Instant, Focus)>,
     search: Entity<InputState>,
     launcher: Launcher,
@@ -154,6 +163,16 @@ impl Home {
                 }
             }
         });
+        let clock = cx.spawn(async move |home, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(30))
+                    .await;
+                if home.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        });
         let mut home = Self {
             keyboard_focus: cx.focus_handle(),
             navigation: HomeNavigation::new(shelves.clone()),
@@ -164,6 +183,11 @@ impl Home {
                 include_bytes!("../../../screenroom/app/src/main/res/drawable-nodpi/backdrop.jpg")
                     .to_vec(),
             )),
+            #[cfg(target_os = "android")]
+            media_artwork: artwork::MediaArtwork::default(),
+            preferences: settings::Preferences::default(),
+            settings_select: settings::Control::Favorites,
+            _clock: clock,
             select_press: None,
             search,
             launcher: Launcher::default(),
@@ -234,6 +258,7 @@ impl Home {
                         if !home.loaded_preferences {
                             let favorites = snapshot.favorites.unwrap_or_else(default_favorites);
                             home.launcher.restore_favorites(favorites);
+                            home.preferences = snapshot.settings;
                             home.loaded_preferences = true;
                         }
                         home.sync_shelves();
@@ -348,22 +373,37 @@ impl Home {
             visible: true,
             show_empty_target: false,
         });
+        let discovery = self
+            .listing_shelves
+            .iter()
+            .filter(|row| row.id == "recommended")
+            .cloned();
+        #[cfg(target_os = "android")]
+        let discovery = discovery.chain(self.catalog.shelves());
+        let discovery = discovery.collect::<Vec<_>>();
+        let discovery = self
+            .preferences
+            .discovery()
+            .into_iter()
+            .filter(|name| !self.preferences.hidden_rows.contains(*name))
+            .filter_map(|name| {
+                let id = match name {
+                    "Trending Movies" => "trending-movies",
+                    "Trending TV" => "trending-tv",
+                    _ => "recommended",
+                };
+                discovery.iter().find(|row| row.id == id).cloned()
+            });
         self.shelves = self
             .listing_shelves
             .iter()
             .filter(|row| row.id == "stremio")
             .cloned()
             .chain(watched)
+            .filter(|_| !self.preferences.hidden_rows.contains(settings::WATCH))
             .chain([favorites, apps])
-            .chain(
-                self.listing_shelves
-                    .iter()
-                    .filter(|row| row.id == "recommended")
-                    .cloned(),
-            )
+            .chain(discovery)
             .collect();
-        #[cfg(target_os = "android")]
-        self.shelves.extend(self.catalog.shelves());
         self.horizontal_scroll
             .retain(|id, _| self.shelves.iter().any(|row| &row.id == id));
         for shelf in &self.shelves {
@@ -457,6 +497,16 @@ impl Home {
             }
             return;
         }
+        if self.settings_controls().is_some() {
+            if key != "enter" {
+                self.settings_key(key, window, cx);
+            } else if !event.is_held {
+                self.select_press
+                    .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.drawer_open() {
             match key {
                 "down" | "up" => self.move_drawer_focus(key == "down", window, cx),
@@ -512,11 +562,7 @@ impl Home {
         self.navigation.move_focus(direction);
         let index = match self.navigation.focus() {
             Focus::Toolbar => Some(0),
-            Focus::Shelf { row, .. } => self
-                .shelves
-                .iter()
-                .position(|shelf| shelf.id == *row)
-                .map(|index| index + 1),
+            Focus::Shelf { row, .. } => self.shelves.iter().position(|shelf| shelf.id == *row),
         };
         if let Some(index) = index {
             self.scroll.scroll_to_item(index);
@@ -546,6 +592,13 @@ impl Home {
                     .update(cx, |panel, cx| panel.select(window, cx));
                 cx.stop_propagation();
             }
+            return;
+        }
+        if self.settings_controls().is_some() {
+            if self.select_press.take().is_some() {
+                self.settings_key("enter", window, cx);
+            }
+            cx.stop_propagation();
             return;
         }
         if self.drawer_open() {
@@ -647,34 +700,103 @@ impl Home {
             cx.notify();
         } else {
             self.navigation.back();
-            #[cfg(target_os = "android")]
-            android::open_settings();
-            cx.notify();
+            self.open_settings(Route::Settings, cx);
         }
     }
 }
 
-fn card(label: &str, focused: bool, icon: Option<Arc<Image>>) -> impl IntoElement {
+fn card(label: &str, focused: bool, icon: Option<ImageSource>) -> impl IntoElement {
+    let media = matches!(icon, Some(ImageSource::Render(_)));
     div()
+        .relative()
+        .overflow_hidden()
         .flex()
         .items_center()
         .justify_center()
         .flex_col()
         .gap_2()
-        .w(px(208.0))
-        .h(px(112.0))
+        .w(rems(13.0))
+        .h(rems(7.0))
         .flex_none()
         .rounded_lg()
         .border_2()
         .border_color(rgb(if focused { 0xf0f0f0 } else { 0x292f39 }))
         .bg(rgb(if focused { 0x3e4c61 } else { 0x232934 }))
-        .when_some(icon, |card, icon| card.child(img(icon).size(px(44.0))))
-        .child(label.to_owned())
+        .when_some(icon, |card, icon| {
+            if media {
+                card.child(
+                    img(icon)
+                        .absolute()
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+            } else {
+                card.child(img(icon).size(px(44.0)))
+            }
+        })
+        .child(
+            div()
+                .when(media, |label| {
+                    label
+                        .absolute()
+                        .bottom_0()
+                        .w_full()
+                        .bg(rgb(0x171c24))
+                        .px_2()
+                })
+                .child(label.to_owned()),
+        )
 }
 
 impl Render for Home {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(px(if self.preferences.compact_ui {
+            14.4
+        } else {
+            16.0
+        }));
+        let clock = chrono::Local::now()
+            .format(if self.preferences.clock24 {
+                "%H:%M"
+            } else {
+                "%-I:%M %p"
+            })
+            .to_string();
+        #[cfg(target_os = "android")]
+        self.match_focused_media(window, cx);
+        #[cfg(target_os = "android")]
+        let (hero, tiles) = self.prepare_artwork(window, cx);
+        #[cfg(target_os = "android")]
+        let hero = hero
+            .map(ImageSource::Render)
+            .unwrap_or_else(|| ImageSource::Image(self.artwork.clone()));
+        #[cfg(not(target_os = "android"))]
+        let hero = ImageSource::Image(self.artwork.clone());
+        let animated_hero = match &hero {
+            ImageSource::Render(image) => Some(image.id.0),
+            _ => None,
+        };
         let focus = self.navigation.focus();
+        let hero_title = match focus {
+            Focus::Shelf { item: Some(id), .. } => self
+                .listings
+                .get(id)
+                .map(|item| item.title.as_str())
+                .or_else(|| {
+                    self.jellyfin_items
+                        .iter()
+                        .find(|(key, _, _)| key == id)
+                        .map(|(_, title, _)| title.as_str())
+                }),
+            _ => None,
+        };
+        #[cfg(target_os = "android")]
+        let hero_title = hero_title.or_else(|| match focus {
+            Focus::Shelf { item: Some(id), .. } => {
+                self.catalog.entry(id).map(|entry| entry.title.as_str())
+            }
+            _ => None,
+        });
         let query = self.search.read(cx).value().trim().to_lowercase();
         let view = div()
             .id("screenroom-home")
@@ -682,21 +804,40 @@ impl Render for Home {
             .capture_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
             .bg(rgb(0x12161d))
             .font_family("Manrope")
             .text_color(rgb(0xf0f0f0))
             .p(px(48.0))
             .flex()
             .flex_col()
-            .gap(px(28.0))
+            .gap(px(24.0))
+            .relative()
+            .when(self.preferences.glow || animated_hero.is_some(), |view| {
+                view.child(div().absolute().top_0().right_0().w(gpui::relative(0.7)).h(gpui::relative(if self.preferences.glow { 0.8 } else { 0.45 })).overflow_hidden()
+                    .child({
+                        let image = img(hero).size_full().object_fit(ObjectFit::Cover);
+                        if let Some(id) = animated_hero {
+                            image.with_animation(id, Animation::new(std::time::Duration::from_millis(180)), |image, progress| image.opacity(progress)).into_any_element()
+                        } else {
+                            image.into_any_element()
+                        }
+                    })
+                    .child(div().absolute().inset_0().bg(linear_gradient(90.0,
+                        linear_color_stop(rgb(0x12161d), 0.0),
+                        linear_color_stop(rgba(0x12161d70), 1.0))))
+                    .child(div().absolute().inset_0().bg(linear_gradient(180.0,
+                        linear_color_stop(rgba(0x12161d00), 0.0),
+                        linear_color_stop(rgb(0x12161d), 1.0)))))
+            })
             .child(
                 div()
                     .flex()
                     .justify_between()
+                    .relative()
+                    .flex_none()
                     .text_xl()
                     .child("Screenroom")
+                    .child(clock)
                     .child(
                         div()
                             .text_color(rgb(if *focus == Focus::Toolbar {
@@ -707,7 +848,11 @@ impl Render for Home {
                             .child("Apps"),
                     ),
             )
-            .children(self.shelves.iter().map(|shelf| {
+            .child(div().relative().flex_none().h(rems(2.0)).text_2xl()
+                .when_some(hero_title, |header, title| header.child(title.to_owned())))
+            .child(div().id("home-shelves").relative().flex_1().min_h_0().flex().flex_col().gap_5()
+                .overflow_y_scroll().track_scroll(&self.scroll)
+                .children(self.shelves.iter().map(|shelf| {
                 let row_focus = match focus {
                     Focus::Shelf { row, item } if row == &shelf.id => Some(item.as_deref()),
                     _ => None,
@@ -747,18 +892,14 @@ impl Render for Home {
                                             .unwrap_or(item);
                                         #[cfg(target_os = "android")]
                                         let label = self.catalog.entry(item).map_or(label, |entry| &entry.title);
-                                        card(label, row_focus == Some(Some(item.as_str())), self.icons.get(item).cloned())
+                                        let icon = self.icons.get(item).cloned().map(ImageSource::Image);
+                                        #[cfg(target_os = "android")]
+                                        let icon = tiles.get(item).cloned().map(ImageSource::Render).or(icon);
+                                        card(label, row_focus == Some(Some(item.as_str())), icon)
                                     }),
                             ),
                     )
-            }))
-            .child(
-                img(self.artwork.clone())
-                    .w(px(416.0))
-                    .h(px(234.0))
-                    .flex_none()
-                    .rounded_lg(),
-            )
+            })))
             .when_some(
                 match self.navigation.route() {
                     Route::ContextActions(Focus::Shelf {
@@ -829,6 +970,14 @@ impl Render for Home {
                     .p_6()
                     .child(self.jellyfin.read(cx).element()),
             )
+        });
+        let view = view.when_some(self.settings_controls(), |view, (title, controls)| {
+            view.child(settings::element(
+                title,
+                &controls,
+                self.settings_select,
+                &self.preferences,
+            ))
         });
         #[cfg(target_os = "android")]
         let view = if let Route::Details(id) = self.navigation.route() {
