@@ -3,7 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val rustLibraries = layout.buildDirectory.dir("rust/jniLibs")
+val debugRustLibraries = layout.buildDirectory.dir("rust/jniLibs")
+val releaseRustLibraries = layout.buildDirectory.dir("rust/releaseJniLibs")
 val upgradeVersion = providers.gradleProperty("screenroomUpgradeVersionCode").map { value ->
     value.toIntOrNull()?.takeIf { it in 2..2_100_000_000 }
         ?: error("screenroomUpgradeVersionCode must be an Android version code greater than 1.")
@@ -29,6 +30,8 @@ android {
     }
 
     buildFeatures { buildConfig = true }
+    // Cargo emits this dependency's standalone cdylib too. Screenroom links its Rust code statically.
+    packaging.jniLibs.excludes += "**/libgpui_mobile.so"
     buildTypes.named("debug") {
         if (upgradeVersion == null) {
             buildConfigField("String", "TMDB_ACCESS_TOKEN", "\"$localTmdbToken\"")
@@ -44,19 +47,22 @@ android {
         java.srcDir("../shared/src/main/java")
         res.srcDir("../app/src/main/res")
         assets.srcDir("../app/src/main/assets")
-        jniLibs.srcDir(rustLibraries)
     }
+    sourceSets["debug"].jniLibs.srcDir(debugRustLibraries)
+    sourceSets["release"].jniLibs.srcDir(releaseRustLibraries)
 }
 
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 
-tasks.register("verifyRustLibraries") {
-    val directory = rustLibraries
-    doLast {
-        check(directory.get().asFile.walkTopDown().any { it.name == "libscreenroom_ui.so" }) {
-            "Build the Rust library with cargo ndk before packaging. See preview/README.md."
+listOf("Debug" to debugRustLibraries, "Release" to releaseRustLibraries).forEach { (variant, directory) ->
+    val verify = tasks.register("verify${variant}RustLibraries") {
+        doLast {
+            check(directory.get().asFile.listFiles().orEmpty().any { abi ->
+                abi.resolve("libscreenroom_ui.so").isFile
+            }) {
+                "Build the $variant Rust library into ${directory.get().asFile}. See preview/README.md."
+            }
         }
     }
+    tasks.matching { it.name == "pre${variant}Build" }.configureEach { dependsOn(verify) }
 }
-
-tasks.named("preBuild") { dependsOn("verifyRustLibraries") }

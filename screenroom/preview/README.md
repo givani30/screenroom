@@ -20,6 +20,26 @@ adb logcat -s ScreenroomRust AndroidRuntime
 
 Xiaomi MiTV AFMU0 firmware `V816.0.11.0.UZFAABX` reports `armeabi-v7a,armeabi`, Vulkan 1.3, and OpenGL ES 3.2. Its recorded Home component is `com.google.android.apps.tv.launcherx/.home.HomeActivity`. See the [TV setup guide](../README.md) for recording and restoring Home before testing routing.
 
+## Optimized Android builds
+
+Build the release native library separately from the debug one. Gradle release only reads `releaseJniLibs`, so a leftover debug library cannot be packaged as release.
+
+```sh
+cargo ndk -t armeabi-v7a -P 29 -o screenroom/preview/build/rust/releaseJniLibs \
+    build --release --locked -p screenroom-ui --lib
+(cd screenroom && ./gradlew :preview:assembleRelease)
+```
+
+The unsigned APK is `screenroom/preview/build/outputs/apk/release/preview-release-unsigned.apk`. Sign it with the key appropriate for the intended installation, then verify the signed APK with the Android SDK build tools. Both commands use the same APK build regardless of how its TMDB access token is configured on the TV.
+
+```sh
+apksigner sign --ks /path/to/screenroom.keystore --out screenroom-release.apk \
+    screenroom/preview/build/outputs/apk/release/preview-release-unsigned.apk
+apksigner verify --print-certs screenroom-release.apk
+```
+
+The default release installs alongside the Kotlin launcher. A release meant to upgrade `local.screenroom` in place needs `-PscreenroomUpgradeVersionCode=<higher-version-code>` and the installed app’s signing key. See the [upgrade and recovery rehearsal](legacy-data.md) before attempting that installation. For performance comparisons, build the optimized Kotlin reference with `(cd screenroom && ./gradlew :app:assembleTvPreview)` and record both APK hashes, the TV firmware, and the renderer used in the run.
+
 ## Device evidence
 
 The API 29 ARMv7 debug preview installed alongside the reference and opened on the Xiaomi. GPUI selected Mali-G310 Vulkan and rendered the toolbar, focus border, Manrope text, and local artwork at 1920 × 1080. The physical remote test covered Up and Down, a held direction, Select on Settings, and Back from Android Settings. Logcat recorded Settings starting, followed by GPUI pause, stop, resume, and window initialization on return. This was a smoke test with an unoptimized build.
@@ -47,6 +67,8 @@ Settings controls the clock format, UI scale, ambient glow, shelf order and visi
 TV listings keep the last successful snapshot across a provider error and clear it when permission is denied. Jellyfin shows cached resume items for the connected account while refreshing. Disconnecting clears the saved resume data. Media artwork uses a bounded on-disk cache and two background workers, with the local backdrop available when an image is unavailable.
 
 Provider fixtures cover listing classification and order, Jellyfin resume parsing, TMDB title disambiguation, and digital offer detection. Live listings, pairing, playback, and Stremio handoff still need acceptance on the TV.
+
+Settings polish for later. The Apps shelf duplicates the TV listings and Jellyfin setup actions already under Settings → Sources. Consider keeping optional setup in Sources, prompting for listings permission only when it is needed, and giving the TMDB token a clear optional label. Jellyfin titles published to Android Watch Next can appear with TV listings permission and no Screenroom pairing. Quick Connect is only needed for direct server resume. Verify what the installed Jellyfin Android TV version publishes before changing the setup flow.
 
 ## Linux and core development
 
