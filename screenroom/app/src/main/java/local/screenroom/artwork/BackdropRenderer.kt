@@ -19,6 +19,7 @@ import coil.request.ImageRequest
 import coil.request.SuccessResult
 import coil.size.Precision
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -84,7 +85,9 @@ internal class BackdropRenderer(private val context: Context) {
                 Color(palette.getMutedColor(palette.getVibrantColor(palette.getDominantColor(neutralAccent.toArgb()))))
                     .also { artworkColors.put(uri, it) }
             } else neutralAccent
+            ensureActive()
             val art = renderBackdrop(bitmap, accent, bg, glow, aspect, framed, ambientOnly).asImageBitmap()
+            ensureActive()
             backdrops.put(key, RenderedBackdrop(art, fullBleed != null))
             android.util.Log.d("ScreenroomArtwork",
                 "${card.packageId} source ${bitmap.width}x${bitmap.height} → backdrop ${art.width}x${art.height} · " +

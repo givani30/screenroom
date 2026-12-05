@@ -26,20 +26,24 @@ class MediaRepository(private val context: Context) {
     val tmdb = TmdbClient(context)
     val trending = MutableStateFlow<Map<String, List<MediaCard>>>(emptyMap())
 
+    private val trendingMutex = Mutex()
     private val trendingUpdated = mutableMapOf<String, Long>()
 
-    suspend fun refreshTrending(force: Boolean) = coroutineScope {
-        listOf("movie", "tv").forEach { type ->
-            launch {
-                val now = SystemClock.elapsedRealtime()
-                if (!force && trendingUpdated[type]?.let { now - it < 30 * 60_000 } == true) return@launch
-                val incoming = tmdb.trending(type)
-                if (incoming != null) {
-                    trending.update { it + (type to incoming) }
-                    trendingUpdated[type] = now
-                } else if (type == "movie") {
-                    trending.update { it - type }
-                    trendingUpdated.remove(type)
+    suspend fun refreshTrending(force: Boolean) = trendingMutex.withLock {
+        coroutineScope {
+            listOf("movie", "tv").forEach { type ->
+                launch {
+                    val now = SystemClock.elapsedRealtime()
+                    if (!force && trendingUpdated[type]?.let { now - it < 30 * 60_000 } == true) return@launch
+                    if (type == "movie") {
+                        val verified = tmdb.cachedTrendingMovies()
+                        trending.update { it + (type to verified) }
+                    }
+                    val incoming = tmdb.trending(type, force)
+                    if (incoming != null) {
+                        trending.update { it + (type to incoming) }
+                        trendingUpdated[type] = now
+                    }
                 }
             }
         }
