@@ -445,7 +445,7 @@ fn matching_titles(
     titles
         .into_iter()
         .filter_map(|title| {
-            let kind = kind.or_else(|| match title.media_type.as_deref() {
+            let kind = kind.or(match title.media_type.as_deref() {
                 Some("movie") => Some(Kind::Movie),
                 Some("tv") => Some(Kind::Tv),
                 _ => None,
