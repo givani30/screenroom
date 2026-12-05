@@ -41,6 +41,7 @@ pub enum Route {
     Sources,
     TmdbToken,
     HomeButton,
+    Credits,
     Jellyfin,
     Details(String),
     ContextActions(Focus),

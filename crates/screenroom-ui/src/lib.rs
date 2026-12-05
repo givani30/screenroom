@@ -66,6 +66,10 @@ struct Home {
     #[cfg(target_os = "android")]
     _jellyfin_updates: Subscription,
     #[cfg(target_os = "android")]
+    home_status: Option<android::HomeStatus>,
+    #[cfg(target_os = "android")]
+    home_status_task: Option<gpui::Task<()>>,
+    #[cfg(target_os = "android")]
     _host_events: gpui::Task<()>,
     _search_events: Subscription,
     _activation: Subscription,
@@ -232,6 +236,10 @@ impl Home {
             jellyfin,
             #[cfg(target_os = "android")]
             _jellyfin_updates: jellyfin_updates,
+            #[cfg(target_os = "android")]
+            home_status: None,
+            #[cfg(target_os = "android")]
+            home_status_task: None,
             #[cfg(target_os = "android")]
             _host_events: host_events,
             _search_events: search_events,
@@ -1175,12 +1183,13 @@ impl Render for Home {
             _ => view,
         };
         let view = view.when_some(self.settings_controls(), |view, (title, controls)| {
-            view.child(settings::element(
-                title,
-                &controls,
-                self.settings_select,
-                &self.preferences,
-            ))
+            let panel =
+                settings::element(title, &controls, self.settings_select, &self.preferences);
+            if title == "Home button" {
+                view.child(panel.children(self.home_status_lines()))
+            } else {
+                view.child(panel)
+            }
         });
         #[cfg(target_os = "android")]
         let view = view.when(self.navigation.route() == &Route::TmdbToken, |view| {

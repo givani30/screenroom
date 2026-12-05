@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use gpui::{IntoElement, div, prelude::*, px, rgb};
+use gpui::{div, prelude::*, px, rgb};
 
 pub const WATCH: &str = "Continue Watching";
 const DISCOVERY: [&str; 3] = ["Trending Movies", "Recommendations", "Trending TV"];
@@ -72,6 +72,7 @@ pub enum Control {
     Scale,
     Glow,
     Android,
+    Credits,
     Row(&'static str),
     Listings,
     Jellyfin,
@@ -110,6 +111,7 @@ impl Control {
                 if preferences.glow { "On" } else { "Off" }
             ),
             Self::Android => "Android Settings".into(),
+            Self::Credits => "Credits".into(),
             Self::Row(name) => format!(
                 "{name} · {}",
                 if preferences.hidden_rows.contains(name) {
@@ -138,6 +140,7 @@ pub const ROOT: &[Control] = &[
     Control::Scale,
     Control::Glow,
     Control::Android,
+    Control::Credits,
 ];
 pub const SOURCES: &[Control] = &[
     Control::Listings,
@@ -156,7 +159,7 @@ pub fn element(
     controls: &[Control],
     selected: Control,
     preferences: &Preferences,
-) -> impl IntoElement {
+) -> gpui::Div {
     div()
         .absolute()
         .top(px(65.0))
@@ -183,6 +186,14 @@ pub fn element(
         .when(title == "Home rows", |panel| {
             panel.child("Select to show or hide a shelf. Left and Right move discovery shelves.")
         })
+        .when(title == "Credits", |panel| {
+            panel
+                .child("This product uses the TMDB API but is not endorsed or certified by TMDB.")
+                .child("Digital availability data from JustWatch.")
+                .child("Artwork and titles belong to their respective providers.")
+                .child("Manrope and Instrument Serif are bundled under the SIL Open Font License.")
+                .child("The Earth backdrop is distributed under the Unsplash License.")
+        })
 }
 
 impl crate::Home {
@@ -199,6 +210,7 @@ impl crate::Home {
             ),
             Route::Sources => ("Sources", SOURCES.to_vec()),
             Route::HomeButton => ("Home button", HOME_BUTTON.to_vec()),
+            Route::Credits => ("Credits", Vec::new()),
             _ => return None,
         })
     }
@@ -208,12 +220,72 @@ impl crate::Home {
         route: screenroom_core::navigation::Route,
         cx: &mut gpui::Context<Self>,
     ) {
+        #[cfg(target_os = "android")]
+        let inspect_home = route == screenroom_core::navigation::Route::HomeButton;
         self.navigation.open(route);
         self.settings_select = self
             .settings_controls()
             .and_then(|(_, controls)| controls.first().copied())
             .unwrap_or(Control::Favorites);
+        #[cfg(target_os = "android")]
+        if inspect_home {
+            self.refresh_home_status(cx);
+        }
         cx.notify();
+    }
+
+    pub fn home_status_lines(&self) -> Vec<String> {
+        #[cfg(target_os = "android")]
+        {
+            let mut lines = Vec::new();
+            match &self.home_status {
+                Some(status) => {
+                    lines.push(format!(
+                        "Android Home · {}",
+                        status.home.as_deref().unwrap_or("Unavailable")
+                    ));
+                    lines.push(format!(
+                        "Display over other apps · {}",
+                        if status.overlay { "Allowed" } else { "Off" }
+                    ));
+                    lines.push(format!(
+                        "Screenroom accessibility · {}",
+                        if status.accessibility {
+                            "Enabled"
+                        } else {
+                            "Off"
+                        }
+                    ));
+                    if status.projectivy {
+                        lines.push("Projectivy's accessibility service is enabled.".into());
+                    }
+                }
+                None => lines.push("Home status · checking".into()),
+            }
+            lines
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            vec!["Home status is available in the Android TV build.".into()]
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn refresh_home_status(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.home_status_task.is_some() {
+            return;
+        }
+        let request = cx
+            .background_executor()
+            .spawn(async { crate::android::home_status() });
+        self.home_status_task = Some(cx.spawn(async move |home, cx| {
+            let status = request.await;
+            let _ = home.update(cx, |home, cx| {
+                home.home_status = status;
+                home.home_status_task = None;
+                cx.notify();
+            });
+        }));
     }
 
     pub fn settings_key(
@@ -226,6 +298,14 @@ impl crate::Home {
         let Some((_, controls)) = self.settings_controls() else {
             return;
         };
+        if controls.is_empty() {
+            if key == "escape" {
+                self.navigation.back();
+                self.settings_select = Control::Credits;
+                cx.notify();
+            }
+            return;
+        }
         let index = controls
             .iter()
             .position(|control| *control == self.settings_select)
@@ -244,6 +324,7 @@ impl crate::Home {
                     Route::HomeRows => Control::Rows,
                     Route::Sources => Control::Sources,
                     Route::HomeButton => Control::HomeButton,
+                    Route::Credits => Control::Credits,
                     _ => Control::Favorites,
                 };
                 self.navigation.back();
@@ -254,6 +335,7 @@ impl crate::Home {
                 Control::Rows => self.open_settings(Route::HomeRows, cx),
                 Control::Sources => self.open_settings(Route::Sources, cx),
                 Control::HomeButton => self.open_settings(Route::HomeButton, cx),
+                Control::Credits => self.open_settings(Route::Credits, cx),
                 Control::Clock => {
                     self.preferences.clock24 = !self.preferences.clock24;
                     self.apply_settings(cx);

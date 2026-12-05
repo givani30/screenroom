@@ -322,6 +322,20 @@ pub fn open_home_setting(control: crate::settings::Control) {
     }
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct HomeStatus {
+    pub home: Option<String>,
+    pub overlay: bool,
+    pub accessibility: bool,
+    pub projectivy: bool,
+}
+
+pub fn home_status() -> Option<HomeStatus> {
+    read_string(jni_str!("homeStatus"))
+        .ok()
+        .and_then(|value| serde_json::from_str(&value).ok())
+}
+
 pub fn load_content_artwork(uri: &str) -> Option<Vec<u8>> {
     with_env(|env| {
         let activity = activity(env)?;
