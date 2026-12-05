@@ -3,6 +3,11 @@ package local.screenroom
 import android.content.Context
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONException
@@ -103,10 +108,32 @@ class TmdbClient(context: Context) {
         if (token.isBlank()) return null
         val language = Uri.encode(Locale.getDefault().toLanguageTag())
         return catalogRequest {
-            get("/trending/$type/week?language=$language").getJSONArray("results").objects()
-                .mapNotNull { parse(it, type) }.distinctBy { it.id }.take(20).map(CatalogEntry::toCard)
+            val entries = get("/trending/$type/week?language=$language").getJSONArray("results").objects()
+                .mapNotNull { parse(it, type) }.distinctBy { it.id }.take(20)
+            val available = if (type == "movie") digitallyAvailableMovies(entries) else entries
+            available.map(CatalogEntry::toCard)
         }
     }
+
+    private suspend fun digitallyAvailableMovies(entries: List<CatalogEntry>): List<CatalogEntry> = coroutineScope {
+        val requests = Semaphore(5)
+        entries.map { entry ->
+            async {
+                requests.withPermit {
+                    val available = catalogRequest {
+                        val markets = get("/movie/${entry.id}/watch/providers").getJSONObject("results")
+                        markets.keys().asSequence().any { market ->
+                            val providers = markets.optJSONObject(market)
+                            digitalOfferTypes.any { type -> (providers?.optJSONArray(type)?.length() ?: 0) > 0 }
+                        }
+                    }
+                    entry.takeIf { available == true }
+                }
+            }
+        }.awaitAll().filterNotNull()
+    }
+
+    private val digitalOfferTypes = listOf("flatrate", "free", "ads", "rent", "buy")
 
     internal suspend fun details(entry: CatalogEntry): CatalogDetailsData? = catalogRequest {
         val language = Uri.encode(Locale.getDefault().toLanguageTag())

@@ -56,5 +56,6 @@ fun SourceFields(feeds: MediaRepository, refresh: () -> Unit) {
 fun ArtworkCredits() {
     Image(painterResource(R.drawable.tmdb_logo), "The Movie Database", Modifier.size(72.dp, 52.dp))
     Text("This product uses the TMDB API but is not endorsed or certified by TMDB.",
-        modifier = Modifier.widthIn(max = 540.dp), color = Color(0xffaeb5c0))
+        modifier = Modifier.widthIn(max = 540.dp), color = secondaryText)
+    Text("Digital availability data from JustWatch.", color = secondaryText)
 }
