@@ -9,7 +9,7 @@
         <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.HOME"/></intent>
         <provider android:authorities="android.media.tv"/>
     </queries>
-    <application android:label="Screenroom" android:banner="@drawable/backdrop" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
+    <application android:label="Screenroom" android:icon="@mipmap/ic_screenroom" android:banner="@drawable/screenroom_tv_banner" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
         <service android:name=".HomeOverride" android:exported="true"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE" android:label="Screenroom Home button">
             <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
