@@ -132,6 +132,7 @@ impl Catalog {
         backdrop: ImageSource,
         poster: Option<ImageSource>,
         window: &Window,
+        cx: &Context<Home>,
     ) -> impl IntoElement {
         let playable = self.playable(stremio_installed);
         let play_focused = playable && self.play_focused;
@@ -168,12 +169,20 @@ impl Catalog {
                     .gap_4()
                     .px(rems(2.25))
                     .py(rems(1.25))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .child(details_button("‹ Back", !play_focused)),
-                    )
+                    .child(div().flex().flex_none().child(crate::modal_button(
+                        "Back",
+                        !play_focused,
+                        details_button("‹ Back", !play_focused),
+                        cx,
+                        |home, _, cx| {
+                            if matches!(home.navigation.route(), Route::Details(_)) {
+                                home.navigation.back();
+                                home.catalog.close();
+                                home.scroll_to_focus();
+                                cx.notify();
+                            }
+                        },
+                    )))
                     .when_some(self.details_entry.as_ref(), |panel, entry| {
                         let details = self.details.as_ref();
                         let metadata = screenroom_core::details::metadata_line(
@@ -249,12 +258,21 @@ impl Catalog {
                         )
                     })
                     .when(playable, |panel| {
-                        panel.child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .child(details_button("Open in Stremio", play_focused)),
-                        )
+                        panel.child(div().flex().flex_none().child(crate::modal_button(
+                            "Open in Stremio",
+                            play_focused,
+                            details_button("Open in Stremio", play_focused),
+                            cx,
+                            |home, _, _| {
+                                if matches!(home.navigation.route(), Route::Details(_))
+                                    && home
+                                        .catalog
+                                        .playable(home.launcher.app("com.stremio.one").is_some())
+                                {
+                                    home.catalog.play();
+                                }
+                            },
+                        )))
                     })
                     .child(div().flex_none().text_xs().text_color(rgb(0xaeb5c0)).child(
                         "This product uses the TMDB API but is not endorsed or certified by TMDB.",

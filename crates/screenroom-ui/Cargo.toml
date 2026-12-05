@@ -18,7 +18,7 @@ chrono = "0.4"
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["wayland", "x11"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile.git", rev = "5f6afdb570ac2d14f239c8b1e81e483392e9afdd", default-features = false }
+gpui-mobile = { path = "../../vendor/gpui-mobile", default-features = false }
 android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"
 gpui-pre-wgpu = "=0.3.12"

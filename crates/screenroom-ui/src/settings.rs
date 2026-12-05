@@ -178,17 +178,31 @@ pub fn panel_heading(title: &str) -> gpui::Div {
         .child(title.to_owned())
 }
 
-fn setting(control: Control, selected: Control, preferences: &Preferences) -> gpui::Div {
+fn setting(
+    control: Control,
+    selected: Control,
+    preferences: &Preferences,
+    cx: &gpui::Context<crate::Home>,
+) -> impl gpui::IntoElement {
+    let label = control.label(preferences);
     let focused = control == selected;
-    div()
-        .flex_none()
+    let contents = div()
         .px_3()
         .py_2()
         .rounded_md()
         .border_1()
         .border_color(rgba(if focused { 0xe6ebf4ff } else { 0xaeb5c034 }))
         .bg(rgb(if focused { 0x262d38 } else { 0x181d26 }))
-        .child(control.label(preferences))
+        .child(label.clone());
+    crate::modal_button(label, focused, contents, cx, move |home, window, cx| {
+        if home
+            .settings_controls()
+            .is_some_and(|(_, controls)| controls.contains(&control))
+        {
+            home.settings_select = control;
+            home.settings_key("enter", window, cx);
+        }
+    })
 }
 
 pub fn element(
@@ -197,6 +211,7 @@ pub fn element(
     selected: Control,
     preferences: &Preferences,
     scroll: &gpui::ScrollHandle,
+    cx: &gpui::Context<crate::Home>,
 ) -> gpui::Stateful<gpui::Div> {
     panel_surface()
         .id("settings-panel")
@@ -225,7 +240,7 @@ pub fn element(
                             .children(
                                 group
                                     .iter()
-                                    .map(|control| setting(*control, selected, preferences)),
+                                    .map(|control| setting(*control, selected, preferences, cx)),
                             )
                     }),
                 ),
@@ -235,7 +250,7 @@ pub fn element(
             panel.children(
                 controls
                     .iter()
-                    .map(|control| setting(*control, selected, preferences)),
+                    .map(|control| setting(*control, selected, preferences, cx)),
             )
         })
         .when(title == "Home rows", |panel| {

@@ -320,7 +320,12 @@ impl JellyfinPanel {
         cx.notify();
     }
 
-    pub fn element(&self) -> impl IntoElement {
+    pub fn element(&self, cx: &Context<crate::Home>) -> impl IntoElement {
+        let connect = if self.pairing.is_some() {
+            "Cancel pairing"
+        } else {
+            "Quick Connect"
+        };
         div()
             .flex()
             .flex_col()
@@ -332,18 +337,35 @@ impl JellyfinPanel {
                 div()
                     .flex()
                     .gap_3()
-                    .child(control(
-                        if self.pairing.is_some() {
-                            "Cancel pairing"
-                        } else {
-                            "Quick Connect"
-                        },
-                        self.control == Control::Connect,
-                    ))
+                    .child(self.action_button(connect, Control::Connect, cx))
                     .when(self.paired, |row| {
-                        row.child(control("Disconnect", self.control == Control::Disconnect))
+                        row.child(self.action_button("Disconnect", Control::Disconnect, cx))
                     }),
             )
+    }
+
+    fn action_button(
+        &self,
+        label: &'static str,
+        action: Control,
+        cx: &Context<crate::Home>,
+    ) -> impl IntoElement {
+        let selected = self.control == action;
+        crate::modal_button(
+            label,
+            selected,
+            control(label, selected),
+            cx,
+            move |home, window, cx| {
+                if home.navigation.route() == &screenroom_core::navigation::Route::Jellyfin {
+                    home.keyboard_focus.focus(window, cx);
+                    home.jellyfin.update(cx, |panel, cx| {
+                        panel.control = action;
+                        panel.select(window, cx);
+                    });
+                }
+            },
+        )
     }
 }
 

@@ -63,6 +63,9 @@ class HomeActivity : GpuiInputActivity() {
         super.onDestroy()
     }
 
+    fun accessibilityHost(): android.view.View? =
+        findViewById<android.view.ViewGroup>(android.R.id.content)?.getChildAt(0)
+
     fun requestedGraphicsBackend(): String = BuildConfig.GRAPHICS_BACKEND
 
     fun launcherSnapshot(): String {

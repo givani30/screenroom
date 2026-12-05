@@ -54,7 +54,7 @@ Favorites now follow the reference flow. Select in **Edit favorites**, or long S
 
 The Rust renderer now opens one graphics API at a time. Automatic mode tries Vulkan first, then GLES if initialization fails. Build with `-PscreenroomGraphicsBackend=gles` or `-PscreenroomGraphicsBackend=vulkan` to exercise either backend independently. Check the selected adapter in logcat and confirm the screen renders, then launch an app and return to check surface recreation. The existing device evidence covers Vulkan. The new fallback path, independent GLES rendering, physical Home via the fallback service, reboot, HDMI-CEC, and TalkBack still need device acceptance. [GPUI Mobile renderer issue](https://github.com/itsbalamurali/gpui-mobile/issues/66)
 
-GPUI exposes an AccessKit 0.24.1 tree. The Android window in this GPUI Mobile revision leaves the GPUI accessibility callbacks unimplemented. AccessKit's Android adapter 0.7.5 uses the same tree types and can attach to the native host view. [AccessKit Android adapter](https://github.com/AccessKit/accesskit/tree/main/adapters/android)
+The Android host attaches AccessKit's Android adapter 0.7.5 to the NativeActivity content view. The Home toolbar and shelves, app drawer, Settings, app options, catalog details, and media setup expose labelled controls. Activation uses the same launcher actions as the remote. TalkBack traversal, launch and return, and focus across modal dismissal still need device acceptance. [AccessKit Android adapter](https://docs.rs/accesskit_android/0.7.5/accesskit_android/)
 
 ## Media preview
 
@@ -79,4 +79,4 @@ cargo test --locked -p screenroom-core -p screenroom-media
 
 `cargo run -p screenroom-ui` renders the shared Home from local fixtures (favorites, app drawer, settings, media rows with TV listings and Jellyfin progress) without Android services or network access, so navigation and layout changes can be checked on the desktop. `cargo test --locked --workspace` covers randomized navigation invariants, drawer search resolution, listing classification and ordering, Jellyfin resume parsing, and TMDB title disambiguation. Fonts are loaded from the same resource files as the Android app.
 
-The preview pins GPUI and its renderer at 0.3.12 and GPUI Mobile at Git revision `5f6afdb570ac2d14f239c8b1e81e483392e9afdd`. The pinned renderer carries a local Android-only backend selection patch. The Java IME host comes from the same GPUI Mobile revision and is included under Apache 2.0.
+The preview pins GPUI and its renderer at 0.3.12 and GPUI Mobile at Git revision `5f6afdb570ac2d14f239c8b1e81e483392e9afdd`. The renderer and GPUI Mobile snapshot carry local Android patches for backend selection and accessibility. The Java IME host comes from the same GPUI Mobile revision and is included under Apache 2.0.

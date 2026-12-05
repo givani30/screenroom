@@ -43,7 +43,7 @@ impl TokenPanel {
         self.selection == 0
     }
 
-    pub fn element(&self) -> impl IntoElement {
+    pub fn element(&self, cx: &Context<Home>) -> impl IntoElement {
         div()
             .absolute()
             .top(px(110.0))
@@ -62,15 +62,27 @@ impl TokenPanel {
                     .into_iter()
                     .enumerate()
                     .map(|(index, label)| {
-                        div()
+                        let selected = self.selection == index + 1;
+                        let contents = div()
                             .p_2()
                             .rounded_md()
-                            .bg(rgb(if self.selection == index + 1 {
-                                0x465b76
-                            } else {
-                                0x303743
-                            }))
-                            .child(label)
+                            .bg(rgb(if selected { 0x465b76 } else { 0x303743 }))
+                            .child(label);
+                        crate::modal_button(
+                            label,
+                            selected,
+                            contents,
+                            cx,
+                            move |home, window, cx| {
+                                if home.navigation.route()
+                                    == &screenroom_core::navigation::Route::TmdbToken
+                                {
+                                    home.token_panel.selection = index + 1;
+                                    home.keyboard_focus.focus(window, cx);
+                                    home.save_tmdb_token(window, cx);
+                                }
+                            },
+                        )
                     }),
             )
             .when(!self.status.is_empty(), |panel| {
