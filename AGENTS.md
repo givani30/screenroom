@@ -2,15 +2,12 @@
 
 ## Development and verification efficiency
 
-- Treat the Linux GPUI application as the primary development and verification environment.
-- Batch related implementation changes before performing integration checks.
-- Do not build, install or launch Android APKs after individual component changes.
-- Reserve physical-device testing for completed milestones, Android-specific functionality, rendering compatibility and performance measurements.
-- Do not request manual user verification unless automated verification is genuinely insufficient.
-- Avoid repeatedly validating unchanged functionality.
-- When device access is unavailable, continue implementing independent workstreams rather than stopping.
-- Prefer comprehensive implementation passes followed by consolidated verification over repetitive implementation–deployment–inspection cycles.
-- Optimize for completed functionality per development session, not the number of intermediate checkpoints verified.
+- Treat verification as engineering work with a cost. Match its depth to the change’s risk, complexity, and reversibility. Account for runtime, inference and context use, tool overhead, and human intervention.
+- Batch related changes before checking them. During development, prefer the cheapest targeted check that provides enough evidence. Run comprehensive checks at meaningful integration boundaries.
+- Reuse evidence when the relevant implementation and test conditions are unchanged. Reinspect screenshots, logs, or runtime state only to resolve a specific question. Before an expensive check, identify which engineering decision or acceptance gate its result could change.
+- Use the Linux GPUI fixture as the primary development environment. Reserve Android builds and physical-device runs for completed milestones and questions that depend on Android, the renderer, or device performance.
+- Request manual verification only when automation cannot provide sufficient evidence. When device access is unavailable, keep working on independent changes.
+- Optimize for reliable, completed functionality per unit of time.
 
 ## Project conventions
 
