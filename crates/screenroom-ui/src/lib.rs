@@ -96,7 +96,14 @@ impl Home {
                 home.drawer_press = None;
             }
             if matches!(event, InputEvent::PressEnter { .. }) {
-                home.move_drawer_focus(true, window, cx);
+                let query = home.search.read(cx).value();
+                if query.trim().is_empty() {
+                    home.move_drawer_focus(true, window, cx);
+                } else {
+                    let selection = home.launcher.first_match(&query).map(|app| app.id.clone());
+                    home.drawer_selection = selection;
+                    home.activate_drawer_selection(cx);
+                }
             }
             #[cfg(target_os = "android")]
             match event {
@@ -484,6 +491,25 @@ impl Home {
         cx.notify();
     }
 
+    fn activate_drawer_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.drawer_selection.clone() else {
+            return;
+        };
+        let query = self.search.read(cx).value();
+        if !self.launcher.matches(&query, &id) {
+            return;
+        }
+        if self.navigation.route() == &Route::EditFavorites {
+            self.launcher.set_pinned(&id, !self.launcher.is_pinned(&id));
+            self.save_favorites(cx);
+        } else {
+            #[cfg(target_os = "android")]
+            android::launch_app(&id);
+            #[cfg(target_os = "linux")]
+            log::info!("Launch fixture app {id}");
+        }
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         #[cfg(target_os = "android")]
@@ -720,10 +746,7 @@ impl Home {
         if self.drawer_open() {
             if let Some((started, id)) = self.drawer_press.take()
                 && self.drawer_selection.as_ref() == Some(&id)
-                && self
-                    .launcher
-                    .matching_apps(&self.search.read(cx).value())
-                    .any(|app| app.id == id)
+                && self.launcher.matches(&self.search.read(cx).value(), &id)
             {
                 if started.elapsed().as_millis() >= 500 {
                     self.navigation.open(Route::AppActions(id));
