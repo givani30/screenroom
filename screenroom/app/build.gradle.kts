@@ -9,7 +9,12 @@ val envValues = providers.fileContents(env).asText.orNull.orEmpty().lineSequence
     val parts = line.trim().removePrefix("export ").split('=', limit = 2)
     if (parts.size == 2) parts[0].trim() to parts[1].trim().trim('"', '\'') else null
 }.toMap()
-val tmdbToken = (envValues["TMDB_ACCESS_TOKEN"] ?: envValues["TVDB_LOCAL_ACCESS_TOKEN"]).orEmpty()
+val rehearsalVersion = providers.gradleProperty("screenroomLegacyVersionCode").map { value ->
+    value.toIntOrNull()?.takeIf { it in 1..2_100_000_000 }
+        ?: error("screenroomLegacyVersionCode must be a positive Android version code.")
+}.orNull
+val tmdbToken = if (rehearsalVersion != null) ""
+    else (envValues["TMDB_ACCESS_TOKEN"] ?: envValues["TVDB_LOCAL_ACCESS_TOKEN"]).orEmpty()
 require(tmdbToken.isEmpty() || tmdbToken.matches(Regex("[A-Za-z0-9._-]+"))) {
     "The TMDB token in .env has an invalid format."
 }
@@ -21,7 +26,7 @@ android {
         applicationId = "local.screenroom"
         minSdk = 29
         targetSdk = 34
-        versionCode = 1
+        versionCode = rehearsalVersion ?: 1
         versionName = "0.1"
         buildConfigField("String", "TMDB_ACCESS_TOKEN", "\"$tmdbToken\"")
     }
