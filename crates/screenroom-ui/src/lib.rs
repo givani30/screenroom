@@ -1,0 +1,596 @@
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc, time::Instant};
+
+use gpui::{
+    App, Context, Entity, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, KeyUpEvent,
+    Render, ScrollHandle, Subscription, Window, WindowOptions, div, img, prelude::*, px, rgb,
+};
+use gpui_kit::component::{
+    Root, Theme, ThemeMode,
+    input::{Input, InputEvent, InputState},
+};
+use screenroom_core::launcher::Launcher;
+use screenroom_core::navigation::{Direction, Focus, HomeNavigation, Route, Shelf};
+
+#[cfg(target_os = "android")]
+mod android;
+
+struct Home {
+    keyboard_focus: FocusHandle,
+    navigation: HomeNavigation,
+    shelves: Vec<Shelf>,
+    scroll: ScrollHandle,
+    artwork: Arc<Image>,
+    select_press: Option<(Instant, Focus)>,
+    search: Entity<InputState>,
+    launcher: Launcher,
+    icons: BTreeMap<String, Arc<Image>>,
+    drawer_selection: Option<String>,
+    drawer_scroll: ScrollHandle,
+    favorites_scroll: ScrollHandle,
+    #[cfg(target_os = "android")]
+    loaded_preferences: bool,
+    #[cfg(target_os = "android")]
+    refresh: Option<gpui::Task<()>>,
+    #[cfg(target_os = "android")]
+    _host_events: gpui::Task<()>,
+    _search_events: Subscription,
+    _activation: Subscription,
+}
+
+impl Home {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let shelves = vec![
+            Shelf {
+                id: "favorites".into(),
+                items: Vec::new(),
+                visible: true,
+                show_empty_target: true,
+            },
+            Shelf {
+                id: "apps".into(),
+                items: ["Settings", "Installed apps", "Edit favorites"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                visible: true,
+                show_empty_target: false,
+            },
+        ];
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find installed apps"));
+        let search_events = cx.subscribe_in(&search, window, |home, _, event, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                home.drawer_selection = None;
+            }
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                home.move_drawer_focus(true, window, cx);
+            }
+            #[cfg(target_os = "android")]
+            match event {
+                InputEvent::Focus => gpui_mobile::show_keyboard(),
+                InputEvent::Blur => gpui_mobile::hide_keyboard(),
+                _ => {}
+            }
+            cx.notify();
+        });
+        let activation = cx.observe_window_activation(window, |home, window, _cx| {
+            if !window.is_window_active() {
+                home.select_press = None;
+            } else {
+                #[cfg(target_os = "android")]
+                home.refresh_apps(window, _cx);
+            }
+        });
+        #[cfg(target_os = "android")]
+        let host_events = cx.spawn_in(window, async move |home, cx| {
+            let events = android::host_events();
+            while let Ok(event) = events.recv().await {
+                if cx
+                    .update(|window, cx| {
+                        let _ = home.update(cx, |home, cx| match event {
+                            android::HostEvent::Home => {
+                                home.navigation.home();
+                                home.select_press = None;
+                                home.keyboard_focus.focus(window, cx);
+                                home.scroll.scroll_to_item(0);
+                                cx.notify();
+                            }
+                            android::HostEvent::PackagesChanged => home.refresh_apps(window, cx),
+                        });
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let mut home = Self {
+            keyboard_focus: cx.focus_handle(),
+            navigation: HomeNavigation::new(shelves.clone()),
+            shelves,
+            scroll: ScrollHandle::new(),
+            artwork: Arc::new(Image::from_bytes(
+                ImageFormat::Jpeg,
+                include_bytes!("../../../screenroom/app/src/main/res/drawable-nodpi/backdrop.jpg")
+                    .to_vec(),
+            )),
+            select_press: None,
+            search,
+            launcher: Launcher::default(),
+            icons: BTreeMap::new(),
+            drawer_selection: None,
+            drawer_scroll: ScrollHandle::new(),
+            favorites_scroll: ScrollHandle::new(),
+            #[cfg(target_os = "android")]
+            loaded_preferences: false,
+            #[cfg(target_os = "android")]
+            refresh: None,
+            #[cfg(target_os = "android")]
+            _host_events: host_events,
+            _search_events: search_events,
+            _activation: activation,
+        };
+        #[cfg(target_os = "android")]
+        home.refresh_apps(window, cx);
+        #[cfg(target_os = "linux")]
+        {
+            use screenroom_core::launcher::TvApp;
+            home.launcher.replace_apps(
+                [
+                    ("music", "Music"),
+                    ("photos", "Photos"),
+                    ("videos", "Videos"),
+                ]
+                .map(|(id, label)| TvApp {
+                    id: id.into(),
+                    label: label.into(),
+                })
+                .to_vec(),
+            );
+        }
+        home
+    }
+
+    #[cfg(target_os = "android")]
+    fn refresh_apps(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let snapshot = cx
+            .background_executor()
+            .spawn(async { android::launcher_snapshot() });
+        self.refresh = Some(
+            cx.spawn_in(window, async move |home, cx| match snapshot.await {
+                Ok(snapshot) => {
+                    let _ = home.update(cx, |home, cx| {
+                        home.launcher.replace_apps(snapshot.apps);
+                        home.icons = snapshot.icons;
+                        if !home.loaded_preferences {
+                            let favorites = snapshot.favorites.unwrap_or_else(default_favorites);
+                            home.launcher.restore_favorites(favorites);
+                            home.loaded_preferences = true;
+                        }
+                        home.sync_shelves();
+                        cx.notify();
+                    });
+                }
+                Err(error) => log::error!("Could not refresh installed apps: {error}"),
+            }),
+        );
+    }
+
+    fn sync_shelves(&mut self) {
+        self.shelves[0].items = self
+            .launcher
+            .visible_favorites()
+            .map(|app| app.id.clone())
+            .collect();
+        self.navigation.replace_shelves(self.shelves.clone());
+    }
+
+    fn save_favorites(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "android")]
+        {
+            self.loaded_preferences = true;
+            android::save_favorites(self.launcher.favorite_ids());
+        }
+        self.sync_shelves();
+        cx.notify();
+    }
+
+    fn drawer_open(&self) -> bool {
+        matches!(
+            self.navigation.route(),
+            Route::AppDrawer | Route::EditFavorites
+        )
+    }
+
+    fn open_drawer(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |search, cx| search.set_value("", window, cx));
+        self.drawer_selection = self
+            .launcher
+            .matching_apps("")
+            .next()
+            .map(|app| app.id.clone());
+        self.navigation.open(route);
+        #[cfg(target_os = "android")]
+        self.refresh_apps(window, cx);
+        cx.notify();
+    }
+
+    fn move_drawer_focus(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).value();
+        let apps: Vec<_> = self.launcher.matching_apps(&query).collect();
+        let index = self
+            .drawer_selection
+            .as_deref()
+            .and_then(|id| apps.iter().position(|app| app.id == id));
+        let next = match (index, down) {
+            (None, false) => None,
+            (None, true) => Some(0),
+            (Some(index), false) => index.checked_sub(1),
+            (Some(index), true) => Some((index + 1).min(apps.len() - 1)),
+        };
+        self.drawer_selection = next
+            .and_then(|index| apps.get(index))
+            .map(|app| app.id.clone());
+        if let Some(index) = next.filter(|_| self.drawer_selection.is_some()) {
+            self.keyboard_focus.focus(window, cx);
+            self.drawer_scroll.scroll_to_item(index);
+        } else {
+            self.search.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        if self.drawer_open() {
+            match key {
+                "down" | "up" => self.move_drawer_focus(key == "down", window, cx),
+                "left" | "right"
+                    if self.navigation.route() == &Route::EditFavorites
+                        && let Some(id) = self.drawer_selection.as_deref() =>
+                {
+                    self.launcher
+                        .move_pin(id, if key == "left" { -1 } else { 1 });
+                    self.save_favorites(cx);
+                }
+                "escape" => {
+                    if self.search.read(cx).focus_handle(cx).is_focused(window) {
+                        self.move_drawer_focus(true, window, cx);
+                        self.keyboard_focus.focus(window, cx);
+                    } else {
+                        self.navigation.back();
+                        self.keyboard_focus.focus(window, cx);
+                    }
+                    cx.notify();
+                }
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if key == "enter" {
+            self.select_press
+                .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
+            cx.stop_propagation();
+            return;
+        }
+        if key == "escape" && self.navigation.back() {
+            self.select_press = None;
+            self.keyboard_focus.focus(window, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.navigation.route() != &Route::Home {
+            cx.stop_propagation();
+            return;
+        }
+        let direction = match key {
+            "up" => Direction::Up,
+            "down" => Direction::Down,
+            "left" => Direction::Left,
+            "right" => Direction::Right,
+            _ => return,
+        };
+        self.navigation.move_focus(direction);
+        let index = match self.navigation.focus() {
+            Focus::Toolbar => Some(0),
+            Focus::Shelf { row, .. } => self
+                .shelves
+                .iter()
+                .position(|shelf| shelf.id == *row)
+                .map(|index| index + 1),
+        };
+        if let Some(index) = index {
+            self.scroll.scroll_to_item(index);
+        }
+        if let Focus::Shelf {
+            row,
+            item: Some(item),
+        } = self.navigation.focus()
+            && row == "favorites"
+            && let Some(index) = self.shelves[0].items.iter().position(|id| id == item)
+        {
+            self.favorites_scroll.scroll_to_item(index);
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key != "enter" {
+            return;
+        }
+        if self.drawer_open() {
+            if let Some(id) = self.drawer_selection.clone() {
+                if self.navigation.route() == &Route::EditFavorites {
+                    self.launcher.set_pinned(&id, !self.launcher.is_pinned(&id));
+                    self.save_favorites(cx);
+                } else {
+                    #[cfg(target_os = "android")]
+                    android::launch_app(&id);
+                }
+                cx.stop_propagation();
+            }
+            return;
+        }
+        cx.stop_propagation();
+        let Some((started, origin)) = self.select_press.take() else {
+            return;
+        };
+        if &origin != self.navigation.focus() {
+            return;
+        }
+        if origin == Focus::Toolbar {
+            self.open_drawer(Route::AppDrawer, window, cx);
+            return;
+        }
+        let Focus::Shelf { row, item } = &origin else {
+            return;
+        };
+        if row == "favorites" {
+            match item {
+                None => self.open_drawer(Route::EditFavorites, window, cx),
+                Some(id) if started.elapsed().as_millis() >= 500 => {
+                    self.open_drawer(Route::EditFavorites, window, cx);
+                    self.drawer_selection = Some(id.clone());
+                    self.keyboard_focus.focus(window, cx);
+                }
+                Some(_id) => {
+                    #[cfg(target_os = "android")]
+                    android::launch_app(_id);
+                }
+            }
+            return;
+        }
+        let drawer = match item.as_deref() {
+            Some("Installed apps") => Some(Route::AppDrawer),
+            Some("Edit favorites") => Some(Route::EditFavorites),
+            _ => None,
+        };
+        if let Some(drawer) = drawer {
+            self.open_drawer(drawer, window, cx);
+            return;
+        }
+        if item.as_deref() != Some("Settings") {
+            return;
+        }
+        if self.navigation.route() == &Route::Home && started.elapsed().as_millis() >= 500 {
+            self.navigation.open(Route::ContextActions(origin));
+            cx.notify();
+        } else {
+            self.navigation.back();
+            #[cfg(target_os = "android")]
+            android::open_settings();
+            cx.notify();
+        }
+    }
+}
+
+fn card(label: &str, focused: bool, icon: Option<Arc<Image>>) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_col()
+        .gap_2()
+        .w(px(208.0))
+        .h(px(112.0))
+        .flex_none()
+        .rounded_lg()
+        .border_2()
+        .border_color(rgb(if focused { 0xf0f0f0 } else { 0x292f39 }))
+        .bg(rgb(if focused { 0x3e4c61 } else { 0x232934 }))
+        .when_some(icon, |card, icon| card.child(img(icon).size(px(44.0))))
+        .child(label.to_owned())
+}
+
+impl Render for Home {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focus = self.navigation.focus();
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        div()
+            .id("screenroom-home")
+            .track_focus(&self.keyboard_focus)
+            .capture_key_down(cx.listener(Self::key_down))
+            .on_key_up(cx.listener(Self::key_up))
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .bg(rgb(0x12161d))
+            .font_family("Manrope")
+            .text_color(rgb(0xf0f0f0))
+            .p(px(48.0))
+            .flex()
+            .flex_col()
+            .gap(px(28.0))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_xl()
+                    .child("Screenroom")
+                    .child(
+                        div()
+                            .text_color(rgb(if *focus == Focus::Toolbar {
+                                0xffffff
+                            } else {
+                                0x9ca9bb
+                            }))
+                            .child("Apps"),
+                    ),
+            )
+            .children(self.shelves.iter().map(|shelf| {
+                let row_focus = match focus {
+                    Focus::Shelf { row, item } if row == &shelf.id => Some(item.as_deref()),
+                    _ => None,
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .gap_3()
+                    .child(if shelf.id == "favorites" {
+                        "Favorites"
+                    } else {
+                        "Apps"
+                    })
+                    .child(
+                        div()
+                            .id(shelf.id.clone())
+                            .flex()
+                            .gap_3()
+                            .overflow_x_scroll()
+                            .when(shelf.id == "favorites", |row| row.track_scroll(&self.favorites_scroll))
+                            .when(shelf.items.is_empty(), |row| {
+                                row.child(card("Add favorites", row_focus == Some(None), None))
+                            })
+                            .children(
+                                shelf
+                                    .items
+                                    .iter()
+                                    .map(|item| {
+                                        let label = self.launcher.app(item).map_or(item.as_str(), |app| app.label.as_str());
+                                        card(label, row_focus == Some(Some(item.as_str())), self.icons.get(item).cloned())
+                                    }),
+                            ),
+                    )
+            }))
+            .child(
+                img(self.artwork.clone())
+                    .w(px(416.0))
+                    .h(px(234.0))
+                    .flex_none()
+                    .rounded_lg(),
+            )
+            .when_some(
+                match self.navigation.route() {
+                    Route::ContextActions(Focus::Shelf {
+                        item: Some(item), ..
+                    }) => Some(item.clone()),
+                    _ => None,
+                },
+                |view, item| {
+                    view.child(
+                        div()
+                            .absolute()
+                            .top(px(150.0))
+                            .left(px(135.0))
+                            .right(px(135.0))
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .rounded_lg()
+                            .bg(rgb(0x232934))
+                            .p_6()
+                            .child(item)
+                            .child(card("Open Settings", true, None)),
+                    )
+                },
+            )
+            .when(self.drawer_open(), |view| {
+                let editing = self.navigation.route() == &Route::EditFavorites;
+                let matches: Vec<_> = self.launcher.matching_apps(&query).collect();
+                view.child(
+                    div()
+                        .absolute()
+                        .top(px(110.0))
+                        .left(px(110.0))
+                        .right(px(110.0))
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .rounded_lg()
+                        .bg(rgb(0x232934))
+                        .p_6()
+                        .child(if editing { "Edit favorites" } else { "Installed apps" })
+                        .child(Input::new(&self.search))
+                        .when(editing, |panel| panel.child("Select to pin or unpin. Left and Right change the order of pinned apps."))
+                        .child(div().id("drawer-results").flex().flex_col().gap_2()
+                            .max_h(px(240.0)).overflow_y_scroll().track_scroll(&self.drawer_scroll)
+                            .when(matches.is_empty(), |list| list.child("No matching apps"))
+                            .children(matches.into_iter().map(|app| {
+                                let pinned = self.launcher.favorite_ids().iter().position(|id| id == &app.id);
+                                div().flex().flex_none().items_center().justify_between().px_4().h(px(42.0))
+                                    .rounded_md().bg(rgb(if self.drawer_selection.as_deref() == Some(&app.id) { 0x3e4c61 } else { 0x292f39 }))
+                                    .child(div().flex().items_center().gap_3()
+                                        .when_some(self.icons.get(&app.id).cloned(), |row, icon| row.child(img(icon).size(px(28.0))))
+                                        .child(app.label.clone()))
+                                    .when_some(pinned.filter(|_| editing), |row, index| row.child(format!("Pinned · {}", index + 1)))
+                            }))),
+                )
+            })
+    }
+}
+
+pub fn open_home(cx: &mut App) {
+    gpui_kit::init(cx);
+    Theme::change(ThemeMode::Dark, None, cx);
+    if let Err(error) = cx
+        .text_system()
+        .add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../../screenroom/app/src/main/res/font/manrope.ttf"
+        ))])
+    {
+        log::warn!("Could not load Manrope: {error:#}");
+    }
+    if let Err(error) = cx.open_window(WindowOptions::default(), |window, cx| {
+        let home = cx.new(|cx| Home::new(window, cx));
+        let keyboard_focus = home.read(cx).keyboard_focus.clone();
+        keyboard_focus.focus(window, cx);
+        cx.new(|cx| Root::new(home, window, cx))
+    }) {
+        log::error!("Could not open Screenroom: {error:#}");
+    }
+}
+
+#[cfg(target_os = "android")]
+fn default_favorites() -> Vec<String> {
+    [
+        "org.smarttube.stable",
+        "com.netflix.ninja",
+        "com.crunchyroll.crunchyroid",
+        "org.jellyfin.androidtv",
+        "com.stremio.one",
+        "com.amazon.amazonvideo.livingroom",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+fn android_main(app: android_activity::AndroidApp) {
+    use gpui_mobile::android::jni;
+
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_tag("ScreenroomRust"),
+    );
+    jni::install_panic_hook();
+    jni::init_platform(&app);
+    match jni::shared_platform() {
+        Some(platform) => gpui::Application::with_platform(platform.into_rc()).run(open_home),
+        None => log::error!("Could not initialize the Screenroom Android platform"),
+    }
+}

@@ -1,7 +1,7 @@
 plugins {
-    id("com.android.application") version "8.11.1"
-    id("org.jetbrains.kotlin.android") version "2.2.0"
-    id("org.jetbrains.kotlin.plugin.compose") version "2.2.0"
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 // A checkout with no local .env builds without TMDB artwork.
 val env = rootProject.layout.projectDirectory.file("../.env")
@@ -35,6 +35,7 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
         }
     }
+    sourceSets["main"].java.srcDir("../shared/src/main/java")
     buildFeatures { compose = true; buildConfig = true }
 }
 dependencies {
