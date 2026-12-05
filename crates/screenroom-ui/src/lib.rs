@@ -696,6 +696,17 @@ impl Home {
             cx.stop_propagation();
             return;
         }
+        #[cfg(target_os = "android")]
+        if matches!(self.navigation.route(), Route::Details(_))
+            && matches!(key, "up" | "down" | "left" | "right")
+        {
+            self.select_press = None;
+            self.catalog
+                .move_details_focus(key, self.launcher.app("com.stremio.one").is_some());
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if key == "enter" {
             self.select_press
                 .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
@@ -845,9 +856,18 @@ impl Home {
             return;
         }
         #[cfg(target_os = "android")]
-        if let Route::Details(id) = self.navigation.route() {
-            if self.launcher.app("com.stremio.one").is_some() {
-                self.catalog.play(id);
+        if matches!(self.navigation.route(), Route::Details(_)) {
+            if self.catalog.play_focused
+                && self
+                    .catalog
+                    .playable(self.launcher.app("com.stremio.one").is_some())
+            {
+                self.catalog.play();
+            } else {
+                self.navigation.back();
+                self.catalog.close();
+                self.scroll_to_focus();
+                cx.notify();
             }
             return;
         }
@@ -1116,7 +1136,11 @@ impl Render for Home {
         #[cfg(target_os = "android")]
         self.match_focused_media(window, cx);
         #[cfg(target_os = "android")]
-        let (hero, tiles) = self.prepare_artwork(window, cx);
+        let (hero, tiles) = if matches!(self.navigation.route(), Route::Details(_)) {
+            (None, BTreeMap::new())
+        } else {
+            self.prepare_artwork(window, cx)
+        };
         #[cfg(target_os = "android")]
         let hero = hero
             .map(ImageSource::Render)
@@ -1127,6 +1151,9 @@ impl Render for Home {
             ImageSource::Render(image) => Some(image.id.0),
             _ => None,
         };
+        #[cfg(target_os = "android")]
+        let details_artwork = matches!(self.navigation.route(), Route::Details(_))
+            .then(|| self.details_artwork(window, cx));
         let focus = self.navigation.focus();
         let hero_title = match focus {
             Focus::Shelf {
@@ -1609,14 +1636,14 @@ impl Render for Home {
             view.child(self.token_panel.element())
         });
         #[cfg(target_os = "android")]
-        let view = if let Route::Details(id) = self.navigation.route() {
-            view.child(
-                self.catalog
-                    .element(id, self.launcher.app("com.stremio.one").is_some()),
-            )
-        } else {
-            view
-        };
+        let view = view.when_some(details_artwork, |view, (backdrop, poster)| {
+            view.child(self.catalog.element(
+                self.launcher.app("com.stremio.one").is_some(),
+                backdrop,
+                poster,
+                window,
+            ))
+        });
         view
     }
 }

@@ -56,6 +56,12 @@ impl Entry {
             })
     }
 
+    pub fn poster_artwork(&self) -> Option<String> {
+        self.poster_path
+            .as_deref()
+            .map(|path| format!("https://image.tmdb.org/t/p/w342{path}"))
+    }
+
     pub fn hero_artwork(&self) -> Option<String> {
         self.backdrop_path
             .as_deref()
