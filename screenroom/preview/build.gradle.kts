@@ -5,6 +5,10 @@ plugins {
 
 val debugRustLibraries = layout.buildDirectory.dir("rust/jniLibs")
 val releaseRustLibraries = layout.buildDirectory.dir("rust/releaseJniLibs")
+val graphicsBackend = providers.gradleProperty("screenroomGraphicsBackend").orElse("auto").get()
+require(graphicsBackend in setOf("auto", "vulkan", "gles")) {
+    "screenroomGraphicsBackend must be auto, vulkan, or gles."
+}
 val upgradeVersion = providers.gradleProperty("screenroomUpgradeVersionCode").map { value ->
     value.toIntOrNull()?.takeIf { it in 2..2_100_000_000 }
         ?: error("screenroomUpgradeVersionCode must be an Android version code greater than 1.")
@@ -26,6 +30,7 @@ android {
         targetSdk = 34
         versionCode = upgradeVersion ?: 1
         versionName = "0.1-preview"
+        buildConfigField("String", "GRAPHICS_BACKEND", "\"$graphicsBackend\"")
         buildConfigField("String", "TMDB_ACCESS_TOKEN", "\"\"")
     }
 

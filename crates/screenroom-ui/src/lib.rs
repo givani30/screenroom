@@ -1744,6 +1744,7 @@ fn android_main(app: android_activity::AndroidApp) {
     );
     jni::install_panic_hook();
     jni::init_platform(&app);
+    android::configure_graphics_backend();
     match jni::shared_platform() {
         Some(platform) => gpui::Application::with_platform(platform.into_rc()).run(open_home),
         None => log::error!("Could not initialize the Screenroom Android platform"),
