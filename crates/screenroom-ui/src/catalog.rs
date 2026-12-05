@@ -106,7 +106,12 @@ impl Catalog {
             .p_6()
             .when_some(entry, |panel, entry| {
                 panel
-                    .child(div().text_xl().child(entry.title.clone()))
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_family("Instrument Serif")
+                            .child(entry.title.clone()),
+                    )
                     .when_some(entry.year, |panel, year| panel.child(year.to_string()))
                     .when_some(entry.rating, |panel, rating| {
                         panel.child(format!("TMDB rating {rating:.1} / 10"))

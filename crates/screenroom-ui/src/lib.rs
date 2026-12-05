@@ -1104,7 +1104,16 @@ impl Render for Home {
                         .rounded_lg()
                         .bg(rgb(0x232934))
                         .p_6()
-                        .child(if editing { "Edit favorites" } else { "Installed apps" })
+                        .child(
+                            div()
+                                .text_2xl()
+                                .font_family("Instrument Serif")
+                                .child(if editing {
+                                    "Edit favorites"
+                                } else {
+                                    "Installed apps"
+                                }),
+                        )
                         .child(Input::new(&self.search))
                         .when(editing, |panel| panel.child("Select to pin or unpin. Left and Right change the order of pinned apps."))
                         .child(div().id("drawer-results").flex().flex_col().gap_2()
@@ -1160,7 +1169,7 @@ impl Render for Home {
                         .bg(rgb(0x232934))
                         .p_6()
                         .child(
-                            div().text_xl().child(
+                            div().text_xl().font_family("Instrument Serif").child(
                                 self.launcher
                                     .app(id)
                                     .map_or("App unavailable", |app| app.label.as_str())
@@ -1218,6 +1227,14 @@ pub fn open_home(cx: &mut App) {
         ))])
     {
         log::warn!("Could not load Manrope: {error:#}");
+    }
+    if let Err(error) = cx
+        .text_system()
+        .add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../../screenroom/app/src/main/res/font/instrument_serif.ttf"
+        ))])
+    {
+        log::warn!("Could not load Instrument Serif: {error:#}");
     }
     if let Err(error) = cx.open_window(WindowOptions::default(), |window, cx| {
         let home = cx.new(|cx| Home::new(window, cx));
