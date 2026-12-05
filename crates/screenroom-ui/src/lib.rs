@@ -116,7 +116,7 @@ impl Home {
             if matches!(event, InputEvent::PressEnter { .. }) && home.drawer_open() {
                 home.drawer_selection = None;
                 home.drawer_press = None;
-                home.move_drawer_focus(true, window, cx);
+                home.move_drawer_focus(Direction::Down, window, cx);
             }
             #[cfg(target_os = "android")]
             match event {
@@ -495,25 +495,33 @@ impl Home {
         cx.notify();
     }
 
-    fn move_drawer_focus(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn drawer_columns(&self, window: &Window) -> usize {
+        if self.navigation.route() == &Route::EditFavorites {
+            return 1;
+        }
+        let rem = window.rem_size().as_f32();
+        let available = window.viewport_size().width.as_f32() - rem * 4.5;
+        ((available + rem * 0.875) / (rem * 9.375)).floor().max(1.0) as usize
+    }
+
+    fn move_drawer_focus(
+        &mut self,
+        direction: Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let query = self.search.read(cx).value();
         let apps: Vec<_> = self.launcher.matching_apps(&query).collect();
         let index = self
             .drawer_selection
             .as_deref()
             .and_then(|id| apps.iter().position(|app| app.id == id));
-        let next = match (index, down) {
-            (None, false) => None,
-            (None, true) => Some(0),
-            (Some(index), false) => index.checked_sub(1),
-            (Some(index), true) => Some((index + 1).min(apps.len() - 1)),
-        };
-        self.drawer_selection = next
-            .and_then(|index| apps.get(index))
-            .map(|app| app.id.clone());
-        if let Some(index) = next.filter(|_| self.drawer_selection.is_some()) {
+        let columns = self.drawer_columns(window);
+        let next = drawer_neighbor(index, direction, columns, apps.len());
+        self.drawer_selection = next.map(|index| apps[index].id.clone());
+        if let Some(index) = next {
             self.keyboard_focus.focus(window, cx);
-            self.drawer_scroll.scroll_to_item(index);
+            self.drawer_scroll.scroll_to_item(index / columns);
         } else {
             self.search.read(cx).focus_handle(cx).focus(window, cx);
         }
@@ -646,9 +654,20 @@ impl Home {
         }
         if self.drawer_open() {
             match key {
-                "down" | "up" => {
+                "up" | "down" | "left" | "right" => {
+                    if matches!(key, "left" | "right")
+                        && self.search.read(cx).focus_handle(cx).is_focused(window)
+                    {
+                        return;
+                    }
                     self.drawer_press = None;
-                    self.move_drawer_focus(key == "down", window, cx);
+                    let direction = match key {
+                        "up" => Direction::Up,
+                        "down" => Direction::Down,
+                        "left" => Direction::Left,
+                        _ => Direction::Right,
+                    };
+                    self.move_drawer_focus(direction, window, cx);
                 }
                 "enter" => {
                     if self.search.read(cx).focus_handle(cx).is_focused(window) {
@@ -664,7 +683,7 @@ impl Home {
                 "escape" => {
                     self.drawer_press = None;
                     if self.search.read(cx).focus_handle(cx).is_focused(window) {
-                        self.move_drawer_focus(true, window, cx);
+                        self.move_drawer_focus(Direction::Down, window, cx);
                         self.keyboard_focus.focus(window, cx);
                     } else {
                         self.navigation.back();
@@ -1006,6 +1025,80 @@ fn card(
         })
 }
 
+fn drawer_neighbor(
+    index: Option<usize>,
+    direction: Direction,
+    columns: usize,
+    count: usize,
+) -> Option<usize> {
+    match (index, direction) {
+        (None, Direction::Down) if count > 0 => Some(0),
+        (None, _) => None,
+        (Some(index), Direction::Up) => index.checked_sub(columns),
+        (Some(index), Direction::Down) => {
+            let next_row = (index / columns + 1) * columns;
+            Some(if next_row < count {
+                (index + columns).min(count - 1)
+            } else {
+                index
+            })
+        }
+        (Some(index), Direction::Left) => Some(if index % columns == 0 {
+            index
+        } else {
+            index - 1
+        }),
+        (Some(index), Direction::Right) => {
+            Some(if (index + 1) % columns == 0 || index + 1 == count {
+                index
+            } else {
+                index + 1
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn drawer_focus_respects_row_edges_and_the_search_field() {
+    assert_eq!(drawer_neighbor(None, Direction::Down, 3, 5), Some(0));
+    assert_eq!(drawer_neighbor(None, Direction::Down, 3, 0), None);
+    assert_eq!(drawer_neighbor(Some(2), Direction::Right, 3, 5), Some(2));
+    assert_eq!(drawer_neighbor(Some(2), Direction::Down, 3, 5), Some(4));
+    assert_eq!(drawer_neighbor(Some(4), Direction::Down, 3, 5), Some(4));
+    assert_eq!(drawer_neighbor(Some(1), Direction::Up, 3, 5), None);
+}
+
+fn drawer_tile(
+    label: &str,
+    focused: bool,
+    icon: Option<ImageSource>,
+    editing: bool,
+    pinned: bool,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_3()
+        .h(rems(if editing { 2.75 } else { 5.0 }))
+        .rounded(rems(0.5625))
+        .border_1()
+        .border_color(rgba(if focused { 0xe6ebf4ff } else { 0xaeb5c04d }))
+        .bg(rgb(if focused { 0x262d38 } else { 0x181d26 }))
+        .when_some(icon, |tile, icon| {
+            tile.child(img(icon).size(rems(1.875)).flex_none())
+        })
+        .child(div().flex_1().min_w_0().truncate().child(label.to_owned()))
+        .when(editing, |tile| {
+            tile.child(div().text_sm().text_color(rgb(0xaeb5c0)).child(if pinned {
+                "Pinned"
+            } else {
+                "Available to pin"
+            }))
+        })
+}
+
 impl Render for Home {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(px(if self.preferences.compact_ui {
@@ -1327,77 +1420,57 @@ impl Render for Home {
             .when(self.drawer_open(), |view| {
                 let editing = self.navigation.route() == &Route::EditFavorites;
                 let matches: Vec<_> = self.launcher.matching_apps(&query).collect();
+                let columns = self.drawer_columns(window);
                 view.child(
-                    div()
-                        .absolute()
-                        .top(px(110.0))
-                        .left(px(110.0))
-                        .right(px(110.0))
+                    settings::panel_surface()
                         .flex()
                         .flex_col()
-                        .gap_4()
-                        .rounded_lg()
-                        .bg(rgb(0x232934))
-                        .p_6()
-                        .child(
-                            div()
-                                .text_2xl()
-                                .font_family("Instrument Serif")
-                                .child(if editing {
-                                    "Edit favorites"
-                                } else {
-                                    "Installed apps"
-                                }),
-                        )
-                        .child(Input::new(&self.search))
-                        .when(editing, |panel| {
-                            panel.child("Select an app to pin, unpin, or move it.")
-                        })
+                        .gap_3()
+                        .child(settings::panel_heading(if editing {
+                            "Edit favorites"
+                        } else {
+                            "All apps"
+                        }))
+                        .child(div().max_w(rems(26.0)).child(Input::new(&self.search)))
                         .child(
                             div()
                                 .id("drawer-results")
                                 .flex()
                                 .flex_col()
-                                .gap_2()
-                                .max_h(px(240.0))
+                                .flex_1()
+                                .min_h_0()
+                                .gap_3()
                                 .overflow_y_scroll()
                                 .track_scroll(&self.drawer_scroll)
                                 .when(matches.is_empty(), |list| list.child("No matching apps"))
-                                .children(matches.into_iter().map(|app| {
-                                    let pinned = self
-                                        .launcher
-                                        .favorite_ids()
-                                        .iter()
-                                        .position(|id| id == &app.id);
-                                    div()
-                                        .flex()
-                                        .flex_none()
-                                        .items_center()
-                                        .justify_between()
-                                        .px_4()
-                                        .h(px(42.0))
-                                        .rounded_md()
-                                        .bg(rgb(
-                                            if self.drawer_selection.as_deref() == Some(&app.id) {
-                                                0x3e4c61
-                                            } else {
-                                                0x292f39
-                                            },
-                                        ))
-                                        .child(
+                                .children(matches.chunks(columns).map(|row| {
+                                    div().flex().flex_none().gap(rems(0.875)).children(
+                                        row.iter().map(|app| {
+                                            let focused =
+                                                self.drawer_selection.as_deref() == Some(&app.id);
+                                            let icon = self
+                                                .icons
+                                                .get(&app.id)
+                                                .cloned()
+                                                .map(ImageSource::Image);
+                                            let pinned = self.launcher.is_pinned(&app.id);
                                             div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_3()
-                                                .when_some(
-                                                    self.icons.get(&app.id).cloned(),
-                                                    |row, icon| row.child(img(icon).size(px(28.0))),
-                                                )
-                                                .child(app.label.clone()),
-                                        )
-                                        .when_some(pinned.filter(|_| editing), |row, index| {
-                                            row.child(format!("Pinned · {}", index + 1))
-                                        })
+                                                .relative()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .when(!editing, |tile| {
+                                                    tile.max_w(px((viewport.width.as_f32()
+                                                        - window.rem_size().as_f32()
+                                                            * (4.5
+                                                                + 0.875 * (columns - 1) as f32))
+                                                        / columns as f32))
+                                                })
+                                                .when(editing, |tile| tile.max_w(rems(32.0)))
+                                                .child(drawer_tile(
+                                                    &app.label, focused, icon, editing, pinned,
+                                                ))
+                                        }),
+                                    )
                                 })),
                         ),
                 )
