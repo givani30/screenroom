@@ -150,7 +150,24 @@ class HomeActivity : GpuiInputActivity() {
         openActivity(Intent(Settings.ACTION_SETTINGS))
     }
 
-    fun tvListingsSnapshot(): String = TvListings(contentResolver).snapshot()
+    fun tvListingsSnapshot(): String {
+        val cache = getSharedPreferences("media-cache-v1", MODE_PRIVATE)
+        if (checkSelfPermission(TvListings.PERMISSION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            cache.edit().remove("listings").apply()
+            return JSONObject().put("denied", true).toString()
+        }
+        val snapshot = try {
+            TvListings(contentResolver).snapshot()
+        } catch (_: RuntimeException) {
+            return cache.getString("listings", null) ?: "{}"
+        }
+        if (JSONObject(snapshot).optBoolean("denied")) {
+            cache.edit().remove("listings").apply()
+        } else {
+            cache.edit().putString("listings", snapshot).apply()
+        }
+        return snapshot
+    }
 
     fun jellyfinSettings(): String {
         val deviceId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID) ?: ""
@@ -160,12 +177,18 @@ class HomeActivity : GpuiInputActivity() {
             .put("address", sources.read("jellyfin"))
             .put("user", credentials?.user)
             .put("token", credentials?.token)
+            .put("resume", credentials?.resume)
             .toString()
     }
 
     fun saveJellyfin(payload: String): Boolean {
         val value = JSONObject(payload)
         return sources.saveJellyfin(value.getString("address"), value.getString("user"), value.getString("token"))
+    }
+
+    fun saveJellyfinResume(payload: String) {
+        val value = JSONObject(payload)
+        sources.saveResume(value.getString("address"), value.getString("user"), value.getString("resume"))
     }
 
     fun disconnectJellyfin(): Boolean = sources.disconnectJellyfin()
@@ -207,6 +230,8 @@ class HomeActivity : GpuiInputActivity() {
             .setPackage("com.stremio.one").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         openActivity(intent)
     }
+
+    fun artworkCacheDir(): String = cacheDir.resolve("rust-artwork-v1").absolutePath
 
     fun loadContentArtwork(value: String): ByteArray? {
         val uri = android.net.Uri.parse(value)

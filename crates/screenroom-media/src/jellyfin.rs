@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use reqwest::{Client, Url, header::AUTHORIZATION};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{Error, client, decode, endpoint, server_address};
 
@@ -21,12 +21,13 @@ pub struct Credentials {
     pub token: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum ItemKind {
     Movie,
     Tv,
 }
 
+#[derive(Deserialize, Serialize)]
 pub struct ResumeItem {
     pub item_id: String,
     pub title: String,

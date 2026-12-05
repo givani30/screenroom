@@ -32,8 +32,8 @@ internal class TvListings(private val resolver: ContentResolver) {
 
     private fun read(table: String, columns: Set<String>): JSONArray {
         val rows = JSONArray()
-        resolver.query(Uri.parse("content://android.media.tv/$table"), null, null, null, null)
-            ?.use { cursor ->
+        checkNotNull(resolver.query(Uri.parse("content://android.media.tv/$table"), null, null, null, null))
+            .use { cursor ->
                 val selected = cursor.columnNames.withIndex().filter { it.value in columns }
                 while (cursor.moveToNext()) {
                     val row = JSONObject()

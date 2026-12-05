@@ -40,6 +40,10 @@ Grant TV listings access from the preview's Apps row to load Watch Next, Stremio
 
 To enable TMDB in a local debug build, supply `SCREENROOM_PREVIEW_TMDB_TOKEN` to Gradle. The token is embedded in that debug APK. Keep token-bearing APKs local. Release builds omit the token. The preview saves trending results for cached startup and displays TMDB attribution in details.
 
+Settings controls the clock format, UI scale, ambient glow, shelf order and visibility, and Android Home setup. The preview uses the Kotlin launcher's preference keys and value formats for those controls.
+
+TV listings keep the last successful snapshot across a provider error and clear it when permission is denied. Jellyfin shows cached resume items for the connected account while refreshing. Disconnecting clears the saved resume data. Media artwork uses a bounded on-disk cache and two background workers, with the local backdrop available when an image is unavailable.
+
 Provider fixtures cover listing classification and order, Jellyfin resume parsing, TMDB title disambiguation, and digital offer detection. Live listings, pairing, playback, and Stremio handoff still need acceptance on the TV.
 
 ## Linux and core development

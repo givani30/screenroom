@@ -1,7 +1,16 @@
-use std::{collections::BTreeMap, io::Cursor, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Cursor, Read},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime},
+};
 
 use gpui::{Context, RenderImage, Task, Window};
 use image::{Frame, ImageReader, Limits};
+use screenroom_media::artwork::MAX_IMAGE_BYTES;
+use sha2::{Digest, Sha256};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{Home, android, jellyfin::MEDIA_RUNTIME};
@@ -72,19 +81,12 @@ impl Home {
         let candidates = request.candidates.clone();
         let hero = request.hero;
         let work = AbortOnDropHandle::new(runtime.spawn(async move {
+            let directory = tokio::task::spawn_blocking(android::artwork_cache_dir)
+                .await
+                .ok()
+                .flatten();
             for uri in candidates {
-                let bytes = if uri.starts_with("content://") {
-                    tokio::task::spawn_blocking(move || android::load_content_artwork(&uri))
-                        .await
-                        .ok()
-                        .flatten()
-                } else {
-                    screenroom_media::artwork::download(&uri).await
-                };
-                if let Some(bytes) = bytes
-                    && let Ok(Some(image)) =
-                        tokio::task::spawn_blocking(move || decode(bytes, hero)).await
-                {
+                if let Some(image) = load_artwork(uri, hero, directory.as_deref()).await {
                     return Some(image);
                 }
             }
@@ -125,7 +127,92 @@ impl Home {
     }
 }
 
-fn decode(bytes: Vec<u8>, hero: bool) -> Option<Arc<RenderImage>> {
+async fn load_artwork(
+    uri: String,
+    hero: bool,
+    directory: Option<&Path>,
+) -> Option<Arc<RenderImage>> {
+    let path = directory
+        .map(|directory| directory.join(format!("{:x}.image", Sha256::digest(uri.as_bytes()))));
+    if let Some(path) = path.clone()
+        && let Ok(Some(image)) = tokio::task::spawn_blocking(move || {
+            let age = SystemTime::now()
+                .duration_since(fs::metadata(&path).ok()?.modified().ok()?)
+                .ok()?;
+            if age > Duration::from_secs(7 * 86400) {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            fs::File::open(&path)
+                .ok()?
+                .take((MAX_IMAGE_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            (bytes.len() <= MAX_IMAGE_BYTES)
+                .then(|| decode(&bytes, hero))
+                .flatten()
+        })
+        .await
+    {
+        return Some(image);
+    }
+    let bytes = if uri.starts_with("content://") {
+        tokio::task::spawn_blocking(move || android::load_content_artwork(&uri))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        screenroom_media::artwork::download(&uri).await
+    }?;
+    tokio::task::spawn_blocking(move || {
+        let image = decode(&bytes, hero)?;
+        if let Some(path) = path {
+            let _ = store_artwork(&path, &bytes);
+        }
+        Some(image)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn store_artwork(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static CACHE_WRITES: Mutex<()> = Mutex::new(());
+    let _guard = CACHE_WRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(directory) = path.parent() else {
+        return Ok(());
+    };
+    fs::create_dir_all(directory)?;
+    let temp = directory.join("incoming");
+    fs::write(&temp, bytes)?;
+    fs::rename(&temp, path)?;
+    let mut entries: Vec<(PathBuf, SystemTime, u64)> = fs::read_dir(directory)?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let metadata = entry.metadata().ok()?;
+            (entry.path().extension()?.to_str()? == "image").then(|| {
+                (
+                    entry.path(),
+                    metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                    metadata.len(),
+                )
+            })
+        })
+        .collect();
+    entries.sort_by_key(|(_, modified, _)| std::cmp::Reverse(*modified));
+    let mut total = 0;
+    for (index, (file, _, size)) in entries.into_iter().enumerate() {
+        total += size;
+        if total > 48 * 1024 * 1024 || index >= 80 {
+            let _ = fs::remove_file(file);
+        }
+    }
+    Ok(())
+}
+
+fn decode(bytes: &[u8], hero: bool) -> Option<Arc<RenderImage>> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
