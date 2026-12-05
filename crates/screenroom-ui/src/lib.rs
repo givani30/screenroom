@@ -24,6 +24,8 @@ mod catalog;
 #[cfg(target_os = "android")]
 mod jellyfin;
 mod settings;
+#[cfg(target_os = "android")]
+mod tmdb_token;
 
 struct Home {
     keyboard_focus: FocusHandle,
@@ -41,6 +43,8 @@ struct Home {
     launcher: Launcher,
     icons: BTreeMap<String, Arc<Image>>,
     drawer_selection: Option<String>,
+    drawer_press: Option<(Instant, String)>,
+    app_action: usize,
     drawer_scroll: ScrollHandle,
     horizontal_scroll: BTreeMap<String, ScrollHandle>,
     listings: BTreeMap<String, Listing>,
@@ -55,6 +59,8 @@ struct Home {
     listings_refresh: Option<gpui::Task<()>>,
     #[cfg(target_os = "android")]
     catalog: catalog::Catalog,
+    #[cfg(target_os = "android")]
+    token_panel: tmdb_token::TokenPanel,
     #[cfg(target_os = "android")]
     jellyfin: Entity<jellyfin::JellyfinPanel>,
     #[cfg(target_os = "android")]
@@ -87,6 +93,7 @@ impl Home {
         let search_events = cx.subscribe_in(&search, window, |home, _, event, window, cx| {
             if matches!(event, InputEvent::Change) {
                 home.drawer_selection = None;
+                home.drawer_press = None;
             }
             if matches!(event, InputEvent::PressEnter { .. }) {
                 home.move_drawer_focus(true, window, cx);
@@ -102,6 +109,7 @@ impl Home {
         let activation = cx.observe_window_activation(window, |home, window, _cx| {
             if !window.is_window_active() {
                 home.select_press = None;
+                home.drawer_press = None;
             } else {
                 #[cfg(target_os = "android")]
                 {
@@ -145,10 +153,12 @@ impl Home {
                             android::HostEvent::Home => {
                                 home.jellyfin.update(cx, |panel, cx| panel.exit(cx));
                                 home.catalog.close();
+                                home.close_tmdb_token(window, cx);
                                 home.navigation.home();
                                 home.select_press = None;
+                                home.drawer_press = None;
                                 home.keyboard_focus.focus(window, cx);
-                                home.scroll.scroll_to_item(0);
+                                home.scroll_to_focus();
                                 cx.notify();
                             }
                             android::HostEvent::PackagesChanged => home.refresh_apps(window, cx),
@@ -193,6 +203,8 @@ impl Home {
             launcher: Launcher::default(),
             icons: BTreeMap::new(),
             drawer_selection: None,
+            drawer_press: None,
+            app_action: 0,
             drawer_scroll: ScrollHandle::new(),
             horizontal_scroll: BTreeMap::new(),
             listings: BTreeMap::new(),
@@ -207,6 +219,8 @@ impl Home {
             listings_refresh: None,
             #[cfg(target_os = "android")]
             catalog: catalog::Catalog::default(),
+            #[cfg(target_os = "android")]
+            token_panel: tmdb_token::TokenPanel::new(window, cx),
             #[cfg(target_os = "android")]
             jellyfin,
             #[cfg(target_os = "android")]
@@ -430,6 +444,8 @@ impl Home {
     }
 
     fn open_drawer(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
+        self.drawer_press = None;
+        self.drawer_scroll.scroll_to_item(0);
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
         self.drawer_selection = self
@@ -497,6 +513,17 @@ impl Home {
             }
             return;
         }
+        #[cfg(target_os = "android")]
+        if self.navigation.route() == &Route::TmdbToken {
+            if self.token_key(key, window, cx) {
+                cx.stop_propagation();
+            } else if key == "enter" && !self.token_panel.editing() {
+                self.select_press
+                    .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.settings_controls().is_some() {
             if key != "enter" {
                 self.settings_key(key, window, cx);
@@ -507,9 +534,47 @@ impl Home {
             cx.stop_propagation();
             return;
         }
+        if let Route::AppActions(id) = self.navigation.route() {
+            match key {
+                "up" | "down" => {
+                    let last = if self.launcher.is_pinned(id) { 2 } else { 1 };
+                    self.app_action = if key == "up" {
+                        self.app_action.saturating_sub(1)
+                    } else {
+                        (self.app_action + 1).min(last)
+                    };
+                    self.select_press = None;
+                }
+                "enter" => {
+                    self.select_press
+                        .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
+                }
+                "escape" => {
+                    self.select_press = None;
+                    self.navigation.back();
+                    self.scroll_to_focus();
+                }
+                _ => return,
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.drawer_open() {
             match key {
-                "down" | "up" => self.move_drawer_focus(key == "down", window, cx),
+                "down" | "up" => {
+                    self.drawer_press = None;
+                    self.move_drawer_focus(key == "down", window, cx);
+                }
+                "enter" => {
+                    if self.search.read(cx).focus_handle(cx).is_focused(window) {
+                        return;
+                    }
+                    if let Some(id) = self.drawer_selection.as_ref() {
+                        self.drawer_press
+                            .get_or_insert_with(|| (Instant::now(), id.clone()));
+                    }
+                }
                 "left" | "right"
                     if self.navigation.route() == &Route::EditFavorites
                         && let Some(id) = self.drawer_selection.as_deref() =>
@@ -519,6 +584,7 @@ impl Home {
                     self.save_favorites(cx);
                 }
                 "escape" => {
+                    self.drawer_press = None;
                     if self.search.read(cx).focus_handle(cx).is_focused(window) {
                         self.move_drawer_focus(true, window, cx);
                         self.keyboard_focus.focus(window, cx);
@@ -540,6 +606,7 @@ impl Home {
             return;
         }
         if key == "escape" && self.navigation.back() {
+            self.scroll_to_focus();
             #[cfg(target_os = "android")]
             self.catalog.close();
             self.select_press = None;
@@ -560,8 +627,14 @@ impl Home {
             _ => return,
         };
         self.navigation.move_focus(direction);
+        self.scroll_to_focus();
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn scroll_to_focus(&self) {
         let index = match self.navigation.focus() {
-            Focus::Toolbar => Some(0),
+            Focus::Toolbar | Focus::ToolbarSettings => Some(0),
             Focus::Shelf { row, .. } => self.shelves.iter().position(|shelf| shelf.id == *row),
         };
         if let Some(index) = index {
@@ -577,8 +650,6 @@ impl Home {
         {
             scroll.scroll_to_item(index);
         }
-        cx.stop_propagation();
-        cx.notify();
     }
 
     fn key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -594,6 +665,14 @@ impl Home {
             }
             return;
         }
+        #[cfg(target_os = "android")]
+        if self.navigation.route() == &Route::TmdbToken {
+            if self.select_press.take().is_some() {
+                self.save_tmdb_token(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.settings_controls().is_some() {
             if self.select_press.take().is_some() {
                 self.settings_key("enter", window, cx);
@@ -601,9 +680,56 @@ impl Home {
             cx.stop_propagation();
             return;
         }
+        if let Route::AppActions(id) = self.navigation.route() {
+            if self.select_press.take().is_some() && self.launcher.app(id).is_some() {
+                let id = id.clone();
+                let pinned = self.launcher.is_pinned(&id);
+                self.navigation.back();
+                match self.app_action {
+                    0 => {
+                        #[cfg(target_os = "android")]
+                        android::launch_app(&id);
+                    }
+                    1 => {
+                        self.launcher.set_pinned(&id, !pinned);
+                        self.save_favorites(cx);
+                    }
+                    2 if pinned => {
+                        if self.navigation.route() != &Route::EditFavorites {
+                            self.open_drawer(Route::EditFavorites, window, cx);
+                        }
+                        self.drawer_selection = Some(id);
+                        if let Some(index) = self
+                            .launcher
+                            .matching_apps(&self.search.read(cx).value())
+                            .position(|app| {
+                                Some(app.id.as_str()) == self.drawer_selection.as_deref()
+                            })
+                        {
+                            self.drawer_scroll.scroll_to_item(index);
+                        }
+                    }
+                    _ => {}
+                }
+                self.scroll_to_focus();
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.drawer_open() {
-            if let Some(id) = self.drawer_selection.clone() {
-                if self.navigation.route() == &Route::EditFavorites {
+            if let Some((started, id)) = self.drawer_press.take()
+                && self.drawer_selection.as_ref() == Some(&id)
+                && self
+                    .launcher
+                    .matching_apps(&self.search.read(cx).value())
+                    .any(|app| app.id == id)
+            {
+                if started.elapsed().as_millis() >= 500 {
+                    self.navigation.open(Route::AppActions(id));
+                    self.app_action = 0;
+                    cx.notify();
+                } else if self.navigation.route() == &Route::EditFavorites {
                     self.launcher.set_pinned(&id, !self.launcher.is_pinned(&id));
                     self.save_favorites(cx);
                 } else {
@@ -626,6 +752,10 @@ impl Home {
             if self.launcher.app("com.stremio.one").is_some() {
                 self.catalog.play(id);
             }
+            return;
+        }
+        if origin == Focus::ToolbarSettings {
+            self.open_settings(Route::Settings, cx);
             return;
         }
         if origin == Focus::Toolbar {
@@ -672,9 +802,9 @@ impl Home {
             match item {
                 None => self.open_drawer(Route::EditFavorites, window, cx),
                 Some(id) if started.elapsed().as_millis() >= 500 => {
-                    self.open_drawer(Route::EditFavorites, window, cx);
-                    self.drawer_selection = Some(id.clone());
-                    self.keyboard_focus.focus(window, cx);
+                    self.navigation.open(Route::AppActions(id.clone()));
+                    self.app_action = 0;
+                    cx.notify();
                 }
                 Some(_id) => {
                     #[cfg(target_os = "android")]
@@ -703,6 +833,15 @@ impl Home {
             self.open_settings(Route::Settings, cx);
         }
     }
+}
+
+fn toolbar_button(label: &str, focused: bool) -> impl IntoElement {
+    div()
+        .px_3()
+        .rounded_md()
+        .bg(rgb(if focused { 0x465b76 } else { 0x232934 }))
+        .text_color(rgb(if focused { 0xffffff } else { 0xc6ceda }))
+        .child(label.to_owned())
 }
 
 fn card(label: &str, focused: bool, icon: Option<ImageSource>) -> impl IntoElement {
@@ -837,16 +976,10 @@ impl Render for Home {
                     .flex_none()
                     .text_xl()
                     .child("Screenroom")
-                    .child(clock)
-                    .child(
-                        div()
-                            .text_color(rgb(if *focus == Focus::Toolbar {
-                                0xffffff
-                            } else {
-                                0x9ca9bb
-                            }))
-                            .child("Apps"),
-                    ),
+                    .child(div().flex().gap_3()
+                        .child(toolbar_button("All apps", *focus == Focus::Toolbar))
+                        .child(toolbar_button("Settings", *focus == Focus::ToolbarSettings))
+                        .child(clock)),
             )
             .child(div().relative().flex_none().h(rems(2.0)).text_2xl()
                 .when_some(hero_title, |header, title| header.child(title.to_owned())))
@@ -971,6 +1104,53 @@ impl Render for Home {
                     .child(self.jellyfin.read(cx).element()),
             )
         });
+        let view = match self.navigation.route() {
+            Route::AppActions(id) => {
+                let pinned = self.launcher.is_pinned(id);
+                let options = [
+                    "Open app",
+                    if pinned {
+                        "Unpin from Home"
+                    } else {
+                        "Pin to Home"
+                    },
+                    "Move favorite",
+                ];
+                view.child(
+                    div()
+                        .absolute()
+                        .top(px(110.0))
+                        .left(px(110.0))
+                        .right(px(110.0))
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .rounded_lg()
+                        .bg(rgb(0x232934))
+                        .p_6()
+                        .child(
+                            div().text_xl().child(
+                                self.launcher
+                                    .app(id)
+                                    .map_or("App unavailable", |app| app.label.as_str())
+                                    .to_owned(),
+                            ),
+                        )
+                        .when(self.launcher.app(id).is_some(), |panel| {
+                            panel.children(
+                                options
+                                    .into_iter()
+                                    .take(if pinned { 3 } else { 2 })
+                                    .enumerate()
+                                    .map(|(index, label)| {
+                                        toolbar_button(label, index == self.app_action)
+                                    }),
+                            )
+                        }),
+                )
+            }
+            _ => view,
+        };
         let view = view.when_some(self.settings_controls(), |view, (title, controls)| {
             view.child(settings::element(
                 title,
@@ -978,6 +1158,10 @@ impl Render for Home {
                 self.settings_select,
                 &self.preferences,
             ))
+        });
+        #[cfg(target_os = "android")]
+        let view = view.when(self.navigation.route() == &Route::TmdbToken, |view| {
+            view.child(self.token_panel.element())
         });
         #[cfg(target_os = "android")]
         let view = if let Route::Details(id) = self.navigation.route() {

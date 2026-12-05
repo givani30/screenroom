@@ -203,10 +203,19 @@ class HomeActivity : GpuiInputActivity() {
     }
 
     fun catalogOptions(): String = JSONObject()
-        .put("token", BuildConfig.TMDB_ACCESS_TOKEN)
+        .put("token", sources.secret("tmdbToken").ifBlank { BuildConfig.TMDB_ACCESS_TOKEN })
         .put("language", Locale.getDefault().toLanguageTag())
         .put("trending", getSharedPreferences("tmdb-rust-v1", MODE_PRIVATE).getString("trending", null))
         .toString()
+
+    fun saveTmdbToken(token: String): Boolean = runCatching {
+        if (token.isNotEmpty() && !token.matches(Regex("[A-Za-z0-9._-]{1,2048}"))) {
+            return false
+        }
+        if (!sources.saveSecret("tmdbToken", token)) return false
+        getSharedPreferences("tmdb-rust-v1", MODE_PRIVATE).edit().clear().apply()
+        true
+    }.getOrDefault(false)
 
     fun saveTrending(payload: String) {
         getSharedPreferences("tmdb-rust-v1", MODE_PRIVATE).edit().putString("trending", payload).apply()

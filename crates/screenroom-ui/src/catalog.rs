@@ -41,6 +41,10 @@ fn entry_id(entry: &Entry) -> String {
 }
 
 impl Catalog {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     pub fn invalidate(&mut self) {
         self.refreshed = None;
     }

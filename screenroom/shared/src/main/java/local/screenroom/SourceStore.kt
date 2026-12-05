@@ -53,7 +53,9 @@ internal class SourceStore(context: Context) {
         return runCatching { decrypt(encrypted) }.getOrDefault("")
     }
 
-    fun saveSecret(key: String, value: String) = write(key, if (value.isBlank()) "" else encrypt(value))
+    fun saveSecret(key: String, value: String): Boolean {
+        return prefs.edit().putString(key, if (value.isBlank()) "" else encrypt(value)).commit()
+    }
 
     private fun tokenKey(create: Boolean): SecretKey {
         // Serialize first-use key creation across activity instances within this process.

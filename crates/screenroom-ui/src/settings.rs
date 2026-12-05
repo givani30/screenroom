@@ -76,6 +76,7 @@ pub enum Control {
     Listings,
     Jellyfin,
     Refresh,
+    TmdbToken,
     ChooseHome,
     Overlay,
     Accessibility,
@@ -120,6 +121,7 @@ impl Control {
             Self::Listings => "Allow TV listings".into(),
             Self::Jellyfin => "Jellyfin Quick Connect".into(),
             Self::Refresh => "Refresh media".into(),
+            Self::TmdbToken => "TMDB access token".into(),
             Self::ChooseHome => "Choose Android Home".into(),
             Self::Overlay => "Display over other apps".into(),
             Self::Accessibility => "Screenroom accessibility".into(),
@@ -137,7 +139,12 @@ pub const ROOT: &[Control] = &[
     Control::Glow,
     Control::Android,
 ];
-pub const SOURCES: &[Control] = &[Control::Listings, Control::Jellyfin, Control::Refresh];
+pub const SOURCES: &[Control] = &[
+    Control::Listings,
+    Control::Jellyfin,
+    Control::TmdbToken,
+    Control::Refresh,
+];
 pub const HOME_BUTTON: &[Control] = &[
     Control::ChooseHome,
     Control::Overlay,
@@ -274,6 +281,8 @@ impl crate::Home {
                     self.navigation.open(Route::Jellyfin);
                     self.jellyfin.update(cx, |panel, cx| panel.enter(cx));
                 }
+                #[cfg(target_os = "android")]
+                Control::TmdbToken => self.open_tmdb_token(window, cx),
                 #[cfg(target_os = "android")]
                 Control::Refresh => {
                     self.refresh_listings(window, cx);
