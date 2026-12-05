@@ -35,6 +35,7 @@ pub enum Route {
     AppDrawer,
     EditFavorites,
     Settings,
+    Jellyfin,
     Details(String),
     ContextActions(Focus),
 }

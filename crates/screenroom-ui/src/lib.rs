@@ -10,9 +10,16 @@ use gpui_kit::component::{
 };
 use screenroom_core::launcher::Launcher;
 use screenroom_core::navigation::{Direction, Focus, HomeNavigation, Route, Shelf};
+use screenroom_core::tv_listings::Listing;
+#[cfg(target_os = "android")]
+use screenroom_core::tv_listings::ShelfKind;
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(target_os = "android")]
+mod catalog;
+#[cfg(target_os = "android")]
+mod jellyfin;
 
 struct Home {
     keyboard_focus: FocusHandle,
@@ -26,11 +33,23 @@ struct Home {
     icons: BTreeMap<String, Arc<Image>>,
     drawer_selection: Option<String>,
     drawer_scroll: ScrollHandle,
-    favorites_scroll: ScrollHandle,
+    horizontal_scroll: BTreeMap<String, ScrollHandle>,
+    listings: BTreeMap<String, Listing>,
+    listing_shelves: Vec<Shelf>,
+    jellyfin_items: Vec<(String, String, i64)>,
+    listings_denied: bool,
     #[cfg(target_os = "android")]
     loaded_preferences: bool,
     #[cfg(target_os = "android")]
     refresh: Option<gpui::Task<()>>,
+    #[cfg(target_os = "android")]
+    listings_refresh: Option<gpui::Task<()>>,
+    #[cfg(target_os = "android")]
+    catalog: catalog::Catalog,
+    #[cfg(target_os = "android")]
+    jellyfin: Entity<jellyfin::JellyfinPanel>,
+    #[cfg(target_os = "android")]
+    _jellyfin_updates: Subscription,
     #[cfg(target_os = "android")]
     _host_events: gpui::Task<()>,
     _search_events: Subscription,
@@ -76,8 +95,36 @@ impl Home {
                 home.select_press = None;
             } else {
                 #[cfg(target_os = "android")]
-                home.refresh_apps(window, _cx);
+                {
+                    home.refresh_apps(window, _cx);
+                    home.refresh_listings(window, _cx);
+                    home.refresh_catalog(window, _cx);
+                    home.jellyfin
+                        .update(_cx, |panel, cx| panel.refresh(window, cx));
+                }
             }
+        });
+        #[cfg(target_os = "android")]
+        let jellyfin = cx.new(|cx| jellyfin::JellyfinPanel::new(window, cx));
+        #[cfg(target_os = "android")]
+        let jellyfin_updates = cx.observe(&jellyfin, |home, jellyfin, cx| {
+            let items = jellyfin
+                .read(cx)
+                .items
+                .iter()
+                .map(|item| {
+                    (
+                        format!("jellyfin:{}", item.item_id),
+                        item.title.clone(),
+                        item.played_at_ms,
+                    )
+                })
+                .collect::<Vec<_>>();
+            if home.jellyfin_items != items {
+                home.jellyfin_items = items;
+                home.sync_shelves();
+            }
+            cx.notify();
         });
         #[cfg(target_os = "android")]
         let host_events = cx.spawn_in(window, async move |home, cx| {
@@ -87,6 +134,8 @@ impl Home {
                     .update(|window, cx| {
                         let _ = home.update(cx, |home, cx| match event {
                             android::HostEvent::Home => {
+                                home.jellyfin.update(cx, |panel, cx| panel.exit(cx));
+                                home.catalog.close();
                                 home.navigation.home();
                                 home.select_press = None;
                                 home.keyboard_focus.focus(window, cx);
@@ -94,6 +143,9 @@ impl Home {
                                 cx.notify();
                             }
                             android::HostEvent::PackagesChanged => home.refresh_apps(window, cx),
+                            android::HostEvent::ListingsChanged => {
+                                home.refresh_listings(window, cx)
+                            }
                         });
                     })
                     .is_err()
@@ -118,18 +170,36 @@ impl Home {
             icons: BTreeMap::new(),
             drawer_selection: None,
             drawer_scroll: ScrollHandle::new(),
-            favorites_scroll: ScrollHandle::new(),
+            horizontal_scroll: BTreeMap::new(),
+            listings: BTreeMap::new(),
+            listing_shelves: Vec::new(),
+            jellyfin_items: Vec::new(),
+            listings_denied: false,
             #[cfg(target_os = "android")]
             loaded_preferences: false,
             #[cfg(target_os = "android")]
             refresh: None,
+            #[cfg(target_os = "android")]
+            listings_refresh: None,
+            #[cfg(target_os = "android")]
+            catalog: catalog::Catalog::default(),
+            #[cfg(target_os = "android")]
+            jellyfin,
+            #[cfg(target_os = "android")]
+            _jellyfin_updates: jellyfin_updates,
             #[cfg(target_os = "android")]
             _host_events: host_events,
             _search_events: search_events,
             _activation: activation,
         };
         #[cfg(target_os = "android")]
-        home.refresh_apps(window, cx);
+        {
+            home.refresh_apps(window, cx);
+            home.refresh_listings(window, cx);
+            home.refresh_catalog(window, cx);
+            home.jellyfin
+                .update(cx, |panel, cx| panel.refresh(window, cx));
+        }
         #[cfg(target_os = "linux")]
         {
             use screenroom_core::launcher::TvApp;
@@ -146,6 +216,7 @@ impl Home {
                 .to_vec(),
             );
         }
+        home.sync_shelves();
         home
     }
 
@@ -174,12 +245,130 @@ impl Home {
         );
     }
 
-    fn sync_shelves(&mut self) {
-        self.shelves[0].items = self
-            .launcher
-            .visible_favorites()
-            .map(|app| app.id.clone())
+    #[cfg(target_os = "android")]
+    fn refresh_listings(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let query = cx
+            .background_executor()
+            .spawn(async { android::tv_listings() });
+        self.listings_refresh = Some(cx.spawn_in(
+            window,
+            async move |home, cx| match query.await {
+                Ok(result) => {
+                    let _ = home.update(cx, |home, cx| {
+                        match result {
+                            android::ListingsResult::Available(listings) => {
+                                home.listings_denied = false;
+                                home.replace_listings(listings);
+                            }
+                            android::ListingsResult::PermissionDenied => {
+                                home.listings_denied = true;
+                                home.replace_listings(Vec::new());
+                            }
+                        }
+                        home.sync_shelves();
+                        cx.notify();
+                    });
+                }
+                Err(error) => log::warn!("TV listings unavailable: {error}"),
+            },
+        ));
+    }
+
+    #[cfg(target_os = "android")]
+    fn replace_listings(&mut self, listings: Vec<Listing>) {
+        self.listing_shelves = [
+            (ShelfKind::Stremio, "stremio"),
+            (ShelfKind::WatchNext, "watch-next"),
+            (ShelfKind::Recommended, "recommended"),
+        ]
+        .into_iter()
+        .filter_map(|(kind, id)| {
+            let items = listings
+                .iter()
+                .filter(|listing| listing.shelf == kind)
+                .map(|listing| listing.id.clone())
+                .collect::<Vec<_>>();
+            (!items.is_empty()).then_some(Shelf {
+                id: id.into(),
+                items,
+                visible: true,
+                show_empty_target: false,
+            })
+        })
+        .collect();
+        self.listings = listings
+            .into_iter()
+            .map(|listing| (listing.id.clone(), listing))
             .collect();
+    }
+
+    fn sync_shelves(&mut self) {
+        let favorites = Shelf {
+            id: "favorites".into(),
+            items: self
+                .launcher
+                .visible_favorites()
+                .map(|app| app.id.clone())
+                .collect(),
+            visible: true,
+            show_empty_target: true,
+        };
+        let mut controls = ["Settings", "Installed apps", "Edit favorites"]
+            .map(str::to_owned)
+            .to_vec();
+        if self.listings_denied {
+            controls.push("Allow TV listings".into());
+        }
+        #[cfg(target_os = "android")]
+        controls.push("Jellyfin".into());
+        let apps = Shelf {
+            id: "apps".into(),
+            items: controls,
+            visible: true,
+            show_empty_target: false,
+        };
+        let watch_next = self
+            .listing_shelves
+            .iter()
+            .find(|row| row.id == "watch-next");
+        let mut watched = watch_next
+            .into_iter()
+            .flat_map(|row| row.items.iter())
+            .filter_map(|id| {
+                self.listings
+                    .get(id)
+                    .and_then(|item| item.played.map(|time| (id, time)))
+            })
+            .chain(self.jellyfin_items.iter().map(|(id, _, time)| (id, *time)))
+            .collect::<Vec<_>>();
+        watched.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
+        let watched = (!watched.is_empty()).then(|| Shelf {
+            id: "watch-next".into(),
+            items: watched.into_iter().map(|(id, _)| id.clone()).collect(),
+            visible: true,
+            show_empty_target: false,
+        });
+        self.shelves = self
+            .listing_shelves
+            .iter()
+            .filter(|row| row.id == "stremio")
+            .cloned()
+            .chain(watched)
+            .chain([favorites, apps])
+            .chain(
+                self.listing_shelves
+                    .iter()
+                    .filter(|row| row.id == "recommended")
+                    .cloned(),
+            )
+            .collect();
+        #[cfg(target_os = "android")]
+        self.shelves.extend(self.catalog.shelves());
+        self.horizontal_scroll
+            .retain(|id, _| self.shelves.iter().any(|row| &row.id == id));
+        for shelf in &self.shelves {
+            self.horizontal_scroll.entry(shelf.id.clone()).or_default();
+        }
         self.navigation.replace_shelves(self.shelves.clone());
     }
 
@@ -241,6 +430,33 @@ impl Home {
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        #[cfg(target_os = "android")]
+        if self.navigation.route() == &Route::Jellyfin {
+            if key == "escape" {
+                if self.jellyfin.read(cx).editing() {
+                    self.jellyfin.update(cx, |panel, cx| panel.close_input(cx));
+                } else {
+                    self.jellyfin.update(cx, |panel, cx| panel.exit(cx));
+                    self.navigation.back();
+                }
+                self.keyboard_focus.focus(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+            } else if self
+                .jellyfin
+                .update(cx, |panel, cx| panel.move_focus(key, window, cx))
+            {
+                if !self.jellyfin.read(cx).editing() {
+                    self.keyboard_focus.focus(window, cx);
+                }
+                cx.stop_propagation();
+            } else if key == "enter" && !self.jellyfin.read(cx).editing() {
+                self.select_press
+                    .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.drawer_open() {
             match key {
                 "down" | "up" => self.move_drawer_focus(key == "down", window, cx),
@@ -274,6 +490,8 @@ impl Home {
             return;
         }
         if key == "escape" && self.navigation.back() {
+            #[cfg(target_os = "android")]
+            self.catalog.close();
             self.select_press = None;
             self.keyboard_focus.focus(window, cx);
             cx.stop_propagation();
@@ -307,10 +525,11 @@ impl Home {
             row,
             item: Some(item),
         } = self.navigation.focus()
-            && row == "favorites"
-            && let Some(index) = self.shelves[0].items.iter().position(|id| id == item)
+            && let Some(shelf) = self.shelves.iter().find(|shelf| shelf.id == *row)
+            && let Some(index) = shelf.items.iter().position(|id| id == item)
+            && let Some(scroll) = self.horizontal_scroll.get(row)
         {
-            self.favorites_scroll.scroll_to_item(index);
+            scroll.scroll_to_item(index);
         }
         cx.stop_propagation();
         cx.notify();
@@ -318,6 +537,15 @@ impl Home {
 
     fn key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key != "enter" {
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if self.navigation.route() == &Route::Jellyfin {
+            if self.select_press.take().is_some() && !self.jellyfin.read(cx).editing() {
+                self.jellyfin
+                    .update(cx, |panel, cx| panel.select(window, cx));
+                cx.stop_propagation();
+            }
             return;
         }
         if self.drawer_open() {
@@ -340,6 +568,13 @@ impl Home {
         if &origin != self.navigation.focus() {
             return;
         }
+        #[cfg(target_os = "android")]
+        if let Route::Details(id) = self.navigation.route() {
+            if self.launcher.app("com.stremio.one").is_some() {
+                self.catalog.play(id);
+            }
+            return;
+        }
         if origin == Focus::Toolbar {
             self.open_drawer(Route::AppDrawer, window, cx);
             return;
@@ -347,6 +582,39 @@ impl Home {
         let Focus::Shelf { row, item } = &origin else {
             return;
         };
+        if item.as_deref() == Some("Allow TV listings") {
+            #[cfg(target_os = "android")]
+            android::request_listings_permission();
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if item.as_deref() == Some("Jellyfin") && row == "apps" {
+            self.navigation.open(Route::Jellyfin);
+            self.jellyfin.update(cx, |panel, cx| panel.enter(cx));
+            cx.notify();
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if let Some(id) = item
+            .as_deref()
+            .and_then(|item| item.strip_prefix("jellyfin:"))
+        {
+            android::launch_jellyfin(id);
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if let Some((id, entry)) = item
+            .as_ref()
+            .and_then(|id| self.catalog.entry(id).map(|entry| (id, entry)))
+        {
+            self.open_catalog_details(id.clone(), entry.clone(), window, cx);
+            return;
+        }
+        if let Some(_listing) = item.as_ref().and_then(|id| self.listings.get(id)) {
+            #[cfg(target_os = "android")]
+            android::launch_listing(_listing);
+            return;
+        }
         if row == "favorites" {
             match item {
                 None => self.open_drawer(Route::EditFavorites, window, cx),
@@ -408,7 +676,7 @@ impl Render for Home {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = self.navigation.focus();
         let query = self.search.read(cx).value().trim().to_lowercase();
-        div()
+        let view = div()
             .id("screenroom-home")
             .track_focus(&self.keyboard_focus)
             .capture_key_down(cx.listener(Self::key_down))
@@ -449,10 +717,14 @@ impl Render for Home {
                     .flex_col()
                     .flex_none()
                     .gap_3()
-                    .child(if shelf.id == "favorites" {
-                        "Favorites"
-                    } else {
-                        "Apps"
+                    .child(match shelf.id.as_str() {
+                        "favorites" => "Favorites",
+                        "stremio" => "Stremio · Continue Watching",
+                        "watch-next" => "Continue Watching",
+                        "trending-movies" => "Trending Movies",
+                        "trending-tv" => "Trending TV",
+                        "recommended" => "SmartTube · Recommended",
+                        _ => "Apps",
                     })
                     .child(
                         div()
@@ -460,7 +732,7 @@ impl Render for Home {
                             .flex()
                             .gap_3()
                             .overflow_x_scroll()
-                            .when(shelf.id == "favorites", |row| row.track_scroll(&self.favorites_scroll))
+                            .when_some(self.horizontal_scroll.get(&shelf.id), |row, scroll| row.track_scroll(scroll))
                             .when(shelf.items.is_empty(), |row| {
                                 row.child(card("Add favorites", row_focus == Some(None), None))
                             })
@@ -469,7 +741,12 @@ impl Render for Home {
                                     .items
                                     .iter()
                                     .map(|item| {
-                                        let label = self.launcher.app(item).map_or(item.as_str(), |app| app.label.as_str());
+                                        let label = self.launcher.app(item).map(|app| app.label.as_str())
+                                            .or_else(|| self.listings.get(item).map(|listing| listing.title.as_str()))
+                                            .or_else(|| self.jellyfin_items.iter().find(|(id, _, _)| id == item).map(|(_, title, _)| title.as_str()))
+                                            .unwrap_or(item);
+                                        #[cfg(target_os = "android")]
+                                        let label = self.catalog.entry(item).map_or(label, |entry| &entry.title);
                                         card(label, row_focus == Some(Some(item.as_str())), self.icons.get(item).cloned())
                                     }),
                             ),
@@ -538,7 +815,31 @@ impl Render for Home {
                                     .when_some(pinned.filter(|_| editing), |row, index| row.child(format!("Pinned · {}", index + 1)))
                             }))),
                 )
-            })
+            });
+        #[cfg(target_os = "android")]
+        let view = view.when(self.navigation.route() == &Route::Jellyfin, |view| {
+            view.child(
+                div()
+                    .absolute()
+                    .top(px(110.0))
+                    .left(px(110.0))
+                    .right(px(110.0))
+                    .rounded_lg()
+                    .bg(rgb(0x232934))
+                    .p_6()
+                    .child(self.jellyfin.read(cx).element()),
+            )
+        });
+        #[cfg(target_os = "android")]
+        let view = if let Route::Details(id) = self.navigation.route() {
+            view.child(
+                self.catalog
+                    .element(id, self.launcher.app("com.stremio.one").is_some()),
+            )
+        } else {
+            view
+        };
+        view
     }
 }
 

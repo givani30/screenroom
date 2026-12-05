@@ -15,14 +15,17 @@ import android.util.Log
 import android.util.LruCache
 import dev.gpui.mobile.GpuiInputActivity
 import java.io.ByteArrayOutputStream
+import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
 
 class HomeActivity : GpuiInputActivity() {
     private val preferences by lazy { getSharedPreferences("screenroom", MODE_PRIVATE) }
+    private val sources by lazy { SourceStore(this) }
     private val appIcons = LruCache<String, String>(48)
     private external fun nativeHomeRequested()
     private external fun nativePackagesChanged()
+    private external fun nativeListingsChanged()
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_PACKAGE_REMOVED &&
@@ -110,11 +113,85 @@ class HomeActivity : GpuiInputActivity() {
         openActivity(Intent(Settings.ACTION_SETTINGS))
     }
 
-    private fun openActivity(intent: Intent) {
-        try {
+    fun tvListingsSnapshot(): String = TvListings(contentResolver).snapshot()
+
+    fun jellyfinSettings(): String {
+        val deviceId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID) ?: ""
+        val credentials = sources.jellyfin()
+        return JSONObject()
+            .put("device_id", deviceId)
+            .put("address", sources.read("jellyfin"))
+            .put("user", credentials?.user)
+            .put("token", credentials?.token)
+            .toString()
+    }
+
+    fun saveJellyfin(payload: String): Boolean {
+        val value = JSONObject(payload)
+        return sources.saveJellyfin(value.getString("address"), value.getString("user"), value.getString("token"))
+    }
+
+    fun disconnectJellyfin(): Boolean = sources.disconnectJellyfin()
+
+    fun launchJellyfin(itemId: String) = runOnUiThread {
+        val packageId = "org.jellyfin.androidtv"
+        val target = Intent(Intent.ACTION_VIEW)
+            .setClassName(packageId, "org.jellyfin.androidtv.ui.startup.StartupActivity")
+            .putExtra("ItemId", itemId)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (!openActivity(target)) launchApp(packageId)
+    }
+
+    fun catalogOptions(): String = JSONObject()
+        .put("token", BuildConfig.TMDB_ACCESS_TOKEN)
+        .put("language", Locale.getDefault().toLanguageTag())
+        .put("trending", getSharedPreferences("tmdb-rust-v1", MODE_PRIVATE).getString("trending", null))
+        .toString()
+
+    fun saveTrending(payload: String) {
+        getSharedPreferences("tmdb-rust-v1", MODE_PRIVATE).edit().putString("trending", payload).apply()
+    }
+
+    fun openStremio(kind: String, imdbId: String) = runOnUiThread {
+        if (!imdbId.matches(Regex("tt[0-9]+"))) return@runOnUiThread
+        val path = when (kind) {
+            "movie" -> "movie/$imdbId/$imdbId"
+            "tv" -> "series/$imdbId"
+            else -> return@runOnUiThread
+        }
+        val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("stremio:///detail/$path"))
+            .setPackage("com.stremio.one").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        openActivity(intent)
+    }
+
+    fun requestListingsPermission() = runOnUiThread {
+        requestPermissions(arrayOf(TvListings.PERMISSION), LISTINGS_REQUEST)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, results)
+        if (requestCode == LISTINGS_REQUEST) nativeListingsChanged()
+    }
+
+    fun launchListing(packageId: String, link: String) = runOnUiThread {
+        val target = TvListings.launchIntent(packageId, link)
+        if (target == null || !openActivity(target)) launchApp(packageId)
+    }
+
+    private fun openActivity(intent: Intent): Boolean {
+        return try {
             startActivity(intent)
+            true
         } catch (error: ActivityNotFoundException) {
             Log.w("ScreenroomRust", "Activity unavailable", error)
+            false
+        } catch (error: SecurityException) {
+            Log.w("ScreenroomRust", "Activity launch denied", error)
+            false
         }
+    }
+
+    private companion object {
+        const val LISTINGS_REQUEST = 100
     }
 }

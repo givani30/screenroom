@@ -1,0 +1,21 @@
+{
+  "Items": [
+    {
+      "Id": "episode/1", "Name": "Episode One", "Type": "Episode", "SeriesName": "Sample Series",
+      "Overview": "Episode summary", "RunTimeTicks": 1000, "ProductionYear": 2024,
+      "ProviderIds": {"Tmdb": "111", "Imdb": "tt111"},
+      "ParentBackdropItemId": "show", "ParentBackdropImageTags": ["parent"],
+      "BackdropImageTags": ["own"],
+      "UserData": {"LastPlayedDate": "2025-01-02T03:04:05.001Z", "PlaybackPositionTicks": 250}
+    },
+    {
+      "Id": "movie", "Name": "Sample Movie", "Type": "Movie", "RunTimeTicks": 1000,
+      "ProductionYear": 2020, "ProviderIds": {"Tmdb": "222", "Imdb": "tt222"},
+      "UserData": {"LastPlayedDate": "2025-01-01T00:00:00Z", "PlaybackPositionTicks": 200}
+    },
+    {
+      "Id": "finished", "Name": "Finished Movie", "Type": "Movie", "RunTimeTicks": 1000,
+      "UserData": {"LastPlayedDate": "2025-01-01T00:00:00Z", "PlaybackPositionTicks": 1000, "Played": true}
+    }
+  ]
+}

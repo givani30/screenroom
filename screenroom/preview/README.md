@@ -34,11 +34,19 @@ The pinned renderer enumerates Vulkan and GL adapters. The Android backend's pre
 
 GPUI exposes an AccessKit 0.24.1 tree. The Android window in this GPUI Mobile revision leaves the GPUI accessibility callbacks unimplemented. AccessKit's Android adapter 0.7.5 uses the same tree types and can attach to the native host view. [AccessKit Android adapter](https://github.com/AccessKit/accesskit/tree/main/adapters/android)
 
+## Media preview
+
+Grant TV listings access from the preview's Apps row to load Watch Next, Stremio previews, and SmartTube recommendations from installed publishers. Open Jellyfin from the same row, enter an HTTPS server address, and authorize the displayed Quick Connect code from a signed-in Jellyfin client. The preview stores its own credentials in Android Keystore-backed preferences.
+
+To enable TMDB in a local debug build, supply `SCREENROOM_PREVIEW_TMDB_TOKEN` to Gradle. The token is embedded in that debug APK. Keep token-bearing APKs local. Release builds omit the token. The preview saves trending results for cached startup and displays TMDB attribution in details.
+
+Provider fixtures cover listing classification and order, Jellyfin resume parsing, TMDB title disambiguation, and digital offer detection. Live listings, pairing, playback, and Stremio handoff still need acceptance on the TV.
+
 ## Linux and core development
 
 ```sh
 cargo run --locked -p screenroom-ui
-cargo test --locked -p screenroom-core
+cargo test --locked -p screenroom-core -p screenroom-media
 ```
 
 The preview pins GPUI and its renderer at 0.3.12 and GPUI Mobile at Git revision `5f6afdb570ac2d14f239c8b1e81e483392e9afdd`. The Java IME host comes from the same GPUI Mobile revision and is included under Apache 2.0.

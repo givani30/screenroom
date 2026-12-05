@@ -4,6 +4,10 @@ plugins {
 }
 
 val rustLibraries = layout.buildDirectory.dir("rust/jniLibs")
+val localTmdbToken = providers.environmentVariable("SCREENROOM_PREVIEW_TMDB_TOKEN").orElse("").get()
+require(localTmdbToken.isEmpty() || localTmdbToken.matches(Regex("[A-Za-z0-9._-]+"))) {
+    "SCREENROOM_PREVIEW_TMDB_TOKEN has an invalid format."
+}
 
 android {
     namespace = "local.screenroom"
@@ -16,6 +20,12 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "0.1-preview"
+        buildConfigField("String", "TMDB_ACCESS_TOKEN", "\"\"")
+    }
+
+    buildFeatures { buildConfig = true }
+    buildTypes.named("debug") {
+        buildConfigField("String", "TMDB_ACCESS_TOKEN", "\"$localTmdbToken\"")
     }
 
     compileOptions {

@@ -1,0 +1,590 @@
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Duration,
+};
+
+use futures_util::{StreamExt, stream};
+use reqwest::{Client, Url};
+use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::{Error, client, decode, endpoint};
+
+const MATCH_TTL: u64 = 30 * 24 * 60 * 60;
+const MISS_TTL: u64 = 6 * 60 * 60;
+const AVAILABLE_TTL: u64 = 6 * 60 * 60;
+const UNAVAILABLE_TTL: u64 = 30 * 60;
+const MOVIE_SHELF_TTL: u64 = 48 * 60 * 60;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Movie,
+    Tv,
+}
+
+impl Kind {
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Movie => "movie",
+            Self::Tv => "tv",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Entry {
+    pub kind: Kind,
+    pub id: u64,
+    pub title: String,
+    pub overview: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub poster_path: Option<String>,
+    pub rating: Option<f64>,
+    pub year: Option<u16>,
+}
+
+impl Entry {
+    pub fn tile_artwork(&self) -> Option<String> {
+        self.backdrop_path
+            .as_deref()
+            .map(|path| format!("https://image.tmdb.org/t/p/w780{path}"))
+            .or_else(|| {
+                self.poster_path
+                    .as_deref()
+                    .map(|path| format!("https://image.tmdb.org/t/p/w342{path}"))
+            })
+    }
+
+    pub fn hero_artwork(&self) -> Option<String> {
+        self.backdrop_path
+            .as_deref()
+            .map(|path| format!("https://image.tmdb.org/t/p/w1280{path}"))
+    }
+}
+
+pub struct Query<'a> {
+    pub title: &'a str,
+    pub kind: Option<Kind>,
+    pub year: Option<u16>,
+    pub tmdb_id: Option<u64>,
+    pub imdb_id: Option<&'a str>,
+}
+
+pub struct Details {
+    pub runtime_minutes: Option<u16>,
+    pub last_episode_runtime: bool,
+    pub genres: Vec<String>,
+    pub imdb_id: Option<String>,
+}
+
+pub struct Tmdb {
+    http: Client,
+    base: Url,
+    token: String,
+    language: String,
+}
+
+impl Tmdb {
+    pub fn new(token: &str, language: &str) -> Result<Option<Self>, Error> {
+        if token.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            http: client(Duration::from_millis(2500))?,
+            base: Url::parse("https://api.themoviedb.org/3").expect("fixed TMDB URL"),
+            token: token.trim().to_owned(),
+            language: language.into(),
+        }))
+    }
+
+    async fn get<T: serde::de::DeserializeOwned>(
+        &self,
+        segments: &[&str],
+        query: &[(&str, &str)],
+    ) -> Result<T, Error> {
+        let response = self
+            .http
+            .get(endpoint(&self.base, segments)?)
+            .bearer_auth(&self.token)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .query(&[("language", self.language.as_str())])
+            .query(query)
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    pub async fn match_entry(
+        &self,
+        query: &Query<'_>,
+        cache: &mut MatchCache,
+        now: u64,
+        allow_network: bool,
+    ) -> Result<Option<Entry>, Error> {
+        let normalized = normalize(query.title);
+        let key = serde_json::json!([
+            normalized,
+            query.kind,
+            query.year,
+            query.tmdb_id,
+            query.imdb_id,
+            self.language
+        ])
+        .to_string();
+        if let Some(record) = cache.records.get(&key).filter(|record| now < record.until) {
+            return Ok(record.entry.clone());
+        }
+        if !allow_network || normalized.is_empty() {
+            return Ok(None);
+        }
+        let candidates = if let (Some(kind), Some(id)) = (query.kind, query.tmdb_id) {
+            match self
+                .get::<Title>(&[kind.path(), &id.to_string()], &[])
+                .await
+            {
+                Ok(item) => item.entry(kind).into_iter().collect(),
+                Err(Error::Status(status)) if status == reqwest::StatusCode::NOT_FOUND => {
+                    Vec::new()
+                }
+                Err(error) => return Err(error),
+            }
+        } else if let Some(imdb) = query.imdb_id.filter(|id| valid_imdb(id)) {
+            let results: ExternalResults = self
+                .get(&["find", imdb], &[("external_source", "imdb_id")])
+                .await?;
+            results
+                .movie_results
+                .into_iter()
+                .filter_map(|title| title.entry(Kind::Movie))
+                .chain(
+                    results
+                        .tv_results
+                        .into_iter()
+                        .filter_map(|title| title.entry(Kind::Tv)),
+                )
+                .filter(|entry| query.kind.is_none_or(|kind| entry.kind == kind))
+                .collect()
+        } else {
+            let results: Titles = self
+                .get(
+                    &["search", query.kind.map_or("multi", Kind::path)],
+                    &[("include_adult", "false"), ("query", query.title)],
+                )
+                .await?;
+            matching_titles(results.results, query.kind, query.year, &normalized)
+        };
+        let entry = unique_entry(candidates);
+        cache.records.retain(|_, record| record.until > now);
+        let ttl = if entry.is_some() { MATCH_TTL } else { MISS_TTL };
+        cache.records.insert(
+            key,
+            MatchRecord {
+                until: now.saturating_add(ttl),
+                entry: entry.clone(),
+            },
+        );
+        let mut keys: Vec<_> = cache
+            .records
+            .iter()
+            .map(|(key, value)| (key.clone(), value.until))
+            .collect();
+        keys.sort_by_key(|(_, until)| std::cmp::Reverse(*until));
+        for (key, _) in keys.into_iter().skip(256) {
+            cache.records.remove(&key);
+        }
+        Ok(entry)
+    }
+
+    pub async fn trending(
+        &self,
+        kind: Kind,
+        cache: &mut TrendingCache,
+        now: u64,
+        force: bool,
+    ) -> Result<Vec<Entry>, Error> {
+        let titles: Titles = self.get(&["trending", kind.path(), "week"], &[]).await?;
+        let mut ids = HashSet::new();
+        let entries = titles
+            .results
+            .into_iter()
+            .filter_map(|title| title.entry(kind))
+            .filter(|entry| ids.insert(entry.id))
+            .take(20)
+            .collect::<Vec<_>>();
+        if kind == Kind::Tv {
+            return Ok(entries);
+        }
+        let outcomes = &cache.outcomes;
+        let ids: Vec<_> = entries.iter().map(|entry| entry.id).collect();
+        let results = stream::iter(ids.into_iter().map(|id| async move {
+            let cached = outcomes.get(&id).copied();
+            if !force && cached.is_some_and(|result| result.fresh(now, result.refresh_ttl())) {
+                return (id, cached);
+            }
+            let queried = self
+                .get::<Offers>(&["movie", &id.to_string(), "watch", "providers"], &[])
+                .await;
+            let availability = queried
+                .ok()
+                .map(|offers| Availability {
+                    available: offers.has_digital_offer(),
+                    checked_at: now,
+                })
+                .or(cached);
+            (id, availability)
+        }))
+        .buffer_unordered(5)
+        .collect::<Vec<_>>()
+        .await;
+        cache.outcomes.extend(
+            results
+                .into_iter()
+                .filter_map(|(id, result)| result.map(|result| (id, result))),
+        );
+        cache.language.clone_from(&self.language);
+        cache.movies = entries
+            .into_iter()
+            .filter_map(|entry| {
+                let outcome = cache.outcomes.get(&entry.id)?;
+                (outcome.available && outcome.fresh(now, MOVIE_SHELF_TTL)).then_some(CachedMovie {
+                    entry,
+                    checked_at: outcome.checked_at,
+                })
+            })
+            .collect();
+        let mut outcomes: Vec<_> = cache
+            .outcomes
+            .iter()
+            .map(|(id, value)| (*id, value.checked_at))
+            .collect();
+        outcomes.sort_by_key(|(_, checked)| std::cmp::Reverse(*checked));
+        for (id, _) in outcomes.into_iter().skip(100) {
+            cache.outcomes.remove(&id);
+        }
+        Ok(cache.cached_movies(&self.language, now))
+    }
+
+    pub async fn details(&self, entry: &Entry) -> Result<Details, Error> {
+        let data: DetailsResponse = self
+            .get(
+                &[entry.kind.path(), &entry.id.to_string()],
+                &[("append_to_response", "external_ids")],
+            )
+            .await?;
+        Ok(data.into_details(entry.kind))
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct MatchCache {
+    records: BTreeMap<String, MatchRecord>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct MatchRecord {
+    until: u64,
+    entry: Option<Entry>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct TrendingCache {
+    language: String,
+    outcomes: BTreeMap<u64, Availability>,
+    movies: Vec<CachedMovie>,
+}
+
+impl TrendingCache {
+    pub fn cached_movies(&self, language: &str, now: u64) -> Vec<Entry> {
+        if self.language != language {
+            return Vec::new();
+        }
+        self.movies
+            .iter()
+            .filter(|movie| {
+                now.checked_sub(movie.checked_at)
+                    .is_some_and(|age| age < MOVIE_SHELF_TTL)
+            })
+            .map(|movie| movie.entry.clone())
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct Availability {
+    available: bool,
+    checked_at: u64,
+}
+
+impl Availability {
+    fn fresh(self, now: u64, lifetime: u64) -> bool {
+        now.checked_sub(self.checked_at)
+            .is_some_and(|age| age < lifetime)
+    }
+
+    fn refresh_ttl(self) -> u64 {
+        if self.available {
+            AVAILABLE_TTL
+        } else {
+            UNAVAILABLE_TTL
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct CachedMovie {
+    entry: Entry,
+    checked_at: u64,
+}
+
+#[derive(Deserialize)]
+struct Offers {
+    results: BTreeMap<String, Market>,
+}
+
+impl Offers {
+    fn has_digital_offer(&self) -> bool {
+        self.results.values().any(|market| {
+            [
+                &market.flatrate,
+                &market.free,
+                &market.ads,
+                &market.rent,
+                &market.buy,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|offers| !offers.is_empty())
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct Market {
+    flatrate: Option<Vec<serde_json::Value>>,
+    free: Option<Vec<serde_json::Value>>,
+    ads: Option<Vec<serde_json::Value>>,
+    rent: Option<Vec<serde_json::Value>>,
+    buy: Option<Vec<serde_json::Value>>,
+}
+
+#[derive(Deserialize)]
+struct Titles {
+    results: Vec<Title>,
+}
+
+#[derive(Deserialize)]
+struct ExternalResults {
+    #[serde(default)]
+    movie_results: Vec<Title>,
+    #[serde(default)]
+    tv_results: Vec<Title>,
+}
+
+#[derive(Deserialize)]
+struct Title {
+    id: u64,
+    #[serde(default)]
+    adult: bool,
+    media_type: Option<String>,
+    title: Option<String>,
+    name: Option<String>,
+    original_title: Option<String>,
+    original_name: Option<String>,
+    release_date: Option<String>,
+    first_air_date: Option<String>,
+    overview: Option<String>,
+    backdrop_path: Option<String>,
+    poster_path: Option<String>,
+    vote_average: Option<f64>,
+    vote_count: Option<u64>,
+}
+
+impl Title {
+    fn year(&self, kind: Kind) -> Option<u16> {
+        match kind {
+            Kind::Movie => self.release_date.as_deref(),
+            Kind::Tv => self.first_air_date.as_deref(),
+        }?
+        .get(..4)?
+        .parse()
+        .ok()
+    }
+
+    fn entry(self, kind: Kind) -> Option<Entry> {
+        if self.id == 0 || self.adult {
+            return None;
+        }
+        let year = self.year(kind);
+        let title = match kind {
+            Kind::Movie => self.title,
+            Kind::Tv => self.name,
+        }
+        .filter(|name| !name.trim().is_empty())?;
+        Some(Entry {
+            kind,
+            id: self.id,
+            title,
+            year,
+            overview: self.overview.filter(|text| !text.trim().is_empty()),
+            backdrop_path: self.backdrop_path.filter(|path| valid_image(path)),
+            poster_path: self.poster_path.filter(|path| valid_image(path)),
+            rating: self
+                .vote_average
+                .filter(|rating| (0.0..=10.0).contains(rating) && self.vote_count.unwrap_or(0) > 0),
+        })
+    }
+}
+
+fn matching_titles(
+    titles: Vec<Title>,
+    kind: Option<Kind>,
+    year: Option<u16>,
+    needle: &str,
+) -> Vec<Entry> {
+    titles
+        .into_iter()
+        .filter_map(|title| {
+            let kind = kind.or_else(|| match title.media_type.as_deref() {
+                Some("movie") => Some(Kind::Movie),
+                Some("tv") => Some(Kind::Tv),
+                _ => None,
+            })?;
+            let names = match kind {
+                Kind::Movie => [&title.title, &title.original_title],
+                Kind::Tv => [&title.name, &title.original_name],
+            };
+            let same_title = names
+                .into_iter()
+                .flatten()
+                .any(|name| normalize(name) == needle);
+            if same_title && year.is_none_or(|year| title.year(kind) == Some(year)) {
+                title.entry(kind)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn unique_entry(entries: Vec<Entry>) -> Option<Entry> {
+    let mut ids = HashSet::new();
+    let mut entries = entries
+        .into_iter()
+        .filter(|entry| ids.insert((entry.kind, entry.id)));
+    let first = entries.next()?;
+    entries.next().is_none().then_some(first)
+}
+
+#[derive(Deserialize)]
+struct DetailsResponse {
+    runtime: Option<u16>,
+    episode_run_time: Option<Vec<u16>>,
+    last_episode_to_air: Option<LastEpisode>,
+    genres: Option<Vec<Genre>>,
+    external_ids: Option<ExternalIds>,
+    imdb_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LastEpisode {
+    runtime: Option<u16>,
+}
+
+#[derive(Deserialize)]
+struct Genre {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ExternalIds {
+    imdb_id: Option<String>,
+}
+
+impl DetailsResponse {
+    fn into_details(self, kind: Kind) -> Details {
+        let runtime = match kind {
+            Kind::Movie => self.runtime.filter(|minutes| *minutes > 0),
+            Kind::Tv => self
+                .episode_run_time
+                .into_iter()
+                .flatten()
+                .find(|minutes| *minutes > 0),
+        };
+        let fallback = if kind == Kind::Tv && runtime.is_none() {
+            self.last_episode_to_air
+                .and_then(|episode| episode.runtime)
+                .filter(|minutes| *minutes > 0)
+        } else {
+            None
+        };
+        Details {
+            runtime_minutes: runtime.or(fallback),
+            last_episode_runtime: fallback.is_some(),
+            genres: self
+                .genres
+                .into_iter()
+                .flatten()
+                .map(|genre| genre.name)
+                .filter(|name| !name.trim().is_empty())
+                .collect(),
+            imdb_id: [self.external_ids.and_then(|ids| ids.imdb_id), self.imdb_id]
+                .into_iter()
+                .flatten()
+                .find(|id| valid_imdb(id)),
+        }
+    }
+}
+
+fn valid_imdb(id: &str) -> bool {
+    id.strip_prefix("tt")
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn valid_image(path: &str) -> bool {
+    path.strip_prefix('/')
+        .and_then(|path| path.rsplit_once('.'))
+        .is_some_and(|(stem, extension)| {
+            !stem.is_empty()
+                && stem.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                && matches!(extension, "jpg" | "png")
+        })
+}
+
+fn normalize(title: &str) -> String {
+    title
+        .nfkc()
+        .flat_map(char::to_lowercase)
+        .filter(|character| character.is_alphanumeric())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_original_titles_need_a_year_when_remakes_collide() {
+        let response = r#"{"results":[
+            {"id":1,"media_type":"movie","title":"Le film","original_title":"Café Express","release_date":"1992-09-02"},
+            {"id":2,"media_type":"movie","title":"Café Express","release_date":"2025-03-04"},
+            {"id":3,"media_type":"person","name":"Café Express"}
+        ]}"#;
+        let needle = normalize("CAFE\u{301}–Express");
+        let titles = || serde_json::from_str::<Titles>(response).unwrap().results;
+        assert!(unique_entry(matching_titles(titles(), None, None, &needle)).is_none());
+        let entry = unique_entry(matching_titles(titles(), None, Some(1992), &needle)).unwrap();
+        assert_eq!(entry.id, 1);
+    }
+
+    #[test]
+    fn movie_availability_requires_an_actual_digital_offer() {
+        let empty: Offers =
+            serde_json::from_str(r#"{"results":{"NL":{"link":"https://example.test","buy":[]}}}"#)
+                .unwrap();
+        let digital: Offers =
+            serde_json::from_str(r#"{"results":{"NL":{"ads":[{"provider_id":42}]}}}"#).unwrap();
+        assert!(!empty.has_digital_offer());
+        assert!(digital.has_digital_offer());
+    }
+}
