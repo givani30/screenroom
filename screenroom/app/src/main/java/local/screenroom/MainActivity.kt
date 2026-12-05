@@ -207,30 +207,28 @@ open class MainActivity : ComponentActivity() {
         val recommended = remember(cards) {
             cards.filter { it.played == null && it.source == "SmartTube · Recommended" }
         }
-        val scene = remember { mutableStateOf(HeroScene()) }
         val config = LocalConfiguration.current
         val aspect = config.screenWidthDp.toFloat() / config.screenHeightDp.coerceAtLeast(1)
         val backdropHeight = if (glow) immersiveBackdropHeight else reducedBackdropHeight
         val bg = canvasColor
         val cardsById = remember(cards) { cards.associateBy { it.id } }
-        val previewCard = remember(cardsById, cards) {
-            derivedStateOf { cardsById[previewTarget.value] ?: cards.firstOrNull() }
-        }
+        val selectedCard = cardsById[previewTarget.value]
+        val scene = remember(selectedCard, glow, aspect, panel) { mutableStateOf(HeroScene()) }
+        val selectedApp = if (selectedCard == null) {
+            favorites.firstOrNull { it.id == previewTarget.value } ?: favorites.firstOrNull()
+        } else null
+        val previewTitle = selectedApp?.label ?: selectedCard?.title
+        var heroArtwork by remember { mutableStateOf<ImageBitmap?>(null) }
         val matches = remember(publisherCards) { mutableStateMapOf<MediaCard, CatalogEntry>() }
-        val catalogScene = remember(glow, aspect) { mutableStateOf<HeroScene?>(null) }
-        val displayScene = remember(previewCard, catalogScene) {
-            derivedStateOf {
-                val card = previewCard.value
-                catalogScene.value?.takeIf { it.card == card }
-                    ?: scene.value.takeIf { it.card == card }
-                    ?: HeroScene(card)
-            }
+        LaunchedEffect(selectedApp, panel) {
+            if (panel.isEmpty() && selectedApp != null) heroArtwork = null
         }
-        val selectedCard = previewCard.value
         LaunchedEffect(selectedCard, glow, aspect, panel) {
-            if (panel.isNotEmpty()) return@LaunchedEffect
-            if (selectedCard != null && selectedCard.id == previewTarget.value) delay(150)
-            scene.value = backdropRenderer.loadHero(selectedCard, glow, aspect, bg)
+            if (panel.isNotEmpty() || selectedCard == null) return@LaunchedEffect
+            delay(150)
+            val loaded = backdropRenderer.loadHero(selectedCard, glow, aspect, bg)
+            scene.value = loaded
+            loaded.backdrop?.let { heroArtwork = it }
         }
         if (BuildConfig.TMDB_ACCESS_TOKEN.isNotEmpty()) {
             LaunchedEffect(selectedCard, matches, panel) {
@@ -244,10 +242,10 @@ open class MainActivity : ComponentActivity() {
             val catalogArtwork = selectedCard?.let { card ->
                 matches[card]?.backdrop?.takeIf { scene.value.card == card && scene.value.needsCatalogBackdrop }
             }
-            LaunchedEffect(selectedCard, catalogArtwork, catalogScene, panel) {
+            LaunchedEffect(selectedCard, catalogArtwork, glow, aspect, panel) {
                 if (panel.isNotEmpty() || selectedCard == null || catalogArtwork == null) return@LaunchedEffect
                 backdropRenderer.loadHero(selectedCard, glow, aspect, bg, catalogArtwork)
-                    .takeIf { it.backdrop != null }?.let { catalogScene.value = it }
+                    .backdrop?.let { heroArtwork = it }
             }
         }
         val cream = secondaryText
@@ -308,7 +306,9 @@ open class MainActivity : ComponentActivity() {
             }
         }
         LaunchedEffect(favorites.firstOrNull()?.id) {
-            if (panel.isEmpty() && origin == null && previewTarget.value == null) focusFavorites()
+            if (panel.isEmpty() && origin == null && cardsById[previewTarget.value] == null) {
+                focusFavorites()
+            }
         }
         LaunchedEffect(homePress) {
             if (homePress == 0) return@LaunchedEffect
@@ -349,9 +349,9 @@ open class MainActivity : ComponentActivity() {
         }
         Box(Modifier.fillMaxSize().background(bg)) {
             if (panel.isEmpty()) {
-                HeroBackdrop(displayScene, if (displayScene.value.card == null) .38f else backdropHeight, bg, Modifier.matchParentSize())
+                HeroBackdrop(heroArtwork, if (previewTitle == null) .38f else backdropHeight, bg, Modifier.matchParentSize())
                 Column(Modifier.fillMaxSize()) {
-                    BoxWithConstraints(Modifier.fillMaxWidth().weight(if (displayScene.value.card == null) .27f else .43f)) {
+                    BoxWithConstraints(Modifier.fillMaxWidth().weight(if (previewTitle == null) .27f else .43f)) {
                         val compactHero = maxHeight < 235.dp
                         val tightHero = maxHeight < 150.dp
                         Box(Modifier.fillMaxSize()) {
@@ -373,8 +373,8 @@ open class MainActivity : ComponentActivity() {
                                     Text(clock, Modifier.padding(start = 9.dp), color = Color(0xfff0e9de), fontSize = 14.sp, fontWeight = FontWeight.Medium)
                                 }
                                 Spacer(Modifier.weight(1f))
-                                Crossfade(displayScene.value.card, animationSpec = tween(focusDuration), label = "Preview text") { card ->
-                                    Column { HeroCopy(card, compactHero, tightHero) }
+                                Crossfade(previewTitle, animationSpec = tween(focusDuration), label = "Preview text") { title ->
+                                    HeroCopy(title, compactHero, tightHero)
                                 }
                             }
                         }
@@ -382,7 +382,7 @@ open class MainActivity : ComponentActivity() {
 
                     CompositionLocalProvider(LocalBringIntoViewSpec provides shelfFocus) {
                     LazyColumn(
-                        Modifier.fillMaxWidth().weight(if (displayScene.value.card == null) .73f else .57f).drawWithContent {
+                        Modifier.fillMaxWidth().weight(if (previewTitle == null) .73f else .57f).drawWithContent {
                             drawContent()
                             if (!glow && scroll.canScrollBackward) {
                                 drawRect(Brush.verticalGradient(
@@ -401,7 +401,8 @@ open class MainActivity : ComponentActivity() {
                                 items(values, key = { it.id }) { app ->
                                     val focus = if (initial && app == values.first()) first else
                                         homeControlFocus.getOrPut("$title:${app.id}") { FocusRequester() }
-                                    AppTile(app, focus, modifier = Modifier.width(126.dp), showLabel = false, onLongPress = {
+                                    AppTile(app, focus, modifier = Modifier.width(126.dp), showLabel = false,
+                                        onFocus = { previewTarget.value = app.id }, onLongPress = {
                                         origin = focus
                                         selected = app
                                         appOptionsParent = ""
