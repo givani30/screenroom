@@ -366,9 +366,10 @@ open class MainActivity : ComponentActivity() {
                                         .padding(4.dp),
                                         horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                         val all = homeControlFocus.getOrPut("all") { FocusRequester() }
-                                        ToolbarButton("All apps", all, first) { origin = all; panel = "All apps" }
+                                        val focusShelf: () -> Unit = { scope.launch { focusFavorites() } }
+                                        ToolbarButton("All apps", all, focusShelf) { origin = all; panel = "All apps" }
                                         val settings = homeControlFocus.getOrPut("settings") { FocusRequester() }
-                                        ToolbarButton("Settings", settings, first) { origin = settings; panel = "Settings" }
+                                        ToolbarButton("Settings", settings, focusShelf) { origin = settings; panel = "Settings" }
                                     }
                                     Text(clock, Modifier.padding(start = 9.dp), color = Color(0xfff0e9de), fontSize = 14.sp, fontWeight = FontWeight.Medium)
                                 }
@@ -715,10 +716,13 @@ open class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun ToolbarButton(label: String, focus: FocusRequester, shelf: FocusRequester, action: () -> Unit) {
+    private fun ToolbarButton(label: String, focus: FocusRequester, onDown: () -> Unit, action: () -> Unit) {
         var focused by remember { mutableStateOf(false) }
-        Box(Modifier.height(36.dp).focusRequester(focus).focusProperties { down = shelf }
-            .onFocusChanged { focused = it.isFocused }.tvFocus(focused, controlShape)
+        Box(Modifier.height(36.dp).focusRequester(focus).onPreviewKeyEvent { event ->
+            if (event.key != Key.DirectionDown) return@onPreviewKeyEvent false
+            if (event.type == KeyEventType.KeyDown && event.nativeKeyEvent.repeatCount == 0) onDown()
+            true
+        }.onFocusChanged { focused = it.isFocused }.tvFocus(focused, controlShape)
             .clickable(onClick = action).padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
             Text(label, color = primaryText,
                 fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
