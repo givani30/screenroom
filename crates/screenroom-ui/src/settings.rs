@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use gpui::{div, prelude::*, px, rgb};
+use gpui::{div, linear_color_stop, linear_gradient, prelude::*, rems, rgb, rgba};
 
 pub const WATCH: &str = "Continue Watching";
 const DISCOVERY: [&str; 3] = ["Trending Movies", "Recommendations", "Trending TV"];
@@ -131,17 +131,20 @@ impl Control {
     }
 }
 
-pub const ROOT: &[Control] = &[
+const HOME_CONTROLS: &[Control] = &[
     Control::Favorites,
     Control::Rows,
     Control::Sources,
+    Control::Credits,
+];
+const SYSTEM_CONTROLS: &[Control] = &[
     Control::HomeButton,
     Control::Clock,
     Control::Scale,
     Control::Glow,
     Control::Android,
-    Control::Credits,
 ];
+
 pub const SOURCES: &[Control] = &[
     Control::Listings,
     Control::Jellyfin,
@@ -154,6 +157,40 @@ pub const HOME_BUTTON: &[Control] = &[
     Control::Accessibility,
 ];
 
+pub fn panel_surface() -> gpui::Div {
+    div()
+        .absolute()
+        .inset_0()
+        .px(rems(2.25))
+        .py(rems(1.25))
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(rgb(0x1a2030), 0.0),
+            linear_color_stop(rgb(0x0a0d13), 0.75),
+        ))
+}
+
+pub fn panel_heading(title: &str) -> gpui::Div {
+    div()
+        .flex_none()
+        .text_size(rems(2.0))
+        .font_family("Instrument Serif")
+        .child(title.to_owned())
+}
+
+fn setting(control: Control, selected: Control, preferences: &Preferences) -> gpui::Div {
+    let focused = control == selected;
+    div()
+        .flex_none()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .border_1()
+        .border_color(rgba(if focused { 0xe6ebf4ff } else { 0xaeb5c034 }))
+        .bg(rgb(if focused { 0x262d38 } else { 0x181d26 }))
+        .child(control.label(preferences))
+}
+
 pub fn element(
     title: &str,
     controls: &[Control],
@@ -161,39 +198,46 @@ pub fn element(
     preferences: &Preferences,
     scroll: &gpui::ScrollHandle,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
+    panel_surface()
         .id("settings-panel")
-        .absolute()
-        .top(px(48.0))
-        .max_h(gpui::relative(0.82))
         .overflow_y_scroll()
         .track_scroll(scroll)
-        .left(px(100.0))
-        .right(px(100.0))
         .flex()
         .flex_col()
-        .gap_2()
-        .rounded_lg()
-        .bg(rgb(0x232934))
-        .p_5()
-        .child(
-            div()
-                .text_xl()
-                .font_family("Instrument Serif")
-                .child(title.to_owned()),
-        )
-        .children(controls.iter().map(|control| {
-            div()
-                .flex_none()
-                .p_2()
-                .rounded_md()
-                .bg(rgb(if *control == selected {
-                    0x465b76
-                } else {
-                    0x303743
-                }))
-                .child(control.label(preferences))
-        }))
+        .gap_3()
+        .child(panel_heading(title))
+        .when(title == "Settings", |panel| {
+            panel.child(
+                div().flex().flex_none().gap_5().children(
+                    [
+                        ("Home", HOME_CONTROLS),
+                        ("System and appearance", SYSTEM_CONTROLS),
+                    ]
+                    .into_iter()
+                    .map(|(heading, group)| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().text_sm().text_color(rgb(0xaeb5c0)).child(heading))
+                            .children(
+                                group
+                                    .iter()
+                                    .map(|control| setting(*control, selected, preferences)),
+                            )
+                    }),
+                ),
+            )
+        })
+        .when(title != "Settings", |panel| {
+            panel.children(
+                controls
+                    .iter()
+                    .map(|control| setting(*control, selected, preferences)),
+            )
+        })
         .when(title == "Home rows", |panel| {
             panel.child("Select to show or hide a shelf. Left and Right move discovery shelves.")
         })
@@ -211,7 +255,14 @@ impl crate::Home {
     pub fn settings_controls(&self) -> Option<(&'static str, Vec<Control>)> {
         use screenroom_core::navigation::Route;
         Some(match self.navigation.route() {
-            Route::Settings => ("Settings", ROOT.to_vec()),
+            Route::Settings => (
+                "Settings",
+                HOME_CONTROLS
+                    .iter()
+                    .chain(SYSTEM_CONTROLS)
+                    .copied()
+                    .collect(),
+            ),
             Route::HomeRows => (
                 "Home rows",
                 std::iter::once(WATCH)
@@ -314,7 +365,7 @@ impl crate::Home {
             if key == "escape" {
                 self.navigation.back();
                 self.settings_select = Control::Credits;
-                self.settings_scroll.scroll_to_item(ROOT.len());
+                self.settings_scroll.scroll_to_item(0);
                 cx.notify();
             }
             return;
@@ -323,7 +374,23 @@ impl crate::Home {
             .iter()
             .position(|control| *control == self.settings_select)
             .unwrap_or(0);
+        let root = self.navigation.route() == &Route::Settings;
         match key {
+            "up" | "down" | "left" | "right" if root => {
+                let (column, row) = if index < HOME_CONTROLS.len() {
+                    (0, index)
+                } else {
+                    (1, index - HOME_CONTROLS.len())
+                };
+                let groups = [HOME_CONTROLS, SYSTEM_CONTROLS];
+                let destination = match key {
+                    "left" => groups[0][row.min(groups[0].len() - 1)],
+                    "right" => groups[1][row.min(groups[1].len() - 1)],
+                    "up" => groups[column][row.saturating_sub(1)],
+                    _ => groups[column][(row + 1).min(groups[column].len() - 1)],
+                };
+                self.settings_select = destination;
+            }
             "up" => self.settings_select = controls[index.saturating_sub(1)],
             "down" => self.settings_select = controls[(index + 1).min(controls.len() - 1)],
             "left" | "right" => {
@@ -399,7 +466,12 @@ impl crate::Home {
                 .position(|control| *control == self.settings_select)
         {
             // The panel title is the first scroll child.
-            self.settings_scroll.scroll_to_item(index + 1);
+            self.settings_scroll
+                .scroll_to_item(if self.navigation.route() == &Route::Settings {
+                    0
+                } else {
+                    index + 1
+                });
         }
         cx.notify();
     }
