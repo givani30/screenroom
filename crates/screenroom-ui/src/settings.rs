@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use gpui::{div, linear_color_stop, linear_gradient, prelude::*, rems, rgb, rgba};
+use gpui::{FontWeight, div, linear_color_stop, linear_gradient, prelude::*, rems, rgb};
 
 pub const WATCH: &str = "Continue Watching";
 const DISCOVERY: [&str; 3] = ["Trending Movies", "Recommendations", "Trending TV"];
@@ -84,6 +84,35 @@ pub enum Control {
 }
 
 impl Control {
+    fn summary(self, preferences: &Preferences) -> Option<(&'static str, &'static str)> {
+        Some(match self {
+            Self::Favorites => ("Edit favorites", "Pin, remove, or reorder apps"),
+            Self::Rows => ("Home rows", "Choose and reorder your shelves"),
+            Self::Sources => ("Sources", "TV channels and Jellyfin"),
+            Self::Credits => ("Credits", "Artwork and data providers"),
+            Self::HomeButton => ("Home button", "Set up Screenroom for your remote"),
+            Self::Clock => (
+                "Clock format",
+                if preferences.clock24 {
+                    "24-hour"
+                } else {
+                    "12-hour"
+                },
+            ),
+            Self::Scale => (
+                "UI scale",
+                if preferences.compact_ui {
+                    "Compact"
+                } else {
+                    "Standard"
+                },
+            ),
+            Self::Glow => ("Ambient glow", if preferences.glow { "On" } else { "Off" }),
+            Self::Android => ("Android Settings", "Network, accounts, and device settings"),
+            _ => return None,
+        })
+    }
+
     pub fn label(self, preferences: &Preferences) -> String {
         match self {
             Self::Favorites => "Edit favorites".into(),
@@ -186,14 +215,51 @@ fn setting(
 ) -> impl gpui::IntoElement {
     let label = control.label(preferences);
     let focused = control == selected;
+    let (title, subtitle) = control
+        .summary(preferences)
+        .map_or((label.as_str(), None), |(title, subtitle)| {
+            (title, Some(subtitle))
+        });
     let contents = div()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .border_1()
-        .border_color(rgba(if focused { 0xe6ebf4ff } else { 0xaeb5c034 }))
+        .relative()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px(rems(0.9375))
+        .py(rems(0.75))
+        .rounded(rems(0.5625))
         .bg(rgb(if focused { 0x262d38 } else { 0x181d26 }))
-        .child(label.clone());
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(rems(0.125))
+                .child(
+                    div()
+                        .text_size(rems(1.0))
+                        .line_height(rems(1.25))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title.to_owned()),
+                )
+                .when_some(subtitle, |copy, subtitle| {
+                    copy.child(
+                        div()
+                            .text_size(rems(0.75))
+                            .line_height(rems(1.0))
+                            .text_color(rgb(0xaeb5c0))
+                            .child(subtitle),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .text_size(rems(1.25))
+                .text_color(rgb(0xaeb5c0))
+                .child("›"),
+        )
+        .when(focused, |tile| tile.child(crate::focus_ring(0.5625)));
     crate::modal_button(label, focused, contents, cx, move |home, window, cx| {
         if home
             .settings_controls()
@@ -219,32 +285,36 @@ pub fn element(
         .track_scroll(scroll)
         .flex()
         .flex_col()
-        .gap_3()
+        .gap_2()
         .child(panel_heading(title))
         .when(title == "Settings", |panel| {
-            panel.child(
-                div().flex().flex_none().gap_5().children(
-                    [
-                        ("Home", HOME_CONTROLS),
-                        ("System and appearance", SYSTEM_CONTROLS),
-                    ]
-                    .into_iter()
-                    .map(|(heading, group)| {
+            panel
+                .child(div().mt_2().flex().flex_none().gap_5().children(
+                    ["Home", "System and appearance"].map(|heading| {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(div().text_sm().text_color(rgb(0xaeb5c0)).child(heading))
-                            .children(
-                                group
-                                    .iter()
-                                    .map(|control| setting(*control, selected, preferences, cx)),
-                            )
+                            .pl_1()
+                            .text_size(rems(1.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xaeb5c0))
+                            .child(heading)
                     }),
-                ),
-            )
+                ))
+                .children(
+                    (0..HOME_CONTROLS.len().max(SYSTEM_CONTROLS.len())).map(|row| {
+                        div().flex().flex_none().gap_5().children(
+                            [HOME_CONTROLS, SYSTEM_CONTROLS].map(|group| {
+                                div().flex_1().min_w_0().when_some(
+                                    group.get(row),
+                                    |column, control| {
+                                        column.child(setting(*control, selected, preferences, cx))
+                                    },
+                                )
+                            }),
+                        )
+                    }),
+                )
         })
         .when(title != "Settings", |panel| {
             panel.children(
@@ -480,13 +550,13 @@ impl crate::Home {
                 .iter()
                 .position(|control| *control == self.settings_select)
         {
-            // The panel title is the first scroll child.
-            self.settings_scroll
-                .scroll_to_item(if self.navigation.route() == &Route::Settings {
-                    0
-                } else {
-                    index + 1
-                });
+            let scroll_index = if self.navigation.route() == &Route::Settings {
+                let row = index.checked_sub(HOME_CONTROLS.len()).unwrap_or(index);
+                if row == 0 { 0 } else { row + 2 }
+            } else {
+                index + 1
+            };
+            self.settings_scroll.scroll_to_item(scroll_index);
         }
         cx.notify();
     }
