@@ -1,6 +1,10 @@
 [workspace]
 members = ["crates/screenroom-core", "crates/screenroom-ui", "crates/screenroom-media"]
 resolver = "3"
+exclude = ["vendor/gpui-pre-wgpu"]
 
 [workspace.package]
 edition = "2024"
+
+[patch.crates-io]
+gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }

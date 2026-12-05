@@ -63,6 +63,8 @@ class HomeActivity : GpuiInputActivity() {
         super.onDestroy()
     }
 
+    fun requestedGraphicsBackend(): String = BuildConfig.GRAPHICS_BACKEND
+
     fun launcherSnapshot(): String {
         val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER)
         val apps = packageManager.queryIntentActivities(query, 0)

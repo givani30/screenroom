@@ -132,6 +132,16 @@ pub fn tv_listings() -> Result<ListingsResult, String> {
     }
 }
 
+pub fn configure_graphics_backend() {
+    use gpui_wgpu::AndroidGraphicsBackend;
+    let backend = match read_string(jni_str!("requestedGraphicsBackend")).as_deref() {
+        Ok("vulkan") => AndroidGraphicsBackend::Vulkan,
+        Ok("gles") => AndroidGraphicsBackend::Gles,
+        _ => AndroidGraphicsBackend::Auto,
+    };
+    gpui_wgpu::set_android_graphics_backend(backend);
+}
+
 fn read_string(method: &jni::strings::JNIStr) -> Result<String, String> {
     with_env(|env| {
         let activity = activity(env)?;

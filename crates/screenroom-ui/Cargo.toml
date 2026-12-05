@@ -20,6 +20,7 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features =
 gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile.git", rev = "5f6afdb570ac2d14f239c8b1e81e483392e9afdd", default-features = false }
 android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"
+gpui-pre-wgpu = "=0.3.12"
 async-channel = "2"
 base64 = "0.22"
 jni = "0.22"
