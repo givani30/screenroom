@@ -17,6 +17,7 @@ impl Shelf {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Focus {
     Toolbar,
+    ToolbarSettings,
     Shelf { row: String, item: Option<String> },
 }
 
@@ -33,10 +34,12 @@ pub enum Route {
     #[default]
     Home,
     AppDrawer,
+    AppActions(String),
     EditFavorites,
     Settings,
     HomeRows,
     Sources,
+    TmdbToken,
     HomeButton,
     Jellyfin,
     Details(String),
@@ -55,6 +58,7 @@ pub struct HomeNavigation {
     focus: Focus,
     remembered: BTreeMap<String, String>,
     modals: Vec<Modal>,
+    last_toolbar: Focus,
 }
 
 impl HomeNavigation {
@@ -64,6 +68,7 @@ impl HomeNavigation {
             focus: Focus::Toolbar,
             remembered: BTreeMap::new(),
             modals: Vec::new(),
+            last_toolbar: Focus::Toolbar,
         };
         navigation.home();
         navigation
@@ -92,6 +97,10 @@ impl HomeNavigation {
 
     pub fn back(&mut self) -> bool {
         let Some(modal) = self.modals.pop() else {
+            if matches!(&self.focus, Focus::Shelf { row, .. } if row != "favorites") {
+                self.home();
+                return true;
+            }
             return false;
         };
         self.restore(&modal.origin);
@@ -154,12 +163,14 @@ impl HomeNavigation {
     pub fn move_focus(&mut self, direction: Direction) {
         self.remember_focus();
         let next = match &self.focus {
-            Focus::Toolbar if direction == Direction::Down => self
+            Focus::Toolbar | Focus::ToolbarSettings if direction == Direction::Down => self
                 .shelves
                 .iter()
                 .find(|row| row.focusable())
                 .map(|row| self.target(row)),
-            Focus::Toolbar => None,
+            Focus::Toolbar if direction == Direction::Right => Some(Focus::ToolbarSettings),
+            Focus::ToolbarSettings if direction == Direction::Left => Some(Focus::Toolbar),
+            Focus::Toolbar | Focus::ToolbarSettings => None,
             Focus::Shelf { row, item } => {
                 let Some(index) = self.shelves.iter().position(|shelf| shelf.id == *row) else {
                     return;
@@ -170,7 +181,7 @@ impl HomeNavigation {
                             .iter()
                             .rev()
                             .find(|row| row.focusable())
-                            .map_or(Focus::Toolbar, |row| self.target(row)),
+                            .map_or_else(|| self.last_toolbar.clone(), |row| self.target(row)),
                     ),
                     Direction::Down => self.shelves[index + 1..]
                         .iter()
@@ -195,6 +206,9 @@ impl HomeNavigation {
         };
         if let Some(next) = next {
             self.focus = next;
+            if matches!(self.focus, Focus::Toolbar | Focus::ToolbarSettings) {
+                self.last_toolbar = self.focus.clone();
+            }
             self.remember_focus();
         }
     }
@@ -211,7 +225,7 @@ impl HomeNavigation {
 
     fn resolve(&self, origin: &Focus) -> Focus {
         let Focus::Shelf { row, item } = origin else {
-            return Focus::Toolbar;
+            return origin.clone();
         };
         if let Some(shelf) = self
             .shelves
@@ -279,6 +293,24 @@ mod tests {
         assert_eq!(home.focus(), &Focus::Toolbar);
         home.move_focus(Direction::Down);
         assert_eq!(home.focus(), &target("apps", Some("settings")));
+    }
+
+    #[test]
+    fn settings_toolbar_restores_focus_and_back_leaves_discovery() {
+        let mut home =
+            HomeNavigation::new(vec![shelf("favorites", &["a"]), shelf("media", &["b"])]);
+        home.move_focus(Direction::Up);
+        home.move_focus(Direction::Right);
+        home.open(Route::Settings);
+        assert!(home.back());
+        assert_eq!(home.focus(), &Focus::ToolbarSettings);
+        home.move_focus(Direction::Down);
+        home.move_focus(Direction::Up);
+        assert_eq!(home.focus(), &Focus::ToolbarSettings);
+        home.move_focus(Direction::Down);
+        home.move_focus(Direction::Down);
+        assert!(home.back());
+        assert_eq!(home.focus(), &target("favorites", Some("a")));
     }
 
     #[test]

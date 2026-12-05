@@ -287,7 +287,7 @@ impl Home {
         use screenroom_core::navigation::Focus;
         let (focused_row, selected) = match self.navigation.focus() {
             Focus::Shelf { row, item } => (Some(row.as_str()), item.as_deref()),
-            Focus::Toolbar => (None, None),
+            Focus::Toolbar | Focus::ToolbarSettings => (None, None),
         };
         let selected = selected.map(str::to_owned);
         let hero = selected
