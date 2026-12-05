@@ -33,9 +33,13 @@ class MediaRepository(private val context: Context) {
             launch {
                 val now = SystemClock.elapsedRealtime()
                 if (!force && trendingUpdated[type]?.let { now - it < 30 * 60_000 } == true) return@launch
-                tmdb.trending(type)?.let { incoming ->
+                val incoming = tmdb.trending(type)
+                if (incoming != null) {
                     trending.update { it + (type to incoming) }
                     trendingUpdated[type] = now
+                } else if (type == "movie") {
+                    trending.update { it - type }
+                    trendingUpdated.remove(type)
                 }
             }
         }
