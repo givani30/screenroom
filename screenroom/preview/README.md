@@ -28,7 +28,7 @@ Xiaomi continued resolving Google TV Home immediately after `set-home-activity` 
 
 The physical long-Select test opened the Settings context menu on release. The drawer search accepted ADB text through the TV's Android keyboard and filtered the live app inventory. Selecting CloudStream from the application list opened its activity.
 
-The local-app checkpoint APK has SHA-256 `d211457b7a6f2fe9100e1c6f9580da46a71fb3be8ccc3edc928b772fdb949d61`. On this build, the favorites editor pinned CloudStream, moved it left in the saved order, and removed it after a cold process restart. The preview preference file showed the resulting order after each edit. The latest combined search-to-launch attempt opened Prime Video instead of the filtered Screenroom result, so that full sequence remains open.
+The local-app checkpoint APK has SHA-256 `d211457b7a6f2fe9100e1c6f9580da46a71fb3be8ccc3edc928b772fdb949d61`. On this build, the favorites editor pinned CloudStream, moved it left in the saved order, and removed it after a cold process restart. The preview preference file showed the resulting order after each edit. The combined search-to-launch attempt at that checkpoint opened Prime Video instead of the filtered Screenroom result. Submitting a drawer search could activate the previously focused app because the launch path read the stored selection instead of the query result. Search submission and activation now resolve through the same query filter in `screenroom-core`, covered by a regression test; the on-device sequence still needs a repeat run.
 
 The pinned renderer enumerates Vulkan and GL adapters. The Android backend's preferred-renderer field does not select GL independently in this revision. GLES rendering, the physical Home button via the fallback, reboot, HDMI-CEC, and TalkBack still need acceptance. [GPUI Mobile renderer issue](https://github.com/itsbalamurali/gpui-mobile/issues/66)
 
@@ -52,5 +52,7 @@ Provider fixtures cover listing classification and order, Jellyfin resume parsin
 cargo run --locked -p screenroom-ui
 cargo test --locked -p screenroom-core -p screenroom-media
 ```
+
+`cargo run -p screenroom-ui` renders the shared Home from local fixtures (favorites, app drawer, settings, media rows with progress) without Android services or network access, so navigation and layout changes can be checked on the desktop. `cargo test --locked --workspace` covers randomized navigation invariants, drawer search resolution, listing classification and ordering, Jellyfin resume parsing, and TMDB title disambiguation. Fonts are loaded from the same resource files as the Android app.
 
 The preview pins GPUI and its renderer at 0.3.12 and GPUI Mobile at Git revision `5f6afdb570ac2d14f239c8b1e81e483392e9afdd`. The Java IME host comes from the same GPUI Mobile revision and is included under Apache 2.0.
