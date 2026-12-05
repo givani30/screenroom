@@ -31,6 +31,9 @@ pub struct Catalog {
     refresh: Option<Task<()>>,
     details_task: Option<Task<()>>,
     details: Option<Details>,
+    match_target: Option<MatchTarget>,
+    matched: Option<Entry>,
+    match_task: Option<Task<()>>,
 }
 
 fn entry_id(entry: &Entry) -> String {
@@ -38,6 +41,15 @@ fn entry_id(entry: &Entry) -> String {
 }
 
 impl Catalog {
+    pub fn invalidate(&mut self) {
+        self.refreshed = None;
+    }
+    pub fn matched_hero(&self, id: &str) -> Option<String> {
+        (self.match_target.as_ref()?.id == id)
+            .then_some(self.matched.as_ref()?)?
+            .hero_artwork()
+    }
+
     pub fn shelves(&self) -> impl Iterator<Item = Shelf> + '_ {
         [
             ("trending-movies", &self.movies),
@@ -246,6 +258,121 @@ impl Home {
                 if home.navigation.route() == &Route::Details(id) {
                     home.catalog.details = details;
                     home.catalog.details_task = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct MatchTarget {
+    id: String,
+    title: String,
+    kind: Option<Kind>,
+    year: Option<u16>,
+    tmdb_id: Option<u64>,
+    imdb_id: Option<String>,
+}
+
+impl Home {
+    pub fn match_focused_media(&mut self, window: &Window, cx: &mut Context<Self>) {
+        use screenroom_core::{
+            navigation::Focus,
+            tv_listings::{CatalogKind, ShelfKind},
+        };
+        use screenroom_media::{
+            jellyfin::ItemKind,
+            tmdb::{MatchCache, Query},
+        };
+
+        let target = match self.navigation.focus() {
+            Focus::Shelf { item: Some(id), .. } if self.navigation.route() == &Route::Home => {
+                if let Some(item) = self
+                    .listings
+                    .get(id)
+                    .filter(|item| item.shelf != ShelfKind::Recommended)
+                {
+                    Some(MatchTarget {
+                        id: id.clone(),
+                        title: item.title.clone(),
+                        kind: item.catalog_kind.map(|kind| match kind {
+                            CatalogKind::Movie => Kind::Movie,
+                            CatalogKind::Tv => Kind::Tv,
+                        }),
+                        year: item.release_year,
+                        tmdb_id: None,
+                        imdb_id: None,
+                    })
+                } else {
+                    self.jellyfin
+                        .read(cx)
+                        .items
+                        .iter()
+                        .find(|item| id.strip_prefix("jellyfin:") == Some(item.item_id.as_str()))
+                        .map(|item| MatchTarget {
+                            id: id.clone(),
+                            title: item.art_title.clone(),
+                            kind: item.kind.map(|kind| match kind {
+                                ItemKind::Movie => Kind::Movie,
+                                ItemKind::Tv => Kind::Tv,
+                            }),
+                            year: item.year,
+                            tmdb_id: item.tmdb_id,
+                            imdb_id: item.imdb_id.clone(),
+                        })
+                }
+            }
+            _ => None,
+        };
+        if target == self.catalog.match_target {
+            return;
+        }
+        self.catalog.match_target = target.clone();
+        self.catalog.matched = None;
+        self.catalog.match_task = None;
+        let (Some(target), Ok(runtime)) = (target, &*MEDIA_RUNTIME) else {
+            return;
+        };
+        let request_target = target.clone();
+        let request = AbortOnDropHandle::new(runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let (options, mut cache) = tokio::task::spawn_blocking(|| {
+                let options =
+                    serde_json::from_str::<Options>(&android::catalog_options().ok()?).ok()?;
+                let cache = android::read_catalog_matches()
+                    .and_then(|value| serde_json::from_str::<MatchCache>(&value).ok())
+                    .unwrap_or_default();
+                Some((options, cache))
+            })
+            .await
+            .ok()??;
+            let client = Tmdb::new(&options.token, &options.language).ok()??;
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+            let query = Query {
+                title: &request_target.title,
+                kind: request_target.kind,
+                year: request_target.year,
+                tmdb_id: request_target.tmdb_id,
+                imdb_id: request_target.imdb_id.as_deref(),
+            };
+            let result = client
+                .match_entry(&query, &mut cache, now, true)
+                .await
+                .ok()?;
+            if let Ok(payload) = serde_json::to_string(&cache) {
+                let _ =
+                    tokio::task::spawn_blocking(move || android::save_catalog_matches(&payload))
+                        .await;
+            }
+            result
+        }));
+        self.catalog.match_task = Some(cx.spawn_in(window, async move |home, cx| {
+            let result = request.await.ok().flatten();
+            let _ = home.update(cx, |home, cx| {
+                if home.catalog.match_target.as_ref() == Some(&target) {
+                    home.catalog.matched = result;
+                    home.catalog.match_task = None;
                     cx.notify();
                 }
             });

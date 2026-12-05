@@ -1,0 +1,301 @@
+use std::collections::BTreeSet;
+
+use gpui::{IntoElement, div, prelude::*, px, rgb};
+
+pub const WATCH: &str = "Continue Watching";
+const DISCOVERY: [&str; 3] = ["Trending Movies", "Recommendations", "Trending TV"];
+
+#[derive(Clone, Debug)]
+#[cfg_attr(target_os = "android", derive(serde::Deserialize, serde::Serialize))]
+#[cfg_attr(target_os = "android", serde(rename_all = "camelCase", default))]
+pub struct Preferences {
+    pub compact_ui: bool,
+    pub clock24: bool,
+    pub glow: bool,
+    pub hidden_rows: BTreeSet<String>,
+    pub discovery_row_order: Vec<String>,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            compact_ui: false,
+            clock24: true,
+            glow: true,
+            hidden_rows: BTreeSet::new(),
+            discovery_row_order: DISCOVERY.map(str::to_owned).to_vec(),
+        }
+    }
+}
+
+impl Preferences {
+    pub fn discovery(&self) -> Vec<&'static str> {
+        let mut order = Vec::new();
+        for row in self
+            .discovery_row_order
+            .iter()
+            .map(String::as_str)
+            .chain(DISCOVERY)
+        {
+            if let Some(&known) = DISCOVERY.iter().find(|name| **name == row)
+                && !order.contains(&known)
+            {
+                order.push(known);
+            }
+        }
+        order
+    }
+
+    pub fn reorder(&mut self, row: &str, forward: bool) {
+        let mut order = self.discovery();
+        if let Some(index) = order.iter().position(|name| *name == row) {
+            let neighbor = if forward {
+                (index + 1 < order.len()).then_some(index + 1)
+            } else {
+                index.checked_sub(1)
+            };
+            if let Some(neighbor) = neighbor {
+                order.swap(index, neighbor);
+                self.discovery_row_order = order.into_iter().map(str::to_owned).collect();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    Favorites,
+    Rows,
+    Sources,
+    HomeButton,
+    Clock,
+    Scale,
+    Glow,
+    Android,
+    Row(&'static str),
+    Listings,
+    Jellyfin,
+    Refresh,
+    ChooseHome,
+    Overlay,
+    Accessibility,
+}
+
+impl Control {
+    pub fn label(self, preferences: &Preferences) -> String {
+        match self {
+            Self::Favorites => "Edit favorites".into(),
+            Self::Rows => "Home rows".into(),
+            Self::Sources => "Sources".into(),
+            Self::HomeButton => "Home button".into(),
+            Self::Clock => format!(
+                "Clock format · {}",
+                if preferences.clock24 {
+                    "24-hour"
+                } else {
+                    "12-hour"
+                }
+            ),
+            Self::Scale => format!(
+                "UI scale · {}",
+                if preferences.compact_ui {
+                    "Compact"
+                } else {
+                    "Standard"
+                }
+            ),
+            Self::Glow => format!(
+                "Ambient glow · {}",
+                if preferences.glow { "On" } else { "Off" }
+            ),
+            Self::Android => "Android Settings".into(),
+            Self::Row(name) => format!(
+                "{name} · {}",
+                if preferences.hidden_rows.contains(name) {
+                    "Hidden"
+                } else {
+                    "Visible"
+                }
+            ),
+            Self::Listings => "Allow TV listings".into(),
+            Self::Jellyfin => "Jellyfin Quick Connect".into(),
+            Self::Refresh => "Refresh media".into(),
+            Self::ChooseHome => "Choose Android Home".into(),
+            Self::Overlay => "Display over other apps".into(),
+            Self::Accessibility => "Screenroom accessibility".into(),
+        }
+    }
+}
+
+pub const ROOT: &[Control] = &[
+    Control::Favorites,
+    Control::Rows,
+    Control::Sources,
+    Control::HomeButton,
+    Control::Clock,
+    Control::Scale,
+    Control::Glow,
+    Control::Android,
+];
+pub const SOURCES: &[Control] = &[Control::Listings, Control::Jellyfin, Control::Refresh];
+pub const HOME_BUTTON: &[Control] = &[
+    Control::ChooseHome,
+    Control::Overlay,
+    Control::Accessibility,
+];
+
+pub fn element(
+    title: &str,
+    controls: &[Control],
+    selected: Control,
+    preferences: &Preferences,
+) -> impl IntoElement {
+    div()
+        .absolute()
+        .top(px(65.0))
+        .left(px(100.0))
+        .right(px(100.0))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .rounded_lg()
+        .bg(rgb(0x232934))
+        .p_5()
+        .child(div().text_xl().child(title.to_owned()))
+        .children(controls.iter().map(|control| {
+            div()
+                .p_2()
+                .rounded_md()
+                .bg(rgb(if *control == selected {
+                    0x465b76
+                } else {
+                    0x303743
+                }))
+                .child(control.label(preferences))
+        }))
+        .when(title == "Home rows", |panel| {
+            panel.child("Select to show or hide a shelf. Left and Right move discovery shelves.")
+        })
+}
+
+impl crate::Home {
+    pub fn settings_controls(&self) -> Option<(&'static str, Vec<Control>)> {
+        use screenroom_core::navigation::Route;
+        Some(match self.navigation.route() {
+            Route::Settings => ("Settings", ROOT.to_vec()),
+            Route::HomeRows => (
+                "Home rows",
+                std::iter::once(WATCH)
+                    .chain(self.preferences.discovery())
+                    .map(Control::Row)
+                    .collect(),
+            ),
+            Route::Sources => ("Sources", SOURCES.to_vec()),
+            Route::HomeButton => ("Home button", HOME_BUTTON.to_vec()),
+            _ => return None,
+        })
+    }
+
+    pub fn open_settings(
+        &mut self,
+        route: screenroom_core::navigation::Route,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.navigation.open(route);
+        self.settings_select = self
+            .settings_controls()
+            .and_then(|(_, controls)| controls.first().copied())
+            .unwrap_or(Control::Favorites);
+        cx.notify();
+    }
+
+    pub fn settings_key(
+        &mut self,
+        key: &str,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        use screenroom_core::navigation::Route;
+        let Some((_, controls)) = self.settings_controls() else {
+            return;
+        };
+        let index = controls
+            .iter()
+            .position(|control| *control == self.settings_select)
+            .unwrap_or(0);
+        match key {
+            "up" => self.settings_select = controls[index.saturating_sub(1)],
+            "down" => self.settings_select = controls[(index + 1).min(controls.len() - 1)],
+            "left" | "right" => {
+                if let Control::Row(row) = self.settings_select {
+                    self.preferences.reorder(row, key == "right");
+                    self.apply_settings(cx);
+                }
+            }
+            "escape" => {
+                let previous = match self.navigation.route() {
+                    Route::HomeRows => Control::Rows,
+                    Route::Sources => Control::Sources,
+                    Route::HomeButton => Control::HomeButton,
+                    _ => Control::Favorites,
+                };
+                self.navigation.back();
+                self.settings_select = previous;
+            }
+            "enter" => match self.settings_select {
+                Control::Favorites => self.open_drawer(Route::EditFavorites, window, cx),
+                Control::Rows => self.open_settings(Route::HomeRows, cx),
+                Control::Sources => self.open_settings(Route::Sources, cx),
+                Control::HomeButton => self.open_settings(Route::HomeButton, cx),
+                Control::Clock => {
+                    self.preferences.clock24 = !self.preferences.clock24;
+                    self.apply_settings(cx);
+                }
+                Control::Scale => {
+                    self.preferences.compact_ui = !self.preferences.compact_ui;
+                    self.apply_settings(cx);
+                }
+                Control::Glow => {
+                    self.preferences.glow = !self.preferences.glow;
+                    self.apply_settings(cx);
+                }
+                Control::Row(row) => {
+                    if !self.preferences.hidden_rows.remove(row) {
+                        self.preferences.hidden_rows.insert(row.to_owned());
+                    }
+                    self.apply_settings(cx);
+                }
+                #[cfg(target_os = "android")]
+                Control::Android => crate::android::open_settings(),
+                #[cfg(target_os = "android")]
+                Control::Listings => crate::android::request_listings_permission(),
+                #[cfg(target_os = "android")]
+                Control::Jellyfin => {
+                    self.navigation.open(Route::Jellyfin);
+                    self.jellyfin.update(cx, |panel, cx| panel.enter(cx));
+                }
+                #[cfg(target_os = "android")]
+                Control::Refresh => {
+                    self.refresh_listings(window, cx);
+                    self.catalog.invalidate();
+                    self.refresh_catalog(window, cx);
+                    self.jellyfin
+                        .update(cx, |panel, cx| panel.force_refresh(window, cx));
+                }
+                #[cfg(target_os = "android")]
+                control => crate::android::open_home_setting(control),
+                #[cfg(not(target_os = "android"))]
+                _ => {}
+            },
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn apply_settings(&mut self, cx: &mut gpui::Context<Self>) {
+        #[cfg(target_os = "android")]
+        crate::android::save_settings(&self.preferences);
+        self.sync_shelves();
+        cx.notify();
+    }
+}

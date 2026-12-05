@@ -67,6 +67,11 @@ impl JellyfinPanel {
         }
     }
 
+    pub fn force_refresh(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.updated_at = None;
+        self.refresh(window, cx);
+    }
+
     pub fn refresh(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.refresh.is_some()
             || self

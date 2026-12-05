@@ -73,6 +73,7 @@ class HomeActivity : GpuiInputActivity() {
             }
         val favorites = preferences.getString("pins", null)?.split(',')?.filter { it.isNotEmpty() }
         return JSONObject().put("apps", JSONArray(apps))
+            .put("settings", launcherSettings())
             .put("favorites", favorites?.let { JSONArray(it) } ?: JSONObject.NULL)
             .toString()
     }
@@ -98,6 +99,42 @@ class HomeActivity : GpuiInputActivity() {
                 }
             }
         }.getOrNull()
+    }
+
+    private fun launcherSettings() = JSONObject()
+        .put("compactUi", preferences.getBoolean("compactUi", false))
+        .put("clock24", preferences.getBoolean("clock24", true))
+        .put("glow", preferences.getBoolean("glow", true))
+        .put("hiddenRows", JSONArray(preferences.getStringSet("hiddenRows", emptySet()).orEmpty()))
+        .put("discoveryRowOrder", JSONArray(preferences.getString("discoveryRowOrder", "").orEmpty().split('|')))
+
+    fun saveLauncherSettings(payload: String) {
+        val settings = JSONObject(payload)
+        val hidden = settings.getJSONArray("hiddenRows")
+        val order = settings.getJSONArray("discoveryRowOrder")
+        preferences.edit()
+            .putBoolean("compactUi", settings.getBoolean("compactUi"))
+            .putBoolean("clock24", settings.getBoolean("clock24"))
+            .putBoolean("glow", settings.getBoolean("glow"))
+            .putStringSet("hiddenRows", (0 until hidden.length()).map(hidden::getString).toSet())
+            .putString("discoveryRowOrder", (0 until order.length()).joinToString("|") { order.getString(it) })
+            .apply()
+    }
+
+    fun chooseHome() = runOnUiThread {
+        val manager = getSystemService(android.app.role.RoleManager::class.java)
+        if (!manager.isRoleAvailable(android.app.role.RoleManager.ROLE_HOME) ||
+            !openActivity(manager.createRequestRoleIntent(android.app.role.RoleManager.ROLE_HOME))) {
+            openActivity(Intent(android.provider.Settings.ACTION_HOME_SETTINGS))
+        }
+    }
+
+    fun openOverlaySettings() = runOnUiThread {
+        openActivity(Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse("package:$packageName")))
+    }
+
+    fun openAccessibilitySettings() = runOnUiThread {
+        openActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
     }
 
     fun saveFavorites(ids: String) {
@@ -152,6 +189,13 @@ class HomeActivity : GpuiInputActivity() {
         getSharedPreferences("tmdb-rust-v1", MODE_PRIVATE).edit().putString("trending", payload).apply()
     }
 
+    fun readCatalogMatches(): String =
+        getSharedPreferences("tmdb-rust-v1", MODE_PRIVATE).getString("matches", "").orEmpty()
+
+    fun saveCatalogMatches(payload: String) {
+        getSharedPreferences("tmdb-rust-v1", MODE_PRIVATE).edit().putString("matches", payload).apply()
+    }
+
     fun openStremio(kind: String, imdbId: String) = runOnUiThread {
         if (!imdbId.matches(Regex("tt[0-9]+"))) return@runOnUiThread
         val path = when (kind) {
@@ -162,6 +206,25 @@ class HomeActivity : GpuiInputActivity() {
         val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("stremio:///detail/$path"))
             .setPackage("com.stremio.one").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         openActivity(intent)
+    }
+
+    fun loadContentArtwork(value: String): ByteArray? {
+        val uri = android.net.Uri.parse(value)
+        if (uri.scheme != "content") return null
+        return runCatching {
+            contentResolver.openInputStream(uri)?.use { input ->
+                val output = ByteArrayOutputStream()
+                val chunk = ByteArray(8192)
+                val limit = 6 * 1024 * 1024
+                while (true) {
+                    val count = input.read(chunk)
+                    if (count < 0) break
+                    if (count > limit - output.size()) return null
+                    output.write(chunk, 0, count)
+                }
+                output.toByteArray()
+            }
+        }.getOrNull()
     }
 
     fun requestListingsPermission() = runOnUiThread {
