@@ -35,6 +35,7 @@ pub enum Route {
     Home,
     AppDrawer,
     AppActions(String),
+    MoveFavorite(String),
     EditFavorites,
     Settings,
     HomeRows,

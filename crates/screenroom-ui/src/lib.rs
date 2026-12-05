@@ -9,7 +9,7 @@ use gpui_kit::component::{
     Root, Theme, ThemeMode,
     input::{Input, InputEvent, InputState},
 };
-use screenroom_core::launcher::Launcher;
+use screenroom_core::launcher::{AppAction, FavoriteOrder, Launcher, app_actions};
 use screenroom_core::navigation::{Direction, Focus, HomeNavigation, Route, Shelf};
 use screenroom_core::tv_listings::Listing;
 #[cfg(target_os = "android")]
@@ -47,6 +47,7 @@ struct Home {
     drawer_selection: Option<String>,
     drawer_press: Option<(Instant, String)>,
     app_action: usize,
+    moving: Option<FavoriteOrder>,
     drawer_scroll: ScrollHandle,
     horizontal_scroll: BTreeMap<String, ScrollHandle>,
     listings: BTreeMap<String, Listing>,
@@ -218,6 +219,7 @@ impl Home {
             drawer_selection: None,
             drawer_press: None,
             app_action: 0,
+            moving: None,
             drawer_scroll: ScrollHandle::new(),
             horizontal_scroll: BTreeMap::new(),
             listings: BTreeMap::new(),
@@ -576,7 +578,7 @@ impl Home {
         if let Route::AppActions(id) = self.navigation.route() {
             match key {
                 "up" | "down" => {
-                    let last = if self.launcher.is_pinned(id) { 2 } else { 1 };
+                    let last = app_actions(self.launcher.is_pinned(id)).len() - 1;
                     self.app_action = if key == "up" {
                         self.app_action.saturating_sub(1)
                     } else {
@@ -590,6 +592,31 @@ impl Home {
                 }
                 "escape" => {
                     self.select_press = None;
+                    self.navigation.back();
+                    self.scroll_to_focus();
+                }
+                _ => return,
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if let Route::MoveFavorite(id) = self.navigation.route() {
+            let id = id.clone();
+            match key {
+                "left" | "right" => {
+                    if let Some(order) = self.moving.as_mut() {
+                        self.launcher.shift_favorite(order, &id, key == "right");
+                    }
+                    self.select_press = None;
+                }
+                "enter" => {
+                    self.select_press
+                        .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
+                }
+                "escape" => {
+                    self.select_press = None;
+                    self.moving = None;
                     self.navigation.back();
                     self.scroll_to_focus();
                 }
@@ -613,14 +640,6 @@ impl Home {
                         self.drawer_press
                             .get_or_insert_with(|| (Instant::now(), id.clone()));
                     }
-                }
-                "left" | "right"
-                    if self.navigation.route() == &Route::EditFavorites
-                        && let Some(id) = self.drawer_selection.as_deref() =>
-                {
-                    self.launcher
-                        .move_pin(id, if key == "left" { -1 } else { 1 });
-                    self.save_favorites(cx);
                 }
                 "escape" => {
                     self.drawer_press = None;
@@ -723,33 +742,36 @@ impl Home {
             if self.select_press.take().is_some() && self.launcher.app(id).is_some() {
                 let id = id.clone();
                 let pinned = self.launcher.is_pinned(&id);
-                self.navigation.back();
-                match self.app_action {
-                    0 => {
-                        #[cfg(target_os = "android")]
-                        android::launch_app(&id);
-                    }
-                    1 => {
-                        self.launcher.set_pinned(&id, !pinned);
-                        self.save_favorites(cx);
-                    }
-                    2 if pinned => {
-                        if self.navigation.route() != &Route::EditFavorites {
-                            self.open_drawer(Route::EditFavorites, window, cx);
-                        }
-                        self.drawer_selection = Some(id);
-                        if let Some(index) = self
-                            .launcher
-                            .matching_apps(&self.search.read(cx).value())
-                            .position(|app| {
-                                Some(app.id.as_str()) == self.drawer_selection.as_deref()
-                            })
-                        {
-                            self.drawer_scroll.scroll_to_item(index);
-                        }
-                    }
-                    _ => {}
+                if app_actions(pinned)
+                    .get(self.app_action)
+                    .is_some_and(|action| *action == AppAction::Move)
+                {
+                    // "Move favorite" opens the ordering editor and keeps the
+                    // saved order untouched until it is saved.
+                    self.moving = Some(self.launcher.favorite_order());
+                    self.navigation.open(Route::MoveFavorite(id));
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
                 }
+                self.navigation.back();
+                self.launcher.set_pinned(&id, !pinned);
+                self.save_favorites(cx);
+                self.scroll_to_focus();
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if let Route::MoveFavorite(_) = self.navigation.route() {
+            if self.select_press.take().is_some()
+                && let Some(order) = self.moving.take()
+            {
+                self.launcher.restore_favorites(order.ids().to_vec());
+                self.save_favorites(cx);
+                // Saving returns to the panel the options were opened from.
+                self.navigation.back();
+                self.navigation.back();
                 self.scroll_to_focus();
                 cx.notify();
             }
@@ -1010,21 +1032,43 @@ impl Render for Home {
             .gap(px(24.0))
             .relative()
             .when(self.preferences.glow || animated_hero.is_some(), |view| {
-                view.child(div().absolute().top_0().right_0().w(gpui::relative(0.7)).h(gpui::relative(if self.preferences.glow { 0.8 } else { 0.45 })).overflow_hidden()
-                    .child({
-                        let image = img(hero).size_full().object_fit(ObjectFit::Cover);
-                        if let Some(id) = animated_hero {
-                            image.with_animation(id, Animation::new(std::time::Duration::from_millis(180)), |image, progress| image.opacity(progress)).into_any_element()
+                view.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .w(gpui::relative(0.7))
+                        .h(gpui::relative(if self.preferences.glow {
+                            0.8
                         } else {
-                            image.into_any_element()
-                        }
-                    })
-                    .child(div().absolute().inset_0().bg(linear_gradient(90.0,
-                        linear_color_stop(rgb(0x12161d), 0.0),
-                        linear_color_stop(rgba(0x12161d70), 1.0))))
-                    .child(div().absolute().inset_0().bg(linear_gradient(180.0,
-                        linear_color_stop(rgba(0x12161d00), 0.0),
-                        linear_color_stop(rgb(0x12161d), 1.0)))))
+                            0.45
+                        }))
+                        .overflow_hidden()
+                        .child({
+                            let image = img(hero).size_full().object_fit(ObjectFit::Cover);
+                            if let Some(id) = animated_hero {
+                                image
+                                    .with_animation(
+                                        id,
+                                        Animation::new(std::time::Duration::from_millis(180)),
+                                        |image, progress| image.opacity(progress),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                image.into_any_element()
+                            }
+                        })
+                        .child(div().absolute().inset_0().bg(linear_gradient(
+                            90.0,
+                            linear_color_stop(rgb(0x12161d), 0.0),
+                            linear_color_stop(rgba(0x12161d70), 1.0),
+                        )))
+                        .child(div().absolute().inset_0().bg(linear_gradient(
+                            180.0,
+                            linear_color_stop(rgba(0x12161d00), 0.0),
+                            linear_color_stop(rgb(0x12161d), 1.0),
+                        ))),
+                )
             })
             .child(
                 div()
@@ -1034,70 +1078,115 @@ impl Render for Home {
                     .flex_none()
                     .text_xl()
                     .child("Screenroom")
-                    .child(div().flex().gap_3()
-                        .child(toolbar_button("All apps", *focus == Focus::Toolbar))
-                        .child(toolbar_button("Settings", *focus == Focus::ToolbarSettings))
-                        .child(clock)),
-            )
-            .child(div().relative().flex_none().h(rems(2.0)).text_2xl()
-                .when_some(hero_title, |header, title| header.child(title.to_owned())))
-            .child(div().id("home-shelves").relative().flex_1().min_h_0().flex().flex_col().gap_5()
-                .overflow_y_scroll().track_scroll(&self.scroll)
-                .children(self.shelves.iter().map(|shelf| {
-                let row_focus = match focus {
-                    Focus::Shelf { row, item } if row == &shelf.id => Some(item.as_deref()),
-                    _ => None,
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .gap_3()
-                    .child(match shelf.id.as_str() {
-                        "favorites" => "Favorites",
-                        "stremio" => "Stremio · Continue Watching",
-                        "watch-next" => "Continue Watching",
-                        "trending-movies" => "Trending Movies",
-                        "trending-tv" => "Trending TV",
-                        "recommended" => "SmartTube · Recommended",
-                        _ => "Apps",
-                    })
                     .child(
                         div()
-                            .id(shelf.id.clone())
                             .flex()
                             .gap_3()
-                            .overflow_x_scroll()
-                            .when_some(self.horizontal_scroll.get(&shelf.id), |row, scroll| row.track_scroll(scroll))
-                            .when(shelf.items.is_empty(), |row| {
-                                row.child(card("Add favorites", row_focus == Some(None), None, None))
+                            .child(toolbar_button("All apps", *focus == Focus::Toolbar))
+                            .child(toolbar_button("Settings", *focus == Focus::ToolbarSettings))
+                            .child(clock),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .h(rems(2.0))
+                    .text_2xl()
+                    .when_some(hero_title, |header, title| header.child(title.to_owned())),
+            )
+            .child(
+                div()
+                    .id("home-shelves")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap_5()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .children(self.shelves.iter().map(|shelf| {
+                        let row_focus = match focus {
+                            Focus::Shelf { row, item } if row == &shelf.id => Some(item.as_deref()),
+                            _ => None,
+                        };
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .gap_3()
+                            .child(match shelf.id.as_str() {
+                                "favorites" => "Favorites",
+                                "stremio" => "Stremio · Continue Watching",
+                                "watch-next" => "Continue Watching",
+                                "trending-movies" => "Trending Movies",
+                                "trending-tv" => "Trending TV",
+                                "recommended" => "SmartTube · Recommended",
+                                _ => "Apps",
                             })
-                            .children(
-                                shelf
-                                    .items
-                                    .iter()
-                                    .map(|item| {
-                                        let label = self.launcher.app(item).map(|app| app.label.as_str())
-                                            .or_else(|| self.listings.get(item).map(|listing| listing.title.as_str()))
-                                            .or_else(|| self.jellyfin_items.iter().find(|(id, _, _)| id == item).map(|(_, title, _)| title.as_str()))
+                            .child(
+                                div()
+                                    .id(shelf.id.clone())
+                                    .flex()
+                                    .gap_3()
+                                    .overflow_x_scroll()
+                                    .when_some(
+                                        self.horizontal_scroll.get(&shelf.id),
+                                        |row, scroll| row.track_scroll(scroll),
+                                    )
+                                    .when(shelf.items.is_empty(), |row| {
+                                        row.child(card(
+                                            "Add favorites",
+                                            row_focus == Some(None),
+                                            None,
+                                            None,
+                                        ))
+                                    })
+                                    .children(shelf.items.iter().map(|item| {
+                                        let label = self
+                                            .launcher
+                                            .app(item)
+                                            .map(|app| app.label.as_str())
+                                            .or_else(|| {
+                                                self.listings
+                                                    .get(item)
+                                                    .map(|listing| listing.title.as_str())
+                                            })
+                                            .or_else(|| {
+                                                self.jellyfin_items
+                                                    .iter()
+                                                    .find(|(id, _, _)| id == item)
+                                                    .map(|(_, title, _)| title.as_str())
+                                            })
                                             .unwrap_or(item);
                                         #[cfg(target_os = "android")]
-                                        let label = self.catalog.entry(item).map_or(label, |entry| &entry.title);
-                                        let icon = self.icons.get(item).cloned().map(ImageSource::Image);
+                                        let label = self
+                                            .catalog
+                                            .entry(item)
+                                            .map_or(label, |entry| &entry.title);
+                                        let icon =
+                                            self.icons.get(item).cloned().map(ImageSource::Image);
                                         #[cfg(target_os = "android")]
-                                        let icon = tiles.get(item).cloned().map(ImageSource::Render).or(icon);
-                                        let progress =
-                                            self.listings.get(item).and_then(|listing| listing.progress);
+                                        let icon = tiles
+                                            .get(item)
+                                            .cloned()
+                                            .map(ImageSource::Render)
+                                            .or(icon);
+                                        let progress = self
+                                            .listings
+                                            .get(item)
+                                            .and_then(|listing| listing.progress);
                                         card(
                                             label,
                                             row_focus == Some(Some(item.as_str())),
                                             icon,
                                             progress,
                                         )
-                                    }),
-                            ),
-                    )
-            })))
+                                    })),
+                            )
+                    })),
+            )
             .when_some(
                 match self.navigation.route() {
                     Route::ContextActions(Focus::Shelf {
@@ -1149,19 +1238,56 @@ impl Render for Home {
                                 }),
                         )
                         .child(Input::new(&self.search))
-                        .when(editing, |panel| panel.child("Select to pin or unpin. Left and Right change the order of pinned apps."))
-                        .child(div().id("drawer-results").flex().flex_col().gap_2()
-                            .max_h(px(240.0)).overflow_y_scroll().track_scroll(&self.drawer_scroll)
-                            .when(matches.is_empty(), |list| list.child("No matching apps"))
-                            .children(matches.into_iter().map(|app| {
-                                let pinned = self.launcher.favorite_ids().iter().position(|id| id == &app.id);
-                                div().flex().flex_none().items_center().justify_between().px_4().h(px(42.0))
-                                    .rounded_md().bg(rgb(if self.drawer_selection.as_deref() == Some(&app.id) { 0x3e4c61 } else { 0x292f39 }))
-                                    .child(div().flex().items_center().gap_3()
-                                        .when_some(self.icons.get(&app.id).cloned(), |row, icon| row.child(img(icon).size(px(28.0))))
-                                        .child(app.label.clone()))
-                                    .when_some(pinned.filter(|_| editing), |row, index| row.child(format!("Pinned · {}", index + 1)))
-                            }))),
+                        .when(editing, |panel| {
+                            panel.child("Select an app to pin, unpin, or move it.")
+                        })
+                        .child(
+                            div()
+                                .id("drawer-results")
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .max_h(px(240.0))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.drawer_scroll)
+                                .when(matches.is_empty(), |list| list.child("No matching apps"))
+                                .children(matches.into_iter().map(|app| {
+                                    let pinned = self
+                                        .launcher
+                                        .favorite_ids()
+                                        .iter()
+                                        .position(|id| id == &app.id);
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .justify_between()
+                                        .px_4()
+                                        .h(px(42.0))
+                                        .rounded_md()
+                                        .bg(rgb(
+                                            if self.drawer_selection.as_deref() == Some(&app.id) {
+                                                0x3e4c61
+                                            } else {
+                                                0x292f39
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_3()
+                                                .when_some(
+                                                    self.icons.get(&app.id).cloned(),
+                                                    |row, icon| row.child(img(icon).size(px(28.0))),
+                                                )
+                                                .child(app.label.clone()),
+                                        )
+                                        .when_some(pinned.filter(|_| editing), |row, index| {
+                                            row.child(format!("Pinned · {}", index + 1))
+                                        })
+                                })),
+                        ),
                 )
             });
         #[cfg(target_os = "android")]
@@ -1181,15 +1307,10 @@ impl Render for Home {
         let view = match self.navigation.route() {
             Route::AppActions(id) => {
                 let pinned = self.launcher.is_pinned(id);
-                let options = [
-                    "Open app",
-                    if pinned {
-                        "Unpin from Home"
-                    } else {
-                        "Pin to Home"
-                    },
-                    "Move favorite",
-                ];
+                let options: Vec<&str> = app_actions(pinned)
+                    .iter()
+                    .map(|action| action.label(pinned))
+                    .collect();
                 view.child(
                     div()
                         .absolute()
@@ -1211,16 +1332,63 @@ impl Render for Home {
                             ),
                         )
                         .when(self.launcher.app(id).is_some(), |panel| {
-                            panel.children(
-                                options
-                                    .into_iter()
-                                    .take(if pinned { 3 } else { 2 })
-                                    .enumerate()
-                                    .map(|(index, label)| {
-                                        toolbar_button(label, index == self.app_action)
-                                    }),
-                            )
+                            panel.children(options.iter().enumerate().map(|(index, label)| {
+                                toolbar_button(label, index == self.app_action)
+                            }))
                         }),
+                )
+            }
+            Route::MoveFavorite(id) => {
+                let draft = self
+                    .moving
+                    .clone()
+                    .unwrap_or_else(|| self.launcher.favorite_order());
+                let visible: Vec<_> = draft
+                    .ids()
+                    .iter()
+                    .filter_map(|app| self.launcher.app(app))
+                    .collect();
+                let label = self
+                    .launcher
+                    .app(id)
+                    .map_or("App unavailable", |app| app.label.as_str())
+                    .to_owned();
+                let position = draft.visible_position(&self.launcher, id).map_or_else(
+                    || label.clone(),
+                    |position| format!("{label} · {position} of {}", visible.len()),
+                );
+                view.child(
+                    div()
+                        .absolute()
+                        .top(px(110.0))
+                        .left(px(110.0))
+                        .right(px(110.0))
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .rounded_lg()
+                        .bg(rgb(0x232934))
+                        .p_6()
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_family("Instrument Serif")
+                                .child(position),
+                        )
+                        .child(div().flex().gap_3().overflow_hidden().children(
+                            visible.into_iter().map(|app| {
+                                let highlighted = app.id == *id;
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(card(&app.label, highlighted, None, None))
+                            }),
+                        ))
+                        .child("Left and Right move the highlighted app. Back cancels.")
+                        .child(toolbar_button("Save order", true)),
                 )
             }
             _ => view,
