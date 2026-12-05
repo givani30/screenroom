@@ -129,6 +129,20 @@ class HomeActivity : GpuiInputActivity() {
         }
     }
 
+    fun homeStatus(): String {
+        val home = packageManager
+            .resolveActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)
+            ?.activityInfo?.applicationInfo?.loadLabel(packageManager)?.toString()
+        val services = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+            .orEmpty().split(':')
+        return JSONObject()
+            .put("home", home ?: JSONObject.NULL)
+            .put("overlay", Settings.canDrawOverlays(this))
+            .put("accessibility", services.any { it.startsWith("$packageName/") })
+            .put("projectivy", services.any { it.startsWith("com.spocky.projengmenu/") })
+            .toString()
+    }
+
     fun openOverlaySettings() = runOnUiThread {
         openActivity(Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse("package:$packageName")))
     }
