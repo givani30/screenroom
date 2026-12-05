@@ -42,6 +42,7 @@ struct Home {
     navigation: HomeNavigation,
     shelves: Vec<Shelf>,
     scroll: ScrollHandle,
+    shelf_viewport: Option<gpui::Size<gpui::Pixels>>,
     artwork: Arc<Image>,
     #[cfg(target_os = "android")]
     media_artwork: artwork::MediaArtwork,
@@ -57,6 +58,7 @@ struct Home {
     drawer_press: Option<(Instant, String)>,
     app_action: usize,
     moving: Option<FavoriteOrder>,
+    move_scroll: ScrollHandle,
     drawer_scroll: ScrollHandle,
     horizontal_scroll: BTreeMap<String, ScrollHandle>,
     listings: BTreeMap<String, Listing>,
@@ -205,6 +207,7 @@ impl Home {
             navigation: HomeNavigation::new(shelves.clone()),
             shelves,
             scroll: ScrollHandle::new(),
+            shelf_viewport: None,
             artwork: Arc::new(Image::from_bytes(
                 ImageFormat::Jpeg,
                 include_bytes!("../../../screenroom/app/src/main/res/drawable-nodpi/backdrop.jpg")
@@ -224,6 +227,7 @@ impl Home {
             drawer_press: None,
             app_action: 0,
             moving: None,
+            move_scroll: ScrollHandle::new(),
             drawer_scroll: ScrollHandle::new(),
             horizontal_scroll: BTreeMap::new(),
             listings: BTreeMap::new(),
@@ -455,6 +459,7 @@ impl Home {
             self.horizontal_scroll.entry(shelf.id.clone()).or_default();
         }
         self.navigation.replace_shelves(self.shelves.clone());
+        self.scroll_to_focus();
     }
 
     fn save_favorites(&mut self, cx: &mut Context<Self>) {
@@ -617,6 +622,9 @@ impl Home {
                 "left" | "right" => {
                     if let Some(order) = self.moving.as_mut() {
                         self.launcher.shift_favorite(order, &id, key == "right");
+                        if let Some(position) = order.visible_position(&self.launcher, &id) {
+                            self.move_scroll.scroll_to_item(position - 1);
+                        }
                     }
                     self.select_press = None;
                 }
@@ -708,7 +716,7 @@ impl Home {
             Focus::Shelf { row, .. } => self.shelves.iter().position(|shelf| shelf.id == *row),
         };
         if let Some(index) = index {
-            self.scroll.scroll_to_item(index);
+            self.scroll.scroll_to_top_of_item(index);
         }
         if let Focus::Shelf {
             row,
@@ -760,7 +768,11 @@ impl Home {
                 {
                     // "Move favorite" opens the ordering editor and keeps the
                     // saved order untouched until it is saved.
-                    self.moving = Some(self.launcher.favorite_order());
+                    let draft = self.launcher.favorite_order();
+                    if let Some(position) = draft.visible_position(&self.launcher, &id) {
+                        self.move_scroll.scroll_to_item(position - 1);
+                    }
+                    self.moving = Some(draft);
                     self.navigation.open(Route::MoveFavorite(id));
                     cx.notify();
                     cx.stop_propagation();
@@ -910,69 +922,88 @@ fn toolbar_button(label: &str, focused: bool) -> impl IntoElement {
         .child(label.to_owned())
 }
 
+#[derive(Clone, Copy)]
+enum CardKind {
+    App,
+    Media,
+    Action,
+}
+
 fn card(
     label: &str,
     focused: bool,
-    icon: Option<ImageSource>,
+    kind: CardKind,
+    artwork: Option<ImageSource>,
     progress: Option<f32>,
 ) -> impl IntoElement {
-    let media = matches!(icon, Some(ImageSource::Render(_)));
+    let (width, media) = match kind {
+        CardKind::App | CardKind::Action => (7.875, false),
+        CardKind::Media => (12.375, true),
+    };
+    let show_label = media || artwork.is_none() || matches!(kind, CardKind::Action);
     div()
         .relative()
         .overflow_hidden()
         .flex()
         .items_center()
         .justify_center()
-        .flex_col()
-        .gap_2()
-        .w(rems(13.0))
-        .h(rems(7.0))
+        .w(rems(width))
+        .h(rems(width * 9.0 / 16.0))
         .flex_none()
-        .rounded_lg()
-        .border_2()
-        .border_color(rgb(if focused { 0xf0f0f0 } else { 0x292f39 }))
-        .bg(rgb(if focused { 0x3e4c61 } else { 0x232934 }))
-        .when_some(icon, |card, icon| {
+        .rounded(rems(0.5625))
+        .border_1()
+        .border_color(rgba(if focused { 0xe6ebf4ff } else { 0xaeb5c04d }))
+        .bg(rgb(if focused { 0x262d38 } else { 0x181d26 }))
+        .when_some(artwork, |card, artwork| {
             if media {
                 card.child(
-                    img(icon)
+                    img(artwork)
                         .absolute()
+                        .inset_0()
                         .size_full()
                         .object_fit(ObjectFit::Cover),
                 )
             } else {
-                card.child(img(icon).size(px(44.0)))
+                card.child(img(artwork).size(rems(2.5)))
             }
         })
-        .child(
-            div()
-                .when(media, |label| {
-                    label
-                        .absolute()
-                        .bottom_0()
-                        .w_full()
-                        .bg(rgb(0x171c24))
-                        .px_2()
-                })
-                .child(label.to_owned())
-                .when_some(progress, |label, fraction| {
-                    label.child(
-                        div()
-                            .mt_1()
-                            .h(px(2.0))
-                            .w_full()
-                            .rounded_full()
-                            .bg(rgba(0x36ffffff))
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(gpui::relative(fraction.clamp(0.0, 1.0)))
-                                    .rounded_full()
-                                    .bg(rgb(0xa8e6ebf4)),
-                            ),
-                    )
-                }),
-        )
+        .when(media, |card| {
+            card.child(div().absolute().inset_0().bg(linear_gradient(
+                180.0,
+                linear_color_stop(rgba(0x090c1200), 0.42),
+                linear_color_stop(rgba(0x090c12d8), 1.0),
+            )))
+        })
+        .when(show_label, |card| {
+            card.child(
+                div()
+                    .min_w_0()
+                    .w_full()
+                    .px(rems(0.625))
+                    .text_size(rems(0.875))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .when(media, |copy| copy.absolute().bottom(rems(0.625)))
+                    .when(!media, |copy| copy.text_center())
+                    .child(div().truncate().child(label.to_owned()))
+                    .when_some(progress, |copy, fraction| {
+                        copy.child(
+                            div()
+                                .mt_1()
+                                .h(px(2.0))
+                                .w_full()
+                                .rounded_full()
+                                .bg(rgba(0xffffff36))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(fraction.clamp(0.0, 1.0)))
+                                        .rounded_full()
+                                        .bg(rgba(0xe6ebf4a8)),
+                                ),
+                        )
+                    }),
+            )
+        })
 }
 
 impl Render for Home {
@@ -1005,10 +1036,14 @@ impl Render for Home {
         };
         let focus = self.navigation.focus();
         let hero_title = match focus {
-            Focus::Shelf { item: Some(id), .. } => self
-                .listings
-                .get(id)
-                .map(|item| item.title.as_str())
+            Focus::Shelf {
+                row,
+                item: Some(id),
+            } if row != "apps" => self
+                .launcher
+                .app(id)
+                .map(|app| app.label.as_str())
+                .or_else(|| self.listings.get(id).map(|item| item.title.as_str()))
                 .or_else(|| {
                     self.jellyfin_items
                         .iter()
@@ -1024,6 +1059,26 @@ impl Render for Home {
             }
             _ => None,
         });
+        let viewport = window.viewport_size();
+        let hero_height = viewport.height * if hero_title.is_some() { 0.43 } else { 0.27 };
+        let shelf_viewport = gpui::size(viewport.width, viewport.height - hero_height);
+        if self.shelf_viewport.replace(shelf_viewport) != Some(shelf_viewport) {
+            let home = cx.entity().downgrade();
+            // The scroll handle gets the resized viewport during prepaint.
+            window.on_next_frame(move |_, cx| {
+                let _ = home.update(cx, |home, cx| {
+                    home.scroll_to_focus();
+                    cx.notify();
+                });
+            });
+        }
+        let backdrop_height = if hero_title.is_none() {
+            0.38
+        } else if self.preferences.glow {
+            0.79
+        } else {
+            0.49
+        };
         let query = self.search.read(cx).value().trim().to_lowercase();
         let view = div()
             .id("screenroom-home")
@@ -1031,77 +1086,107 @@ impl Render for Home {
             .capture_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .size_full()
-            .bg(rgb(0x12161d))
+            .bg(rgb(0x0a0d13))
             .font_family("Manrope")
             .text_color(rgb(0xf0f0f0))
-            .p(px(48.0))
             .flex()
             .flex_col()
-            .gap(px(24.0))
             .relative()
-            .when(self.preferences.glow || animated_hero.is_some(), |view| {
-                view.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .right_0()
-                        .w(gpui::relative(0.7))
-                        .h(gpui::relative(if self.preferences.glow {
-                            0.8
+            .child({
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .w(viewport.width)
+                    .h(viewport.height * backdrop_height)
+                    .overflow_hidden()
+                    .child({
+                        let image = img(hero).size_full().object_fit(ObjectFit::Cover);
+                        if let Some(id) = animated_hero {
+                            image
+                                .with_animation(
+                                    id,
+                                    Animation::new(std::time::Duration::from_millis(180)),
+                                    |image, progress| image.opacity(progress),
+                                )
+                                .into_any_element()
                         } else {
-                            0.45
-                        }))
-                        .overflow_hidden()
-                        .child({
-                            let image = img(hero).size_full().object_fit(ObjectFit::Cover);
-                            if let Some(id) = animated_hero {
-                                image
-                                    .with_animation(
-                                        id,
-                                        Animation::new(std::time::Duration::from_millis(180)),
-                                        |image, progress| image.opacity(progress),
-                                    )
-                                    .into_any_element()
+                            image.into_any_element()
+                        }
+                    })
+                    .child(div().absolute().inset_0().bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(
+                            rgba(if animated_hero.is_some() {
+                                0x0a0d1333
                             } else {
-                                image.into_any_element()
-                            }
-                        })
-                        .child(div().absolute().inset_0().bg(linear_gradient(
-                            90.0,
-                            linear_color_stop(rgb(0x12161d), 0.0),
-                            linear_color_stop(rgba(0x12161d70), 1.0),
-                        )))
-                        .child(div().absolute().inset_0().bg(linear_gradient(
-                            180.0,
-                            linear_color_stop(rgba(0x12161d00), 0.0),
-                            linear_color_stop(rgb(0x12161d), 1.0),
-                        ))),
-                )
+                                0x0a0d13a6
+                            }),
+                            0.0,
+                        ),
+                        linear_color_stop(rgb(0x0a0d13), 1.0),
+                    )))
             })
             .child(
                 div()
-                    .flex()
-                    .justify_between()
                     .relative()
                     .flex_none()
-                    .text_xl()
-                    .child("Screenroom")
+                    .h(hero_height)
+                    .px(rems(2.25))
+                    .pt(rems(0.75))
+                    .pb(rems(1.0))
+                    .flex()
+                    .flex_col()
+                    .justify_between()
                     .child(
                         div()
                             .flex()
-                            .gap_3()
-                            .child(toolbar_button("All apps", *focus == Focus::Toolbar))
-                            .child(toolbar_button("Settings", *focus == Focus::ToolbarSettings))
-                            .child(clock),
-                    ),
-            )
-            .child(
-                div()
-                    .relative()
-                    .flex_none()
-                    .h(rems(2.0))
-                    .text_2xl()
-                    .when_some(hero_title, |header, title| header.child(title.to_owned())),
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(rems(1.375))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child("Screenroom."),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_1()
+                                            .p_1()
+                                            .rounded_full()
+                                            .bg(rgba(0x14192399))
+                                            .child(toolbar_button(
+                                                "All apps",
+                                                *focus == Focus::Toolbar,
+                                            ))
+                                            .child(toolbar_button(
+                                                "Settings",
+                                                *focus == Focus::ToolbarSettings,
+                                            )),
+                                    )
+                                    .child(div().text_size(rems(0.875)).child(clock)),
+                            ),
+                    )
+                    .when_some(hero_title, |header, title| {
+                        header.child(
+                            div()
+                                .w(gpui::relative(0.52))
+                                .text_size(rems(if hero_height < px(150.0) {
+                                    1.6875
+                                } else {
+                                    2.25
+                                }))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .line_clamp(2)
+                                .child(title.to_owned()),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1111,7 +1196,9 @@ impl Render for Home {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .gap_5()
+                    .gap(rems(0.875))
+                    .px(rems(2.25))
+                    .pb(rems(1.25))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .children(self.shelves.iter().map(|shelf| {
@@ -1123,21 +1210,26 @@ impl Render for Home {
                             .flex()
                             .flex_col()
                             .flex_none()
-                            .gap_3()
-                            .child(match shelf.id.as_str() {
-                                "favorites" => "Favorites",
-                                "stremio" => "Stremio · Continue Watching",
-                                "watch-next" => "Continue Watching",
-                                "trending-movies" => "Trending Movies",
-                                "trending-tv" => "Trending TV",
-                                "recommended" => "SmartTube · Recommended",
-                                _ => "Apps",
-                            })
+                            .gap(rems(0.5))
+                            .child(
+                                div()
+                                    .text_size(rems(0.9375))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(match shelf.id.as_str() {
+                                        "favorites" => "Favorites",
+                                        "stremio" => "Stremio · Continue Watching",
+                                        "watch-next" => "Continue Watching",
+                                        "trending-movies" => "Trending Movies",
+                                        "trending-tv" => "Trending TV",
+                                        "recommended" => "SmartTube · Recommended",
+                                        _ => "Apps",
+                                    }),
+                            )
                             .child(
                                 div()
                                     .id(shelf.id.clone())
                                     .flex()
-                                    .gap_3()
+                                    .gap(rems(0.875))
                                     .overflow_x_scroll()
                                     .when_some(
                                         self.horizontal_scroll.get(&shelf.id),
@@ -1147,6 +1239,7 @@ impl Render for Home {
                                         row.child(card(
                                             "Add favorites",
                                             row_focus == Some(None),
+                                            CardKind::Action,
                                             None,
                                             None,
                                         ))
@@ -1194,6 +1287,11 @@ impl Render for Home {
                                         card(
                                             label,
                                             row_focus == Some(Some(item.as_str())),
+                                            match shelf.id.as_str() {
+                                                "favorites" => CardKind::App,
+                                                "apps" => CardKind::Action,
+                                                _ => CardKind::Media,
+                                            },
                                             icon,
                                             progress,
                                         )
@@ -1222,7 +1320,7 @@ impl Render for Home {
                             .bg(rgb(0x232934))
                             .p_6()
                             .child(item)
-                            .child(card("Open Settings", true, None, None)),
+                            .child(card("Open Settings", true, CardKind::Action, None, None)),
                     )
                 },
             )
@@ -1389,18 +1487,30 @@ impl Render for Home {
                                 .font_family("Instrument Serif")
                                 .child(position),
                         )
-                        .child(div().flex().gap_3().overflow_hidden().children(
-                            visible.into_iter().map(|app| {
-                                let highlighted = app.id == *id;
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(card(&app.label, highlighted, None, None))
-                            }),
-                        ))
+                        .child(
+                            div()
+                                .id("move-favorites")
+                                .flex()
+                                .gap_3()
+                                .overflow_x_scroll()
+                                .track_scroll(&self.move_scroll)
+                                .children(visible.into_iter().map(|app| {
+                                    let highlighted = app.id == *id;
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(card(
+                                            &app.label,
+                                            highlighted,
+                                            CardKind::App,
+                                            None,
+                                            None,
+                                        ))
+                                })),
+                        )
                         .child("Left and Right move the highlighted app. Back cancels.")
                         .child(toolbar_button("Save order", true)),
                 )
@@ -1457,7 +1567,18 @@ pub fn open_home(cx: &mut App) {
     {
         log::warn!("Could not load Instrument Serif: {error:#}");
     }
-    if let Err(error) = cx.open_window(WindowOptions::default(), |window, cx| {
+    let options = WindowOptions::default();
+    #[cfg(target_os = "linux")]
+    let options = WindowOptions {
+        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
+            None,
+            gpui::size(px(960.0), px(540.0)),
+            cx,
+        ))),
+        ..options
+    };
+    if let Err(error) = cx.open_window(options, |window, cx| {
+        window.set_window_title("Screenroom");
         let home = cx.new(|cx| Home::new(window, cx));
         let keyboard_focus = home.read(cx).keyboard_focus.clone();
         keyboard_focus.focus(window, cx);
