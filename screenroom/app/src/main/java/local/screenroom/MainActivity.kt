@@ -143,12 +143,20 @@ open class MainActivity : ComponentActivity() {
         var moving by remember { mutableStateOf<List<String>?>(null) }
         val movieRow = "Trending Movies"
         val tvRow = "Trending TV"
-        val defaultRows = remember {
-            listOf("Continue Watching", "Recommendations") +
-                if (BuildConfig.TMDB_ACCESS_TOKEN.isNotBlank()) listOf(movieRow, tvRow) else emptyList()
+        val watchRow = "Continue Watching"
+        val stremioRow = "Stremio · Continue Watching"
+        val recommendations = "Recommendations"
+        val defaultDiscoveryRows = remember {
+            if (BuildConfig.TMDB_ACCESS_TOKEN.isNotBlank()) listOf(movieRow, recommendations, tvRow)
+            else listOf(recommendations)
         }
-        var rowOrder by remember { mutableStateOf((store.getString("rowOrder", null).orEmpty().split('|').filter { it in defaultRows } + defaultRows).distinct()) }
-        var hiddenRows by remember { mutableStateOf(store.getStringSet("hiddenRows", emptySet()).orEmpty().intersect(defaultRows.toSet())) }
+        var discoveryOrder by remember {
+            val saved = store.getString("discoveryRowOrder", null).orEmpty().split('|')
+            mutableStateOf((saved.filter { it in defaultDiscoveryRows } + defaultDiscoveryRows).distinct())
+        }
+        var hiddenRows by remember {
+            mutableStateOf(store.getStringSet("hiddenRows", emptySet()).orEmpty())
+        }
         var clock24 by remember { mutableStateOf(store.getBoolean("clock24", true)) }
         var glow by remember { mutableStateOf(store.getBoolean("glow", true)) }
         var manual by remember { mutableIntStateOf(0) }
@@ -178,10 +186,13 @@ open class MainActivity : ComponentActivity() {
         }
         val previewTarget = remember { mutableStateOf<String?>(null) }
         val favorites = pins.mapNotNull { id -> apps.find { it.id == id } }
-        val watchRows = remember(cards) {
-            listOf("Continue Watching" to cards.filter { it.played != null },
-                "Stremio · Continue Watching" to cards.filter { it.played == null && it.packageId == "com.stremio.one" })
+        val watchRows = remember(publisherCards, hiddenRows) {
+            if (watchRow in hiddenRows) emptyList() else listOf(
+                stremioRow to publisherCards.filter { it.played == null && it.packageId == "com.stremio.one" },
+                watchRow to publisherCards.filter { it.played != null }
+            ).filter { (_, items) -> items.isNotEmpty() }
         }
+        val favoritesIndex = watchRows.size
         val recommended = remember(cards) {
             cards.filter { it.played == null && it.source == "SmartTube · Recommended" }
         }
@@ -264,11 +275,17 @@ open class MainActivity : ComponentActivity() {
             }
         }
 
+        suspend fun focusFavorites() {
+            scroll.scrollToItem(favoritesIndex)
+            withFrameNanos {}
+            runCatching { first.requestFocus() }
+        }
+
         fun finishFavoriteEdit() {
             moving = null
             panel = appOptionsParent
             if (panel.isEmpty()) {
-                scope.launch { scroll.scrollToItem(0); withFrameNanos {}; first.requestFocus() }
+                scope.launch { focusFavorites() }
             }
         }
 
@@ -283,10 +300,7 @@ open class MainActivity : ComponentActivity() {
             }
         }
         LaunchedEffect(favorites.firstOrNull()?.id) {
-            if (panel.isEmpty() && origin == null && !scroll.canScrollBackward) {
-                withFrameNanos {}
-                runCatching { first.requestFocus() }
-            }
+            if (panel.isEmpty() && origin == null && previewTarget.value == null) focusFavorites()
         }
         LaunchedEffect(homePress) {
             if (homePress == 0) return@LaunchedEffect
@@ -295,9 +309,7 @@ open class MainActivity : ComponentActivity() {
             origin = null
             previewTarget.value = null
             shelfReset++
-            scroll.scrollToItem(0)
-            withFrameNanos {}
-            runCatching { first.requestFocus() }
+            focusFavorites()
         }
         LaunchedEffect(panel) {
             withFrameNanos {}
@@ -311,21 +323,20 @@ open class MainActivity : ComponentActivity() {
                 }
                 "" -> {
                     if (runCatching { origin?.requestFocus() }.getOrNull() != true) {
-                        runCatching { first.requestFocus() }
+                        focusFavorites()
                     }
                 }
                 else -> runCatching { modalFirst.requestFocus() }
             }
         }
 
-        BackHandler(panel.isNotEmpty() || scroll.canScrollBackward) {
+        BackHandler(panel.isNotEmpty() || scroll.firstVisibleItemIndex != favoritesIndex ||
+            scroll.firstVisibleItemScrollOffset > 0) {
             if (panel.isNotEmpty()) closePanel()
             else scope.launch {
                 previewTarget.value = null
                 shelfReset++
-                scroll.scrollToItem(0)
-                withFrameNanos {}
-                first.requestFocus()
+                focusFavorites()
             }
         }
         Box(Modifier.fillMaxSize().background(bg)) {
@@ -427,6 +438,7 @@ open class MainActivity : ComponentActivity() {
                         }
                     }
 
+                    watchRows.forEach { (title, values) -> mediaRow(title, values) }
                     if (favorites.isEmpty()) {
                         item("Choose favorites") {
                             Box(Modifier.padding(horizontal = shelfGutter, vertical = 10.dp)) {
@@ -438,10 +450,9 @@ open class MainActivity : ComponentActivity() {
                             }
                         }
                     } else appRow("Favorites", favorites, true)
-                    rowOrder.filterNot(hiddenRows::contains).forEach { row ->
+                    discoveryOrder.filterNot(hiddenRows::contains).forEach { row ->
                         when (row) {
-                            "Continue Watching" -> watchRows.forEach { (title, values) -> mediaRow(title, values) }
-                            "Recommendations" -> mediaRow("SmartTube · Recommended", recommended)
+                            recommendations -> mediaRow("SmartTube · Recommended", recommended)
                             movieRow -> mediaRow(movieRow, trending["movie"].orEmpty())
                             tvRow -> mediaRow(tvRow, trending["tv"].orEmpty())
                         }
@@ -585,15 +596,18 @@ open class MainActivity : ComponentActivity() {
                             }) { setPins(moving ?: pins); finishFavoriteEdit() }
                         }
                         "Open app" -> selected?.let { app -> Tile("Open " + app.label) { closePanel(); launch(app.id) } }
-                        "Home rows" -> rowOrder.forEachIndexed { index, row ->
+                        "Home rows" -> (listOf(watchRow) + discoveryOrder).forEachIndexed { index, row ->
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Tile(row + if (row in hiddenRows) " · Hidden" else " · Visible") {
                                     hiddenRows = if (row in hiddenRows) hiddenRows - row else hiddenRows + row
                                     store.edit().putStringSet("hiddenRows", hiddenRows).apply()
                                 }
-                                if (index > 0) Tile("Move up") {
-                                    rowOrder = rowOrder.toMutableList().apply { add(index - 1, removeAt(index)) }
-                                    store.edit().putString("rowOrder", rowOrder.joinToString("|")).apply()
+                                if (index > 1) Tile("Move up") {
+                                    val position = index - 1
+                                    discoveryOrder = discoveryOrder.toMutableList().apply {
+                                        add(position - 1, removeAt(position))
+                                    }
+                                    store.edit().putString("discoveryRowOrder", discoveryOrder.joinToString("|")).apply()
                                 }
                             }
                         }

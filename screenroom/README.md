@@ -40,6 +40,8 @@ The physical remote and HDMI input switching were verified on this model. Verify
 
 SmartTube Recommended is the only discovery shelf. Continue Watching uses timestamped Android TV Watch Next entries and can include Jellyfin's resume list after Quick Connect. Stremio's preview channel appears as a separate Continue Watching row. Publisher support varies. Jellyfin Quick Connect against a live server and direct item playback still need hands-on verification.
 
+Screenroom opens with focus on Favorites. The Stremio and general Continue Watching shelves are above Favorites. Trending Movies, SmartTube recommendations, and Trending TV appear below in that order by default.
+
 Focus a card to preview its artwork and press Select to open it. **Ambient glow** colors the surface behind the shelves using the focused artwork and can be turned off in Settings.
 
 
