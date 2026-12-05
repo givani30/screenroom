@@ -4,6 +4,10 @@ plugins {
 }
 
 val rustLibraries = layout.buildDirectory.dir("rust/jniLibs")
+val upgradeVersion = providers.gradleProperty("screenroomUpgradeVersionCode").map { value ->
+    value.toIntOrNull()?.takeIf { it in 2..2_100_000_000 }
+        ?: error("screenroomUpgradeVersionCode must be an Android version code greater than 1.")
+}.orNull
 val localTmdbToken = providers.environmentVariable("SCREENROOM_PREVIEW_TMDB_TOKEN").orElse("").get()
 require(localTmdbToken.isEmpty() || localTmdbToken.matches(Regex("[A-Za-z0-9._-]+"))) {
     "SCREENROOM_PREVIEW_TMDB_TOKEN has an invalid format."
@@ -15,17 +19,20 @@ android {
     ndkVersion = "27.2.12479018"
 
     defaultConfig {
-        applicationId = "local.screenroom.v2"
+        applicationId = if (upgradeVersion == null) "local.screenroom.v2" else "local.screenroom"
+        manifestPlaceholders["screenroomLabel"] = if (upgradeVersion == null) "Screenroom Rust Preview" else "Screenroom"
         minSdk = 29
         targetSdk = 34
-        versionCode = 1
+        versionCode = upgradeVersion ?: 1
         versionName = "0.1-preview"
         buildConfigField("String", "TMDB_ACCESS_TOKEN", "\"\"")
     }
 
     buildFeatures { buildConfig = true }
     buildTypes.named("debug") {
-        buildConfigField("String", "TMDB_ACCESS_TOKEN", "\"$localTmdbToken\"")
+        if (upgradeVersion == null) {
+            buildConfigField("String", "TMDB_ACCESS_TOKEN", "\"$localTmdbToken\"")
+        }
     }
 
     compileOptions {
