@@ -93,6 +93,7 @@ impl Catalog {
 
     pub fn element(&self, id: &str, stremio_installed: bool) -> impl IntoElement {
         let entry = self.entry(id);
+        let details = self.details.as_ref();
         div()
             .absolute()
             .top(px(110.0))
@@ -105,6 +106,21 @@ impl Catalog {
             .bg(rgb(0x232934))
             .p_6()
             .when_some(entry, |panel, entry| {
+                let metadata = screenroom_core::details::metadata_line(
+                    entry.year,
+                    details.and_then(|details| {
+                        details
+                            .runtime_minutes
+                            .map(|minutes| (minutes, details.last_episode_runtime))
+                    }),
+                    entry.kind == Kind::Tv,
+                    details.map_or(&[][..], |details| details.genres.as_slice()),
+                    entry.rating,
+                );
+                let playable = stremio_installed
+                    && details
+                        .and_then(|details| details.imdb_id.as_deref())
+                        .is_some();
                 panel
                     .child(
                         div()
@@ -112,28 +128,11 @@ impl Catalog {
                             .font_family("Instrument Serif")
                             .child(entry.title.clone()),
                     )
-                    .when_some(entry.year, |panel, year| panel.child(year.to_string()))
-                    .when_some(entry.rating, |panel, rating| {
-                        panel.child(format!("TMDB rating {rating:.1} / 10"))
-                    })
+                    .when(!metadata.is_empty(), |panel| panel.child(metadata))
                     .when_some(entry.overview.clone(), |panel, overview| {
                         panel.child(overview)
                     })
-            })
-            .when_some(self.details.as_ref(), |panel, details| {
-                panel
-                    .when_some(details.runtime_minutes, |panel, minutes| {
-                        let label = if details.last_episode_runtime {
-                            "Last episode"
-                        } else {
-                            "Runtime"
-                        };
-                        panel.child(format!("{label} · {minutes} min"))
-                    })
-                    .when(!details.genres.is_empty(), |panel| {
-                        panel.child(details.genres.join(" · "))
-                    })
-                    .when(stremio_installed && details.imdb_id.is_some(), |panel| {
+                    .when(playable, |panel| {
                         panel.child(
                             div()
                                 .rounded_md()
