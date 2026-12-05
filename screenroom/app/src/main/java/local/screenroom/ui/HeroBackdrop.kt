@@ -6,7 +6,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.State
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
@@ -14,17 +13,18 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Text
 
 @Composable
-internal fun HeroBackdrop(scene: State<HeroScene>, heightFraction: Float, bg: Color, modifier: Modifier) {
+internal fun HeroBackdrop(backdrop: ImageBitmap?, heightFraction: Float, bg: Color, modifier: Modifier) {
     BoxWithConstraints(modifier) {
         val artwork = Modifier.fillMaxWidth().height(maxHeight * heightFraction)
-        Crossfade(scene.value.backdrop, modifier = artwork,
-            animationSpec = tween(previewDuration), label = "Preview artwork") { backdrop ->
-            BackdropLayer(backdrop, bg, Modifier.fillMaxSize())
+        Crossfade(backdrop, modifier = artwork,
+            animationSpec = tween(previewDuration), label = "Preview artwork") { image ->
+            BackdropLayer(image, bg, Modifier.fillMaxSize())
         }
     }
 }
@@ -42,11 +42,11 @@ private fun BackdropLayer(backdrop: ImageBitmap?, bg: Color, modifier: Modifier)
 }
 
 @Composable
-internal fun HeroCopy(card: MediaCard?, compactHero: Boolean, tightHero: Boolean) {
-    val title = card?.title ?: return
+internal fun HeroCopy(title: String?, compactHero: Boolean, tightHero: Boolean) {
+    if (title == null) return
     val fontSize = if (tightHero) 27.sp else if (compactHero) 36.sp else 44.sp
     Text(title, Modifier.fillMaxWidth(.50f),
-        color = primaryText, fontSize = fontSize, fontFamily = displayFont,
+        color = primaryText, fontSize = fontSize, fontFamily = interfaceFont, fontWeight = FontWeight.SemiBold,
         maxLines = if (tightHero) 1 else 2, letterSpacing = (-.6).sp,
-        lineHeight = fontSize, overflow = TextOverflow.Ellipsis)
+        lineHeight = fontSize * 1.12f, overflow = TextOverflow.Ellipsis)
 }
