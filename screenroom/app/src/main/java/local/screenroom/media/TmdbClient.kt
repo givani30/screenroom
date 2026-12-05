@@ -5,7 +5,7 @@ import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -104,33 +104,86 @@ class TmdbClient(context: Context) {
         }
     }
 
-    suspend fun trending(type: String): List<MediaCard>? {
-        if (token.isBlank()) return null
-        val language = Uri.encode(Locale.getDefault().toLanguageTag())
-        return catalogRequest {
-            val entries = get("/trending/$type/week?language=$language").getJSONArray("results").objects()
-                .mapNotNull { parse(it, type) }.distinctBy { it.id }.take(20)
-            val available = if (type == "movie") digitallyAvailableMovies(entries) else entries
-            available.map(CatalogEntry::toCard)
+    private val trendingCache = context.getSharedPreferences("tmdb-trending-v1", Context.MODE_PRIVATE)
+    private val movieShelfLifetime = 48 * 60 * 60_000L
+    private val positiveLifetime = 6 * 60 * 60_000L
+    private val negativeLifetime = 30 * 60_000L
+
+    private data class Availability(val available: Boolean, val checkedAt: Long) {
+        // A missing result from the network leaves the last verified outcome intact.
+        fun isFresh(now: Long, lifetime: Long) = now - checkedAt in 0 until lifetime
+    }
+
+    private fun movieCache() = runCatching {
+        JSONObject(trendingCache.getString("movies", "{}").orEmpty())
+    }.getOrElse { JSONObject() }
+
+    internal suspend fun cachedTrendingMovies(): List<MediaCard> = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val cached = movieCache()
+        if (cached.optString("language") != Locale.getDefault().toLanguageTag()) return@withContext emptyList()
+        cached.optJSONArray("shelf").objects().mapNotNull { item ->
+            val age = now - item.optLong("checkedAt")
+            if (age !in 0 until movieShelfLifetime) return@mapNotNull null
+            item.optJSONObject("entry")?.let { parse(it, "movie") }?.toCard()
         }
     }
 
-    private suspend fun digitallyAvailableMovies(entries: List<CatalogEntry>): List<CatalogEntry> = coroutineScope {
+    suspend fun trending(type: String, force: Boolean = false): List<MediaCard>? {
+        if (token.isBlank()) return null
+        val language = Locale.getDefault().toLanguageTag()
+        return catalogRequest {
+            val entries = get("/trending/$type/week?language=${Uri.encode(language)}")
+                .getJSONArray("results").objects().mapNotNull { item ->
+                    parse(item, type)?.let { it to item }
+                }.distinctBy { it.first.id }.take(20)
+            if (type == "movie") digitallyAvailableMovies(entries, language, force)
+            else entries.map { it.first.toCard() }
+        }
+    }
+
+    private suspend fun digitallyAvailableMovies(
+        entries: List<Pair<CatalogEntry, JSONObject>>, language: String, force: Boolean
+    ): List<MediaCard> = withContext(Dispatchers.IO) {
+        val outcomes = mutableMapOf<Int, Availability>()
+        movieCache().optJSONArray("outcomes").objects().forEach { item ->
+            val id = item.optInt("id")
+            if (id > 0) outcomes[id] = Availability(item.optBoolean("available"), item.optLong("checkedAt"))
+        }
+        val now = System.currentTimeMillis()
         val requests = Semaphore(5)
-        entries.map { entry ->
+        val checked = entries.map { (entry, _) ->
             async {
-                requests.withPermit {
-                    val available = catalogRequest {
+                val cached = outcomes[entry.id]
+                val lifetime = if (cached?.available == true) positiveLifetime else negativeLifetime
+                if (!force && cached?.isFresh(now, lifetime) == true) return@async entry.id to cached
+                val result = requests.withPermit {
+                    catalogRequest {
                         val markets = get("/movie/${entry.id}/watch/providers").getJSONObject("results")
                         markets.keys().asSequence().any { market ->
                             val providers = markets.optJSONObject(market)
                             digitalOfferTypes.any { type -> (providers?.optJSONArray(type)?.length() ?: 0) > 0 }
                         }
                     }
-                    entry.takeIf { available == true }
                 }
+                entry.id to (result?.let { Availability(it, System.currentTimeMillis()) } ?: cached)
             }
-        }.awaitAll().filterNotNull()
+        }.awaitAll()
+        checked.forEach { (id, value) -> if (value != null) outcomes[id] = value }
+        val eligible = entries.mapNotNull { (entry, item) ->
+            val result = outcomes[entry.id]?.takeIf {
+                it.available && it.isFresh(System.currentTimeMillis(), movieShelfLifetime)
+            } ?: return@mapNotNull null
+            entry to JSONObject().put("entry", item).put("checkedAt", result.checkedAt)
+        }
+        val retained = outcomes.entries.sortedByDescending { it.value.checkedAt }.take(100).map { (id, value) ->
+            JSONObject().put("id", id).put("available", value.available).put("checkedAt", value.checkedAt)
+        }
+        val snapshot = JSONObject().put("language", language)
+            .put("outcomes", JSONArray(retained)).put("shelf", JSONArray(eligible.map { it.second }))
+        ensureActive()
+        trendingCache.edit().putString("movies", snapshot.toString()).apply()
+        eligible.map { it.first.toCard() }
     }
 
     private val digitalOfferTypes = listOf("flatrate", "free", "ads", "rent", "buy")

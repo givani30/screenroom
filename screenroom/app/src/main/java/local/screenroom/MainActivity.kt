@@ -54,7 +54,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -213,45 +212,42 @@ open class MainActivity : ComponentActivity() {
         val aspect = config.screenWidthDp.toFloat() / config.screenHeightDp.coerceAtLeast(1)
         val backdropHeight = if (glow) immersiveBackdropHeight else reducedBackdropHeight
         val bg = canvasColor
+        val cardsById = remember(cards) { cards.associateBy { it.id } }
+        val previewCard = remember(cardsById, cards) {
+            derivedStateOf { cardsById[previewTarget.value] ?: cards.firstOrNull() }
+        }
         val matches = remember(publisherCards) { mutableStateMapOf<MediaCard, CatalogEntry>() }
-        val catalogScene = remember(cards, glow, aspect) { mutableStateOf<HeroScene?>(null) }
-        val displayScene = remember(catalogScene) {
+        val catalogScene = remember(glow, aspect) { mutableStateOf<HeroScene?>(null) }
+        val displayScene = remember(previewCard, catalogScene) {
             derivedStateOf {
-                val publisherScene = scene.value
-                catalogScene.value?.takeIf { it.card == publisherScene.card } ?: publisherScene
+                val card = previewCard.value
+                catalogScene.value?.takeIf { it.card == card }
+                    ?: scene.value.takeIf { it.card == card }
+                    ?: HeroScene(card)
             }
         }
-        LaunchedEffect(cards, glow, aspect) {
-            snapshotFlow { previewTarget.value }.collectLatest { id ->
-                val card = cards.find { it.id == id } ?: cards.firstOrNull()
-                if (card != null && card.id == id) delay(150)
-                scene.value = backdropRenderer.loadHero(card, glow, aspect, bg)
-            }
+        val selectedCard = previewCard.value
+        LaunchedEffect(selectedCard, glow, aspect, panel) {
+            if (panel.isNotEmpty()) return@LaunchedEffect
+            if (selectedCard != null && selectedCard.id == previewTarget.value) delay(150)
+            scene.value = backdropRenderer.loadHero(selectedCard, glow, aspect, bg)
         }
         if (BuildConfig.TMDB_ACCESS_TOKEN.isNotEmpty()) {
-            LaunchedEffect(cards, matches) {
-                snapshotFlow {
-                    cards.find { it.id == previewTarget.value } ?: cards.firstOrNull()
-                }.collectLatest { card ->
-                    if (card == null || !card.usesCatalogArtwork() || matches[card] != null) return@collectLatest
-                    delay(200)
-                    feeds.tmdb.match(card)?.let { matches[card] = it }
+            LaunchedEffect(selectedCard, matches, panel) {
+                val card = selectedCard
+                if (panel.isNotEmpty() || card == null || !card.usesCatalogArtwork() || matches[card] != null) {
+                    return@LaunchedEffect
                 }
+                delay(200)
+                feeds.tmdb.match(card)?.let { matches[card] = it }
             }
-            LaunchedEffect(catalogScene, matches) {
-                snapshotFlow {
-                    val current = scene.value
-                    val card = current.card
-                    if (current.needsCatalogBackdrop && card != null &&
-                        (previewTarget.value == null || card.id == previewTarget.value)) {
-                        matches[card]?.backdrop?.let { card to it }
-                    } else null
-                }.collectLatest { match ->
-                    if (match == null) return@collectLatest
-                    val (card, artwork) = match
-                    backdropRenderer.loadHero(card, glow, aspect, bg, catalogArtwork = artwork)
-                        .takeIf { it.backdrop != null }?.let { catalogScene.value = it }
-                }
+            val catalogArtwork = selectedCard?.let { card ->
+                matches[card]?.backdrop?.takeIf { scene.value.card == card && scene.value.needsCatalogBackdrop }
+            }
+            LaunchedEffect(selectedCard, catalogArtwork, catalogScene, panel) {
+                if (panel.isNotEmpty() || selectedCard == null || catalogArtwork == null) return@LaunchedEffect
+                backdropRenderer.loadHero(selectedCard, glow, aspect, bg, catalogArtwork)
+                    .takeIf { it.backdrop != null }?.let { catalogScene.value = it }
             }
         }
         val cream = secondaryText
