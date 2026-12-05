@@ -1,0 +1,15 @@
+{
+  "channels": {"1":"Recommended","2":"Continue Watching","3":"Other"},
+  "previews": [
+    {"_id":"11","package_name":"org.smarttube.beta","title":"Sample recommendation","channel_id":"1","weight":"9","thumbnail_uri":"https://i.ytimg.com/vi/abcdefghijk/default.jpg","thumbnail_aspect_ratio":"0","intent_uri":"https://example.test/video"},
+    {"_id":"12","package_name":"com.stremio.one","title":"Sample series","channel_id":"2","type":"1","release_date":"2024-01-01","poster_art_uri":"https://example.test/series.png"},
+    {"_id":"13","package_name":"org.smarttube.stable","title":"Excluded channel","channel_id":"3"},
+    {"_id":"14","package_name":"com.example.other","title":"Excluded publisher","channel_id":"1"}
+  ],
+  "watch_next": [
+    {"_id":"41","package_name":"com.netflix.ninja","title":"Earlier movie","last_engagement_time_utc_millis":"1000","last_playback_position_millis":"10","duration_millis":"100","watch_next_type":"0","weight":"99"},
+    {"_id":"42","package_name":"com.stremio.one","title":"Latest movie","last_engagement_time_utc_millis":"2000","last_playback_position_millis":"25","duration_millis":"100","watch_next_type":"0","type":"0","release_date":"2020"},
+    {"_id":"43","package_name":"org.smarttube.stable","title":"Excluded completed","last_engagement_time_utc_millis":"3000","last_playback_position_millis":"100","duration_millis":"100","watch_next_type":"0"},
+    {"_id":"44","package_name":"com.stremio.one","title":"Excluded premiere","last_engagement_time_utc_millis":"4000","last_playback_position_millis":"20","duration_millis":"100","watch_next_type":"1"}
+  ]
+}
