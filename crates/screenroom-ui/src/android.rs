@@ -55,7 +55,8 @@ extern "system" fn Java_local_screenroom_HomeActivity_nativeListingsChanged(
 struct ReportedApp {
     id: String,
     label: String,
-    icon: Option<String>,
+    artwork: Option<String>,
+    banner: bool,
 }
 
 #[derive(Deserialize)]
@@ -67,7 +68,7 @@ struct LauncherSnapshot {
 
 pub struct Snapshot {
     pub apps: Vec<TvApp>,
-    pub icons: BTreeMap<String, Arc<Image>>,
+    pub artwork: BTreeMap<String, crate::AppArtwork>,
     pub favorites: Option<Vec<String>>,
     pub settings: crate::settings::Preferences,
 }
@@ -77,14 +78,22 @@ pub fn launcher_snapshot() -> Result<Snapshot, String> {
     let snapshot: LauncherSnapshot =
         serde_json::from_str(&payload).map_err(|error| error.to_string())?;
     let mut apps = Vec::with_capacity(snapshot.apps.len());
-    let mut icons = BTreeMap::new();
+    let mut artwork = BTreeMap::new();
     for app in snapshot.apps {
-        if let Some(encoded) = app.icon
+        if let Some(encoded) = app.artwork
             && let Ok(bytes) = STANDARD.decode(encoded)
         {
-            icons.insert(
+            let format = if app.banner {
+                ImageFormat::Jpeg
+            } else {
+                ImageFormat::Png
+            };
+            artwork.insert(
                 app.id.clone(),
-                Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
+                crate::AppArtwork {
+                    image: Arc::new(Image::from_bytes(format, bytes)),
+                    banner: app.banner,
+                },
             );
         }
         apps.push(TvApp {
@@ -95,7 +104,7 @@ pub fn launcher_snapshot() -> Result<Snapshot, String> {
     apps.sort_by_cached_key(|app| (app.label.to_lowercase(), app.id.clone()));
     Ok(Snapshot {
         apps,
-        icons,
+        artwork,
         favorites: snapshot.favorites,
         settings: snapshot.settings,
     })

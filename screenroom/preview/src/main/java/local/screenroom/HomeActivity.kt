@@ -2,11 +2,13 @@ package local.screenroom
 
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -22,7 +24,10 @@ import org.json.JSONObject
 class HomeActivity : GpuiInputActivity() {
     private val preferences by lazy { getSharedPreferences("screenroom", MODE_PRIVATE) }
     private val sources by lazy { SourceStore(this) }
-    private val appIcons = LruCache<String, String>(48)
+    private data class AppArtwork(val encoded: String, val banner: Boolean)
+    private val appArtwork = object : LruCache<String, AppArtwork>(3 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: AppArtwork): Int = value.encoded.length
+    }
     private external fun nativeHomeRequested()
     private external fun nativePackagesChanged()
     private external fun nativeListingsChanged()
@@ -66,10 +71,12 @@ class HomeActivity : GpuiInputActivity() {
             .sortedBy { it.loadLabel(packageManager).toString().lowercase() }
             .mapIndexed { index, entry ->
                 val info = entry.activityInfo
+                val artwork = if (index < 48) loadAppArtwork(info) else null
                 JSONObject()
                     .put("id", info.packageName)
                     .put("label", entry.loadLabel(packageManager).toString())
-                    .put("icon", if (index < 48) loadAppIcon(info) else null)
+                    .put("artwork", artwork?.encoded)
+                    .put("banner", artwork?.banner ?: false)
             }
         val favorites = preferences.getString("pins", null)?.split(',')?.filter { it.isNotEmpty() }
         return JSONObject().put("apps", JSONArray(apps))
@@ -78,27 +85,47 @@ class HomeActivity : GpuiInputActivity() {
             .toString()
     }
 
-    private fun loadAppIcon(info: android.content.pm.ActivityInfo): String? {
+    private fun loadAppArtwork(info: android.content.pm.ActivityInfo): AppArtwork? {
         return runCatching {
             val updated = packageManager.getPackageInfo(info.packageName, 0).lastUpdateTime
             val key = "${info.packageName}/${info.name}/$updated/${resources.configuration.densityDpi}"
-            appIcons.get(key) ?: run {
-                val bitmap = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
-                try {
-                    val icon = info.loadIcon(packageManager).mutate()
-                    icon.setBounds(0, 0, bitmap.width, bitmap.height)
-                    icon.draw(Canvas(bitmap))
-                    val encoded = ByteArrayOutputStream().use { buffer ->
-                        check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, buffer))
-                        Base64.encodeToString(buffer.toByteArray(), Base64.NO_WRAP)
-                    }
-                    appIcons.put(key, encoded)
-                    encoded
-                } finally {
-                    bitmap.recycle()
-                }
+            appArtwork.get(key) ?: run {
+                val component = ComponentName(info.packageName, info.name)
+                val banner = runCatching { packageManager.getActivityBanner(component) }.getOrNull()
+                    ?: runCatching { packageManager.getApplicationBanner(info.packageName) }.getOrNull()
+                val encoded = banner?.let { runCatching { encodeAppArtwork(it, true) }.getOrNull() }
+                    ?: encodeAppArtwork(info.loadIcon(packageManager), false)
+                appArtwork.put(key, encoded)
+                encoded
             }
         }.getOrNull()
+    }
+
+    private fun encodeAppArtwork(drawable: Drawable, banner: Boolean): AppArtwork {
+        val width = if (banner) 256 else 96
+        val height = if (banner) 144 else 96
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        try {
+            val canvas = Canvas(bitmap)
+            if (banner) canvas.drawColor(0xff181d26.toInt())
+            val image = drawable.mutate()
+            val sourceWidth = image.intrinsicWidth.coerceAtLeast(1)
+            val sourceHeight = image.intrinsicHeight.coerceAtLeast(1)
+            val scale = minOf(width.toFloat() / sourceWidth, height.toFloat() / sourceHeight)
+            val drawnWidth = (sourceWidth * scale).toInt().coerceIn(1, width)
+            val drawnHeight = (sourceHeight * scale).toInt().coerceIn(1, height)
+            val left = (width - drawnWidth) / 2
+            val top = (height - drawnHeight) / 2
+            image.setBounds(left, top, left + drawnWidth, top + drawnHeight)
+            image.draw(canvas)
+            return ByteArrayOutputStream().use { buffer ->
+                val format = if (banner) Bitmap.CompressFormat.JPEG else Bitmap.CompressFormat.PNG
+                check(bitmap.compress(format, 88, buffer))
+                AppArtwork(Base64.encodeToString(buffer.toByteArray(), Base64.NO_WRAP), banner)
+            }
+        } finally {
+            bitmap.recycle()
+        }
     }
 
     private fun launcherSettings() = JSONObject()
