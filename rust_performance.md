@@ -45,8 +45,9 @@ integration (~900 lines gone).
   use Earth. A hero slot is reserved independently of tile prefetch, and
   changing focus cancels stale hero work.
 - The drawer uses the warm inventory. Package events refresh apps and artwork.
-  TV listings use a scoped projection and keep the provider compatibility
-  fallback. Equivalent listing snapshots skip shelf rebuilding.
+  Equivalent listing snapshots skip shelf rebuilding. The scoped TV provider
+  query hid both Watch Next and SmartTube rows on the Xiaomi. The working
+  preview uses the provider's default projection and filters in Rust.
 - TMDB refreshes at startup and foreground return. TV and movies publish
   independently, and Sources reports refresh failures. Requests share a
   transport and keep the parsed match cache in memory.

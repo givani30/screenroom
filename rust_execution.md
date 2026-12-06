@@ -24,7 +24,7 @@ The [preview notes](screenroom/preview/README.md) record the Vulkan smoke test a
 ## 3. Port media and artwork in end-to-end slices
 
 - [ ] Port TV listings first, preserving publisher IDs, row membership, timestamp ordering, and intent behavior. Verify Watch Next, Stremio previews, and SmartTube using live data where available and saved, sanitized fixtures for intermittent cases.
-- [ ] Port Jellyfin Quick Connect, credential storage, resume, and launch handling. Then port TMDB matching, cache lifetimes, weekly shelves, digital availability filtering, details, attribution, and the conditional Stremio action. Compare request and parsing behavior against fixtures. Verify the supported live paths separately.
+- [ ] Verify eligible Jellyfin resume entries through Android Watch Next and their playback intents. Jellyfin account setup stays in the Jellyfin app. Port TMDB matching, cache lifetimes, weekly shelves, digital availability filtering, details, attribution, and the conditional Stremio action. Compare request and parsing behavior against fixtures. Verify the supported live paths separately.
 - [ ] Implement fallback artwork, focused-card hero transitions, and ambient glow. Decode and resize off the UI thread, deduplicate requests, and bound queues and cache memory. Reject stale artwork results after focus changes. Measure the GPUI image path before adding custom renderer hooks or shaders.
 - [ ] Exercise cache-only startup, offline launch, timeouts, denied permissions, missing apps, and individual provider failures. Preserve usable cached content across a failed refresh. Keep settings responsive while network work is running.
 
@@ -32,7 +32,7 @@ The [preview notes](screenroom/preview/README.md) record the Vulkan smoke test a
 
 ## 4. Validate upgrades, performance, and release
 
-- [ ] Inventory legacy preference keys, formats, and Keystore aliases from the reference code. Use a legacy APK and an update APK signed with the same test key to rehearse an in-place upgrade of `local.screenroom`. Verify favorites and ordering, display preferences, home-row configuration, provider settings, and Jellyfin credentials. Retain the component names needed for Android settings and Home, or verify how those settings are restored. Make migration retryable after interruption.
+- [ ] Inventory legacy preference keys, formats, and Keystore aliases from the reference code. Use a legacy APK and an update APK signed with the same test key to rehearse an in-place upgrade of `local.screenroom`. Verify favorites and ordering, display preferences, home-row configuration, and supported provider settings. Retain the component names needed for Android settings and Home, or verify how those settings are restored. Make migration retryable after interruption.
 - [ ] Exercise rollback with realistic signing and version codes. Verify a switch to an installed fallback launcher without removing v2. For same-package rollback, verify a compatible forward-versioned recovery APK and retained user data before relying on that procedure.
 - [ ] Run comparable optimized builds on the physical TV. Measure cold cached startup, warm Home, input-to-display latency, frame misses during active navigation, idle rendering, and process memory through repeated launch/return and cache churn. Record scenarios, sample counts, build IDs, and traces. Use the architecture document’s numbers as provisional targets. Document measured results and resolve any target changes before cutover.
 - [ ] Run the full parity matrix on the release candidate with the physical remote. Verify API 29 compatibility on an appropriate device or emulator and document the physically tested TV models and graphics paths. Package a reproducible signed release, retain attribution and licenses, and verify shared APKs omit personal TMDB credentials.
@@ -49,10 +49,10 @@ Use the reference code and the [TV setup guide](screenroom/README.md) to settle 
 | Navigation | Initial Favorites focus, toolbar Down, empty/hidden shelves, stable focus during refresh, modal restoration, Back, rapid D-pad repeats, single activation on long Select |
 | Apps and settings | Leanback app inventory, icons, app drawer, pin/unpin/reorder, package changes, UI scale, glow, home-row ordering and visibility, system permission and settings actions |
 | TV listings | Timestamped Watch Next, separate Stremio Continue Watching, SmartTube Recommended, publisher artwork and deep links, denied permission, absent publishers |
-| Jellyfin | Quick Connect code and cancellation, secure credential persistence, resume, supported playback targets, unreachable server, restart and upgrade |
+| Jellyfin | Android Watch Next publication, progress and labels, playback intent, return to Home, and behavior when the app publishes no eligible entry |
 | TMDB | Unambiguous match and ambiguous rejection, original artwork while pending or on failure, match/miss expiry, weekly Trending Movies and TV, movie offer filter, details and rating, conditional Open in Stremio, credits, missing token |
 | Artwork and presentation | Visual check against reference captures, fonts, icon and hero fallbacks, ambient glow toggle, rapid focus without stale hero, cached navigation without flashing, bounded memory |
-| Offline and recovery | Startup from cache, local app launch, isolated provider failure, process death, existing preferences and credentials after upgrade, recovery launcher |
+| Offline and recovery | Startup from cache, local app launch, isolated provider failure, process death, existing launcher preferences and supported provider settings after upgrade, recovery launcher |
 
 ## Scope and tracking
 

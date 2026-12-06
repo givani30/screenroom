@@ -111,6 +111,8 @@ drawer.
 
 ## Media preview
 
+The optimized compatibility APK (`03ac72c4edafade65347628dcb1866bfe4d4feb3f8392c6b3d62da5f542a4df5`) restored Continue Watching above Favorites and SmartTube Recommended on the Xiaomi. Both were absent on the preceding performance build despite TV listings permission already being granted. Restoring the provider's default projection and leaving Watch Next filtering in Rust recovered both rows on cold launch. Trending Movies and Trending TV remained visible. Android Settings opened from Rust Settings and Back returned to the Rust activity.
+
 Open **Settings → Sources → Allow TV listings** to load Android Watch Next, Stremio previews, and SmartTube recommendations from installed publishers. Jellyfin account setup happens in the Jellyfin app. The Rust launcher uses eligible Jellyfin entries published to Android Watch Next. Live publication and deep links still need verification on the installed Jellyfin version.
 
 The separate optimized personal preview can embed the owner's TMDB token. Supply the reference checkout's token file to Gradle:
