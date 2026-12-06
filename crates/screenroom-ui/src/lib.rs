@@ -26,6 +26,7 @@ mod catalog;
 mod demo;
 mod hero;
 mod settings;
+mod tile_bake;
 #[cfg(target_os = "android")]
 mod tmdb_token;
 
@@ -85,11 +86,69 @@ fn ease_in_out(t: f32) -> f32 {
 
 /// The ring quantizes opacity to 8 bits, so sub-step spring motion can settle.
 fn focus_spring(focused: bool) -> SpringAnimation<f32> {
-    let target = if focused { 1.0 } else { 0.0 };
+    let (from, target) = if focused { (0.18, 1.0) } else { (0.82, 0.0) };
     SpringAnimation::new(SpringConfig::new(625.0, 50.0, 1.0))
         .to(target)
-        .from(1.0 - target)
+        .from(from)
         .with_epsilon(0.004)
+}
+
+struct HeroTitle {
+    title: Option<gpui::SharedString>,
+    font_rem: f32,
+    max_lines: usize,
+}
+
+impl HeroTitle {
+    fn new() -> Self {
+        Self {
+            title: None,
+            font_rem: 2.25,
+            max_lines: 2,
+        }
+    }
+
+    fn set(
+        &mut self,
+        title: Option<&str>,
+        font_rem: f32,
+        max_lines: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.title.as_deref() == title
+            && (self.font_rem - font_rem).abs() < f32::EPSILON
+            && self.max_lines == max_lines
+        {
+            return;
+        }
+        self.title = title.map(|value| gpui::SharedString::from(value.to_owned()));
+        self.font_rem = font_rem;
+        self.max_lines = max_lines;
+        cx.notify();
+    }
+}
+
+impl Render for HeroTitle {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let Some(title) = self.title.clone() else {
+            return div().into_any_element();
+        };
+        div()
+            .w(gpui::relative(0.5))
+            .text_size(rems(self.font_rem))
+            .line_height(rems(self.font_rem * 1.12))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .line_clamp(self.max_lines)
+            .child(title.clone())
+            // Fade the preview title in as it changes, matching the reference
+            // hero copy crossfade while showing immediate Frame 1 progress.
+            .with_animation(
+                title,
+                Animation::new(std::time::Duration::from_millis(190)),
+                |title, progress| title.opacity(0.15 + 0.85 * progress),
+            )
+            .into_any_element()
+    }
 }
 
 struct Clock {
@@ -157,8 +216,9 @@ struct Home {
     rendered_focus: Option<Focus>,
     exiting_focus: Option<(Focus, Instant)>,
     #[cfg(target_os = "android")]
-    artwork: Arc<Image>,
+    artwork: ImageSource,
     hero_backdrop: Entity<hero::HeroBackdrop>,
+    hero_title: Entity<HeroTitle>,
     #[cfg(target_os = "linux")]
     demo_heroes: BTreeMap<String, ImageSource>,
     #[cfg(target_os = "android")]
@@ -273,13 +333,24 @@ impl Home {
                 }
             }
         });
-        let artwork = Arc::new(Image::from_bytes(
+        let earth_bytes =
+            include_bytes!("../../../screenroom/app/src/main/res/drawable-nodpi/backdrop.jpg");
+        #[cfg(target_os = "android")]
+        let fallback_artwork = artwork::decode_earth(earth_bytes)
+            .map(ImageSource::Render)
+            .unwrap_or_else(|| {
+                ImageSource::Image(Arc::new(Image::from_bytes(
+                    ImageFormat::Jpeg,
+                    earth_bytes.to_vec(),
+                )))
+            });
+        #[cfg(not(target_os = "android"))]
+        let fallback_artwork = ImageSource::Image(Arc::new(Image::from_bytes(
             ImageFormat::Jpeg,
-            include_bytes!("../../../screenroom/app/src/main/res/drawable-nodpi/backdrop.jpg")
-                .to_vec(),
-        ));
-        let fallback_artwork = ImageSource::Image(artwork.clone());
+            earth_bytes.to_vec(),
+        )));
         let hero_backdrop = cx.new(|_| hero::HeroBackdrop::new(fallback_artwork.clone()));
+        let hero_title = cx.new(|_| HeroTitle::new());
         let mut home = Self {
             keyboard_focus: cx.focus_handle(),
             navigation: HomeNavigation::new(shelves.clone()),
@@ -292,8 +363,9 @@ impl Home {
             rendered_focus: None,
             exiting_focus: None,
             #[cfg(target_os = "android")]
-            artwork,
+            artwork: fallback_artwork.clone(),
             hero_backdrop,
+            hero_title,
             #[cfg(target_os = "linux")]
             demo_heroes: BTreeMap::new(),
             #[cfg(target_os = "android")]
@@ -892,16 +964,24 @@ impl Home {
             return;
         }
         let pending = std::mem::take(&mut self.pending_scroll);
+        let now = Instant::now();
+        let lead = std::time::Duration::from_millis(16);
+        let started = now.checked_sub(lead).unwrap_or(now);
+        let first_eased = ease_in_out((lead.as_secs_f32() / SMOOTH_SCROLL_SECS).min(1.0));
         for (key, pending) in pending {
             let from = pending.handle.offset();
             let token = pending.token;
+            pending.handle.set_offset(point(
+                from.x + (pending.to.x - from.x) * first_eased,
+                from.y + (pending.to.y - from.y) * first_eased,
+            ));
             self.active_scroll.insert(
                 key.clone(),
                 ScrollActive {
                     handle: pending.handle,
                     from,
                     to: pending.to,
-                    started: Instant::now(),
+                    started,
                     token,
                 },
             );
@@ -1243,6 +1323,8 @@ fn card(
         CardKind::Media => (12.375, true),
     };
     let show_label = media || artwork.is_none() || matches!(kind, CardKind::Action);
+    let baked_media =
+        cfg!(target_os = "android") && media && matches!(artwork, Some(ImageSource::Render(_)));
     let contents =
         || {
             div()
@@ -1258,8 +1340,10 @@ fn card(
                     card.h(rems(2.5)).px_2()
                 })
                 .flex_none()
-                .rounded(rems(0.5625))
-                .bg(rgb(if focused { 0x262d38 } else { 0x181d26 }))
+                .when(!baked_media, |card| {
+                    card.rounded(rems(0.5625))
+                        .bg(rgb(if focused { 0x262d38 } else { 0x181d26 }))
+                })
                 .when_some(artwork.clone(), |card, artwork| {
                     if media || matches!(kind, CardKind::AppBanner) {
                         let fit = if media {
@@ -1272,14 +1356,14 @@ fn card(
                                 .absolute()
                                 .inset_0()
                                 .size_full()
-                                .rounded(rems(0.5625))
+                                .when(!baked_media, |img| img.rounded(rems(0.5625)))
                                 .object_fit(fit),
                         )
                     } else {
                         card.child(img(artwork).size(rems(2.5)))
                     }
                 })
-                .when(media, |card| {
+                .when(media && !baked_media, |card| {
                     card.child(div().absolute().inset_0().rounded(rems(0.5625)).bg(
                         linear_gradient(
                             180.0,
@@ -1510,6 +1594,18 @@ impl Render for Home {
         } else {
             0.49
         };
+        let title_font = if hero_height_rem < 9.375 {
+            1.6875
+        } else if hero_height_rem < 14.6875 {
+            2.25
+        } else {
+            2.75
+        };
+        let title_lines = if hero_height_rem < 9.375 { 1 } else { 2 };
+        let has_hero_title = hero_title.is_some();
+        self.hero_title.update(cx, |view, cx| {
+            view.set(hero_title, title_font, title_lines, cx);
+        });
         self.hero_backdrop.update(cx, |backdrop, cx| {
             backdrop.set_target(
                 hero,
@@ -1601,30 +1697,8 @@ impl Render for Home {
                                         ),
                                 ),
                         )
-                        .when_some(hero_title, |header, title| {
-                            let font = if hero_height_rem < 9.375 {
-                                1.6875
-                            } else if hero_height_rem < 14.6875 {
-                                2.25
-                            } else {
-                                2.75
-                            };
-                            header.child(
-                                div()
-                                    .w(gpui::relative(0.5))
-                                    .text_size(rems(font))
-                                    .line_height(rems(font * 1.12))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .line_clamp(if hero_height_rem < 9.375 { 1 } else { 2 })
-                                    .child(title.to_owned())
-                                    // Fade the preview title in as it changes,
-                                    // matching the reference hero copy crossfade.
-                                    .with_animation(
-                                        title.to_owned(),
-                                        Animation::new(std::time::Duration::from_millis(190)),
-                                        |title, progress| title.opacity(progress),
-                                    ),
-                            )
+                        .when(has_hero_title, |header| {
+                            header.child(self.hero_title.clone())
                         }),
                 )
                 .child(

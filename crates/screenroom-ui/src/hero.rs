@@ -8,6 +8,7 @@ use gpui::{
 };
 
 const FADE_DURATION: Duration = Duration::from_millis(230);
+const FIRST_FRAME_LEAD: Duration = Duration::from_millis(16);
 
 /// One layer can be omitted for paired Home profiling on the TV.
 #[derive(Clone, Copy, PartialEq)]
@@ -83,9 +84,12 @@ impl HeroBackdrop {
 
 impl Render for HeroBackdrop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (previous, opacity) =
-            self.fade
-                .update(self.target.clone(), cx.reduce_motion(), Instant::now());
+        let (previous, opacity) = self.fade.update_with_lead(
+            self.target.clone(),
+            cx.reduce_motion(),
+            Instant::now(),
+            FIRST_FRAME_LEAD,
+        );
         if opacity < 1.0 {
             window.request_animation_frame();
         }
@@ -137,11 +141,22 @@ struct HeroFade {
 }
 
 impl HeroFade {
+    #[cfg(test)]
     pub fn update(
         &mut self,
         target: Option<ImageSource>,
         reduce_motion: bool,
         now: Instant,
+    ) -> (Option<ImageSource>, f32) {
+        self.update_with_lead(target, reduce_motion, now, Duration::ZERO)
+    }
+
+    pub fn update_with_lead(
+        &mut self,
+        target: Option<ImageSource>,
+        reduce_motion: bool,
+        now: Instant,
+        lead: Duration,
     ) -> (Option<ImageSource>, f32) {
         if reduce_motion || target.is_none() {
             self.current = target;
@@ -150,8 +165,9 @@ impl HeroFade {
             return (None, 1.0);
         }
 
+        let sample = now + lead;
         if !same_image(&target, &self.current) {
-            let opacity = self.opacity(now);
+            let opacity = self.opacity(sample);
             if self.started.is_some() && opacity < 1.0 && same_image(&target, &self.outgoing) {
                 self.initial_opacity = 1.0 - opacity;
                 self.outgoing = self.current.take();
@@ -167,7 +183,7 @@ impl HeroFade {
             self.started = Some(now);
         }
 
-        let opacity = self.opacity(now);
+        let opacity = self.opacity(sample);
         if opacity >= 1.0 {
             self.started = None;
             self.outgoing = None;
@@ -241,5 +257,24 @@ mod tests {
         let (outgoing, settled) = fade.update(first, false, reversal + FADE_DURATION);
         assert!(outgoing.is_none());
         assert_eq!(settled, 1.0);
+    }
+
+    #[test]
+    fn first_frame_lead_advances_initial_fade_and_reverses_continuously() {
+        let mut fade = HeroFade::default();
+        let first = image(1);
+        let second = image(2);
+        let start = Instant::now();
+        fade.update_with_lead(first.clone(), false, start, FIRST_FRAME_LEAD);
+
+        let change = start + FADE_DURATION;
+        let (_, frame1) = fade.update_with_lead(second.clone(), false, change, FIRST_FRAME_LEAD);
+        assert!(frame1 > 0.0 && frame1 < 0.25, "frame1={frame1}");
+
+        let reversal = change + Duration::from_millis(100);
+        let (_, before) = fade.update_with_lead(second.clone(), false, reversal, FIRST_FRAME_LEAD);
+        let (outgoing, after) = fade.update_with_lead(first, false, reversal, FIRST_FRAME_LEAD);
+        assert!(same_image(&outgoing, &second));
+        assert!((before + after - 1.0).abs() < 0.05);
     }
 }
