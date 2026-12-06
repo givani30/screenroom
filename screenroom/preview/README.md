@@ -60,6 +60,23 @@ The Android host attaches AccessKit's Android adapter 0.7.5 to the NativeActivit
 
 ## Launcher performance pass
 
+From the repository root, run the same D-pad workload against the installed
+preview with:
+
+```sh
+scripts/benchmark-tv.sh --serial <device-ip>:5555 /tmp/screenroom-favorites
+scripts/benchmark-tv.sh --serial <device-ip>:5555 --workload hero /tmp/screenroom-hero
+```
+
+The hero workload warms the first two cards on the row above Favorites before
+sampling. Use `--workload rapid-hero` for repeated direction changes and
+`--trace` when you need the Android graphics and input trace. Each sample
+reports the fraction of sub-100 ms presentation intervals that fit within one
+refresh, the median interval, gaps of 100 ms or more, and frames presented
+during a three-second idle window. The raw SurfaceFlinger timestamps are
+saved beside the startup timings. For the Kotlin reference, add
+`--component local.screenroom/local.screenroom.MainActivity`.
+
 Measured on the Xiaomi MiTV AFMU0, firmware `V816.0.11.0.UZFAABX`, with the
 separate ARMv7 Rust release on Mali-G310 Vulkan at 1920 × 1080. The installed
 Kotlin reference used its existing optimized APK. Each SurfaceFlinger sample
@@ -108,6 +125,33 @@ scrolled Trending TV past its initial viewport to One Piece. Its hero and
 detail artwork loaded, the detail screen offered the Stremio action and showed
 TMDB attribution, and returning through the toolbar showed Earth and the app
 drawer.
+
+### Frame pacing and hero transitions
+
+The ARMv7 Vulkan preview APK `f9f7a46407b1283003e40e597094ab76f052979d0da09a109486cf2e352092dd`
+uses FIFO presentation and skips fragment edge calculations for pixel-aligned,
+unclipped rectangular artwork. The hero uses Kotlin's 230 ms easing curve,
+keeps the current blend when reversing between two images, and releases the
+outgoing layer after the fade. The preview rendered its full-size 1920 × 1080
+scene with the existing artwork crop and rounded card edges.
+
+| Xiaomi build | Favorites at one refresh | Hero at one refresh | Median interval, Favorites / Hero |
+| --- | ---: | ---: | ---: |
+| Compatibility preview | 24/79 | — | 33.4 ms / — |
+| FIFO only | 42/87 | 29/91 | 33.4 ms / 33.4 ms |
+| FIFO, artwork shader, and eased hero | 40/87 | 48/99 | 33.4 ms / 33.4 ms |
+| Kotlin reference | 99/104 | 122/122 | 16.7 ms / 16.7 ms |
+
+These are individual paced samples. In the Rust hero run, median
+`QueuePresentKHR` time fell from 11.9 ms on FIFO alone to 8.2 ms, and the
+estimated median key-to-display time went from 117.9 ms to 105.0 ms across six
+presses per build. The final paced Rust samples had zero idle frames. Sustained
+60 Hz remains open. The rapid hero run presented 38 of 78 intervals one
+refresh apart and returned to the starting card and artwork. The Linux fixture
+exercised the same fade with local images and rapid reversals. Moving Vulkan
+presentation to a worker left the median at
+33.4 ms, and the GLES trial still hit invalid pipelines. The preview retains
+synchronous Vulkan presentation.
 
 ## Media preview
 

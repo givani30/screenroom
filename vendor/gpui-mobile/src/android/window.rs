@@ -514,7 +514,7 @@ impl AndroidWindow {
             let config = WgpuSurfaceConfig {
                 size: gpui::size(gpui::DevicePixels(width), gpui::DevicePixels(height)),
                 transparent,
-                preferred_present_mode: Some(wgpu::PresentMode::Mailbox),
+                preferred_present_mode: Some(wgpu::PresentMode::Fifo),
             };
             let instance = state
                 .gpu_context
@@ -1217,7 +1217,7 @@ impl AndroidWindow {
         let config = WgpuSurfaceConfig {
             size: gpui::size(gpui::DevicePixels(width), gpui::DevicePixels(height)),
             transparent,
-            preferred_present_mode: Some(wgpu::PresentMode::Mailbox),
+            preferred_present_mode: Some(wgpu::PresentMode::Fifo),
         };
 
         WgpuRenderer::new(gpu_context, &raw, config, None)
