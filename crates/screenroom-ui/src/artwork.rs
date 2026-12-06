@@ -48,8 +48,6 @@ pub struct MediaArtwork {
     cached: BTreeMap<Request, Cached>,
     pending: Vec<(Request, Task<()>)>,
     displayed_hero: Option<Arc<RenderImage>>,
-    hero_started: Option<Instant>,
-    previous_hero: Option<Arc<RenderImage>>,
 }
 
 impl MediaArtwork {
@@ -68,24 +66,6 @@ impl MediaArtwork {
             entry.updated = Instant::now();
         }
         entry.image.clone()
-    }
-
-    fn clear_hero(&mut self) {
-        self.displayed_hero = None;
-        self.previous_hero = None;
-        self.hero_started = None;
-    }
-
-    pub fn hero_transition(&mut self, reduce_motion: bool) -> (Option<Arc<RenderImage>>, f32) {
-        if let Some(started) = self.hero_started {
-            let progress = started.elapsed().as_secs_f32() / 0.230;
-            if !reduce_motion && progress < 1.0 {
-                return (self.previous_hero.clone(), progress);
-            }
-        }
-        self.previous_hero = None;
-        self.hero_started = None;
-        (None, 1.0)
     }
 }
 
@@ -381,19 +361,15 @@ impl Home {
             .retain(|(request, _)| !request.hero || Some(request) == hero.as_ref());
         if let Some(request) = hero {
             if let Some(image) = self.media_artwork.image(&request) {
-                let artwork = &mut self.media_artwork;
-                if artwork.displayed_hero.as_ref().map(|current| current.id) != Some(image.id) {
-                    artwork.previous_hero = artwork.displayed_hero.replace(image);
-                    artwork.hero_started = Some(Instant::now());
-                }
+                self.media_artwork.displayed_hero = Some(image);
             } else {
                 if self.media_artwork.cached.contains_key(&request) {
-                    self.media_artwork.clear_hero();
+                    self.media_artwork.displayed_hero = None;
                 }
                 self.request_artwork(request, window, cx);
             }
         } else {
-            self.media_artwork.clear_hero();
+            self.media_artwork.displayed_hero = None;
         }
         let hero_image = self.media_artwork.displayed_hero.clone();
         let tile_images = tile_ids
