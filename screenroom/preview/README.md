@@ -247,9 +247,39 @@ The culling code was reverted from the tree; the patch is preserved in the
 session notes and the experiment is recorded in
 [rust_performance.md](../../rust_performance.md#next-performance-experiments).
 
-The [next performance experiments](../../rust_performance.md#next-performance-experiments)
-target the present call and the compositor handoff, which the phase split now
-shows dominate the frame.
+### SurfaceView host (tried, no cadence gain)
+
+The opt-in `local.screenroom.SurfaceHomeActivity` renders the same Vulkan GPUI
+scene into a `SurfaceView` on its own SurfaceFlinger layer, using the
+process-lived render thread of GPUI Mobile's `android::host` entry point
+instead of the NativeActivity glue. `HomeActivity` stays the default and the
+control; the preview is launched explicitly with
+`am start -n local.screenroom.v2/local.screenroom.SurfaceHomeActivity`.
+Shared host-side JNI methods moved to `RustHost`; both activities delegate.
+Preview gaps: IME callbacks are stubs (no text input) and Back is forwarded
+to GPUI but never leaves the activity.
+
+Release APK `1c941c841e955c69843897df1c0ac81f85bc0fdbca6ea1ced66406af5e8a17cc`
+signed and installed with matching SHA-256, Mali-G310 Vulkan at 1920 × 1080,
+scale 2.0. The launcher rendered identically to the NativeActivity control in
+screenshots and D-pad navigation worked. `benchmark-tv.sh` now also matches
+`SurfaceView[<component>` layers, so the trace samples the BLAST buffer layer
+(69 latency rows) rather than the parent window (2 rows).
+
+Matched paced-hero A/B, two runs per arm on the same APK:
+
+| Arm | One-refresh share | Median spacing | Present median | Input to display |
+| --- | --- | ---: | ---: | ---: |
+| NativeActivity control | 21/59, 23/61 (36–38%) | 33.4 ms | 14.4 ms | 108.8 ms |
+| SurfaceView | 23/62, 23/62 (37%) | 33.4 ms | 14.3 ms | 104.2 ms |
+
+The traces show the same long `waitForever` inside
+`QueuePresentKHR > queueBuffer > queueBuffer` on both arms, now produced
+through the SurfaceView's BLAST queue. The buffer-queue wait follows the
+Vulkan producer to the new surface, cadence stays at 33.4 ms, and
+input-to-display does not regress. Per the plan this stops the host
+migration; the next experiment is GPU timestamps on the existing Vulkan
+path to see whether reducing GPU work shortens the fence wait.
 
 ## Media preview
 

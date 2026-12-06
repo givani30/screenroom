@@ -125,23 +125,120 @@ together had individual medians below 1 ms.
    of the 25.1 ms frame callback, so removing card construction for the
    one cullable row does not pay for the added churn. The change is reverted;
    the patch is preserved in the session notes.
-2. **Investigate the present call and compositor handoff next.** The phase
-   split shows acquire, instance encoding, command encoding, and submit each
-   have medians below 1.1 ms; the present call (12.0–13.1 ms median) and the
-   buffer-ready-to-display gap (20.9–23.0 ms median) dominate. Use GPU
-   timestamps only if they will distinguish GPU execution from queue
-   backpressure in the present call. If GPU
-   time dominates, test doing the hero scrim and image blend in fewer passes
-   at the same resolution. If buffers are GPU-ready well before display,
-   compare the NativeActivity surface against a SurfaceView prototype and
-   check window recreation, input, and overlay behavior before changing
-   hosts.
-3. **Use a matched acceptance run.** With full artwork and the same output
-   mode, compare paced Favorites, paced hero, rapid hero, and idle against
-   the installed Kotlin reference. Use the one-refresh share, slow intervals,
-   and key-to-display tail together. Repeat measurements when a gain is
-   close to run-to-run variance. Confirm artwork framing, card edges, and
-   text in matched captures.
+2. ~~**Compare a SurfaceView host against the NativeActivity window.**~~
+   **Tried, wait follows the new surface — host migration stopped.** The
+   opt-in `SurfaceHomeActivity` renders the same Vulkan scene through GPUI
+   Mobile's process-lived `android::host` into a separate SurfaceFlinger
+   layer. In a same-APK paced-hero A/B (two runs per arm), one-refresh share
+   was 37% on the SurfaceView against 36–38% on the NativeActivity control,
+   median spacing stayed 33.4 ms, present stayed at a 14.3–14.4 ms median,
+   and input-to-display did not regress (104.2 vs 108.8 ms). The trace shows
+   the same long `waitForever` inside
+   `QueuePresentKHR > queueBuffer > queueBuffer` on both arms, now on the
+   SurfaceView's BLAST queue. The wait is the Vulkan producer's buffer-queue
+   backpressure, not the activity window's surface. Details in
+   [the preview README](screenroom/preview/README.md#surfaceview-host-tried-no-cadence-gain).
+   Pass 2 should therefore start from GPU timestamps on the existing Vulkan
+   path: determine whether reducing GPU work can shorten the fence wait the
+   present call absorbs.
+
+Run the following passes in order. Pass 1 changes what the GPU receives
+and may change when buffers become available. Start Pass 2 from the
+accepted Pass 1 build, or from the verified control if the caching
+candidate is rejected. Capture the handoff measurements on that build
+before choosing a scheduling or presentation change.
+
+### Constraints for both passes
+
+- Prioritize Screenroom's performance on the Xiaomi. Make structural
+  changes where the workload justifies them. Keep changes specific to
+  Screenroom and its local dependencies.
+- Keep the Linux fixture usable for routine layout, animation, and visual
+  checks where practical. Batch changes into meaningful checkpoints and
+  deploy to the TV when the result answers a device-specific question.
+- Preserve resolution, image quality, animation behavior, functionality,
+  and responsiveness. Use matched visual captures and exercise navigation,
+  rapid reversals, layout changes, and launch and return.
+- Compare optimized ARMv7 release builds on the same TV with the same
+  scene, artwork, output mode, and input sequence. Verify the signed APK
+  and installed APK hashes, the renderer and the measured surface layer.
+  Use the existing benchmark for paced Favorites, paced hero, rapid hero,
+  and idle. Compare with the verified Rust control and use Kotlin as a
+  same-device reference.
+- Judge improvements by actual presented frames, missed refreshes,
+  frame-time distributions, input-to-display latency, GPU workload,
+  and memory. Record medians and tail behavior. Repeat a comparison
+  when the gain is close to run-to-run variance. Label CPU submit and
+  present spans as host-side measurements and state any limitations in
+  GPU or latency measurement.
+
+### Pass 1 — GPU-side caching and composition
+
+Retain rendered GPU content that can be reused across frames. Start with
+populated Home during hero fades and focus transitions. Separate shelves,
+posters, and text that stay static from content that changes frequently.
+Animate opacity, position, and scale from retained textures where that
+reduces total work and preserves sampling, clipping, and compositing.
+
+Choose layer boundaries by update frequency, overlap, and texture cost.
+Use the simplest implementation that demonstrably reuses rendered pixels
+on this workload. Modify Screenroom and its local GPUI renderer where
+necessary. Keep the implementation private to the paths that use it.
+Account for the cost of cache fills, passes, copies, blending, and
+overdraw when deciding which content to retain.
+
+Invalidate cached pixels when their inputs change, including artwork
+arrival, text and progress updates, style or focus changes, scale,
+viewport, and clipping changes. Track texture bytes and bound retention.
+Release or rebuild resources on eviction, resize, and renderer or device
+recreation. Exercise warm reuse as well as cold fills and invalidation
+while navigating.
+
+At the device checkpoint, show that unchanged content reuses rendered
+pixels and quantify the net change in GPU workload, frame preparation,
+presented intervals, missed refreshes, input latency, and memory.
+Capture both cached hero switches and navigation that invalidates layers.
+Record the accepted build, cache footprint and behavior, and remaining
+frame-time costs for Pass 2. If the candidate adds memory or compositing
+cost without a useful measured gain, record the result and restore the
+control before handing off.
+
+### Pass 2 — Presentation and frame scheduling
+
+Use the Pass 1 handoff to identify where the next frame loses time. Follow
+input and frame demand through CPU preparation, swapchain acquisition,
+GPU submission, buffer readiness, presentation, and display. Examine
+buffer reuse, frames in flight, fence dependencies, VSync alignment,
+and how queued work affects D-pad delivery and input-to-display latency.
+The earlier present call measured 12.0–13.1 ms at the median. Treat that
+as historical evidence and confirm which waits remain after Pass 1.
+
+Use the existing phase trace first. Add GPU timestamps or fence and
+buffer correlation when needed to distinguish GPU execution, swapchain
+backpressure, and compositor handoff. Test a targeted change to the
+identified dependency, buffer lifetime, scheduling decision, or surface
+path. Local GPUI, Vulkan, and Android backend changes are in scope.
+If work moves across threads, verify that the underlying wait is removed
+from the frame's critical path and that buffering and input latency
+improve. Keep frame demand event-driven when idle.
+
+Accept changes that improve actual display cadence and missed refreshes
+while preserving input responsiveness, including tail latency and rapid
+reversals. Check for waiting shifted into acquisition, deeper queuing,
+or a higher submit rate with the same display cadence. If the surface
+path changes, exercise recreation, background and return, IME, and
+accessibility before making it the default.
+
+### End-to-end acceptance
+
+The target is one new frame per refresh while visual changes are active
+at 59.94 Hz, with zero unnecessary idle frames. Once base cadence is
+stable, quantify the margin for additional effects using GPU frame-time
+tails or the incremental cost of a representative effect. The working
+base-scene target is about 12 ms at p95 against the 16.68 ms refresh
+interval. Verify the effect in the same workload before claiming usable
+headroom. Record build identities, measured improvements, rejected
+experiments, and any target still open.
 
 ## Baseline findings
 
