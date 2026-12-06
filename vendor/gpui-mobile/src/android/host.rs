@@ -347,6 +347,26 @@ pub fn surface_created(window: NativeWindow, scale: f32) {
     post(Command::SurfaceCreated { window, scale });
 }
 
+/// [`surface_created`] directly from a JNI entry point that receives the Java
+/// `Surface`. Acquires the underlying `ANativeWindow` for the render thread; the
+/// reference is released when the window drops it after [`surface_destroyed`].
+///
+/// # Safety
+/// `env` must be the JNIEnv the JNI call received and `surface` a valid
+/// `android.view.Surface` local reference for that call.
+pub unsafe fn surface_from_java(env: *mut std::ffi::c_void, surface: *mut std::ffi::c_void, scale: f32) {
+    // ndk-sys binds JNI types from jni-sys 0.3; let inference pick them.
+    let window_ptr = ndk_sys::ANativeWindow_fromSurface(env.cast(), surface as *mut _);
+    if window_ptr.is_null() {
+        log::error!("gpui-main: ANativeWindow_fromSurface returned null");
+        return;
+    }
+    // SAFETY: `ANativeWindow_fromSurface` returned a non-null, acquired handle,
+    // which `NativeWindow` owns and releases on drop.
+    let window = unsafe { NativeWindow::from_ptr(std::ptr::NonNull::new_unchecked(window_ptr)) };
+    surface_created(window, scale);
+}
+
 /// Take the surface back and **block until the render thread has let go of it**.
 ///
 /// Call this from `SurfaceHolder.Callback.surfaceDestroyed` before returning to the
