@@ -52,13 +52,15 @@ mkdir -p "$(dirname "$output")"
 "${device[@]}" shell am start -W -n "$component" > "$output.startup"
 sleep 5
 # The component can own more than one layer, and the drawing layer is listed
-# either as "<name>#<id>" or as "<surface id> <name>#<id>". Pick the candidate
-# that carries the most frame history.
+# either as "<name>#<id>" or as "<surface id> <name>#<id>". A SurfaceView host
+# draws through "SurfaceView[<name>...]" layers instead of the parent window
+# layer, so match those too and let the frame history decide.
 mapfile -t candidates < <("${device[@]}" shell dumpsys SurfaceFlinger --list |
-    awk -v prefix="$package/$activity#" '
+    awk -v prefix="$package/$activity#" -v surfaceview="SurfaceView[$package/$activity" '
         index($0, prefix) == 1 { print }
         { name = $0; sub(/^[0-9a-f]+ /, "", name) }
-        index(name, prefix) == 1 { print }')
+        index(name, prefix) == 1 { print }
+        index(name, surfaceview) == 1 { print }')
 layer=
 best=0
 for candidate in "${candidates[@]}"; do
@@ -73,6 +75,7 @@ if [[ -z $layer ]]; then
     echo "Could not find the native SurfaceFlinger layer for $component" >&2
     exit 1
 fi
+echo "Sampling SurfaceFlinger layer: $layer" >&2
 if [[ $workload != favorites ]]; then
     "${device[@]}" shell 'input keyevent 19; sleep 1; input keyevent 22; sleep 1; input keyevent 21; sleep 1'
 fi

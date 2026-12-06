@@ -298,6 +298,28 @@ pub fn unicode_char_for_key_event(key_code: i32, action: i32, meta_state: i32) -
 
 // ── public accessors ──────────────────────────────────────────────────────────
 
+/// Seed the JVM for the **host-driven** entry point from a raw JNIEnv.
+///
+/// [`set_host_activity`] needs an attached `jni::Env`, but [`with_env`] can only
+/// attach once something has recorded the JavaVM. Call this first from the JNI
+/// entry point, passing the JNIEnv that call received.
+///
+/// # Safety
+/// `env` must be the JNIEnv the JNI call received, valid for that call.
+pub unsafe fn seed_host_vm(env: *mut jni::sys::JNIEnv) {
+    unsafe {
+        // `JNIEnv` is `*const JNINativeInterface_`; jni-sys 0.4 models the
+        // vtable as a union of per-JNI-version structs. `GetJavaVM` is base 1.1.
+        let get_java_vm = (**env).v1_1.GetJavaVM;
+        let mut raw: *mut jni::sys::JavaVM = std::ptr::null_mut();
+        if get_java_vm(env as *mut _, &mut raw) == 0 && !raw.is_null() {
+            HOST_VM.store(raw as *mut c_void, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            log::error!("seed_host_vm: GetJavaVM failed");
+        }
+    }
+}
+
 /// JVM for the **host-driven** entry point ([`super::host`]), which has no
 /// `AndroidApp` to read it from.
 static HOST_VM: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
