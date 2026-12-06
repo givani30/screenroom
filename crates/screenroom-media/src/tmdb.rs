@@ -78,6 +78,20 @@ pub struct Query<'a> {
     pub imdb_id: Option<&'a str>,
 }
 
+impl Query<'_> {
+    fn cache_key(&self, normalized: &str, language: &str) -> String {
+        serde_json::json!([
+            normalized,
+            self.kind,
+            self.year,
+            self.tmdb_id,
+            self.imdb_id,
+            language
+        ])
+        .to_string()
+    }
+}
+
 pub struct Details {
     pub runtime_minutes: Option<u16>,
     pub last_episode_runtime: bool,
@@ -139,15 +153,7 @@ impl Tmdb {
         allow_network: bool,
     ) -> Result<Option<Entry>, Error> {
         let normalized = normalize(query.title);
-        let key = serde_json::json!([
-            normalized,
-            query.kind,
-            query.year,
-            query.tmdb_id,
-            query.imdb_id,
-            self.language
-        ])
-        .to_string();
+        let key = query.cache_key(&normalized, &self.language);
         if let Some(record) = cache.records.get(&key).filter(|record| now < record.until) {
             return Ok(record.entry.clone());
         }
@@ -303,6 +309,14 @@ pub struct MatchCache {
 impl MatchCache {
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn cached_entry(&self, query: &Query<'_>, language: &str, now: u64) -> Option<&Entry> {
+        self.records
+            .get(&query.cache_key(&normalize(query.title), language))
+            .filter(|record| now < record.until)?
+            .entry
+            .as_ref()
     }
 }
 
@@ -664,6 +678,8 @@ mod tests {
             },
         );
         // A fresh hit is served without a request.
+        assert_eq!(cache.cached_entry(&query, "en-US", now), Some(&entry));
+        assert_eq!(cache.cached_entry(&query, "fr-FR", now), None);
         assert_eq!(
             cached(tmdb.match_entry(&query, &mut cache, now, false)).unwrap(),
             Some(entry.clone())
@@ -680,6 +696,7 @@ mod tests {
                 entry: Some(entry),
             },
         );
+        assert_eq!(cache.cached_entry(&query, "en-US", now), None);
         assert_eq!(
             cached(tmdb.match_entry(&query, &mut cache, now, false)).unwrap(),
             None

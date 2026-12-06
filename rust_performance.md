@@ -213,6 +213,26 @@ control before handing off.
 
 ### Pass 2 — Presentation and frame scheduling
 
+On the Xiaomi, GPU completion is the main dependency delaying buffer
+readiness. Rapid hero rendering takes about 19 ms per frame against a
+16.68 ms refresh budget. Paced hero and Favorites have GPU p95 times
+above 50 ms. The contribution of individual rendering layers and the
+cause of the longer tail remain unmeasured.
+
+The retained changes are fence-to-display tracing and the Continue Watching
+artwork fix. The artwork fix avoids the publisher-to-TMDB swap on warmed
+entries and reduced frames drawn in paced hero navigation. GPU p95 remained
+above 50 ms. Mailbox missed more refreshes, the FIFO worker shifted waiting
+into acquire without a repeatable cadence gain, and sprite clipping failed
+to improve all workloads consistently. The three experiments were removed.
+[Xiaomi Pass 2 captures](screenroom/preview/README.md#presentation-and-frame-scheduling-pass-2)
+
+Pass 2 is paused. When it resumes, replay a fixed scene and input sequence
+on the Xiaomi. Compare full rendering with diagnostic runs that omit one
+layer at a time: backdrop, tint, and foreground. Measure the first few
+frames after idle and the sustained frames separately. Use the result to
+choose an optimization, then verify cadence with the full visual workload.
+
 Use the Pass 1 handoff to identify where the next frame loses time. Follow
 input and frame demand through CPU preparation, swapchain acquisition,
 GPU submission, buffer readiness, presentation, and display. Examine

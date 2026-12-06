@@ -47,6 +47,7 @@ pub struct MediaArtwork {
     hero_requests: HashMap<String, Option<Request>>,
     cached: BTreeMap<Request, Cached>,
     pending: Vec<(Request, Task<()>)>,
+    selected_hero: Option<Request>,
     displayed_hero: Option<Arc<RenderImage>>,
 }
 
@@ -56,7 +57,8 @@ impl MediaArtwork {
         self.hero_requests.clear();
     }
 
-    pub fn invalidate_hero_request(&mut self, id: &str) {
+    pub fn invalidate_listing_requests(&mut self, id: &str) {
+        self.tile_requests.remove(id);
         self.hero_requests.remove(id);
     }
 
@@ -71,6 +73,16 @@ impl MediaArtwork {
 
 impl Home {
     pub fn request_artwork(&mut self, request: Request, window: &Window, cx: &mut Context<Self>) {
+        self.load_artwork_request(request, false, window, cx);
+    }
+
+    fn load_artwork_request(
+        &mut self,
+        request: Request,
+        prefetch: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.media_artwork.pending.len() >= 2
             || (!request.hero && self.media_artwork.pending.iter().any(|(key, _)| !key.hero))
             || self
@@ -124,6 +136,7 @@ impl Home {
                     {
                         let _ = window.drop_image(image);
                     }
+                    let visible = !prefetch || artwork.selected_hero.as_ref() == Some(&request);
                     artwork.cached.insert(
                         request,
                         Cached {
@@ -131,7 +144,9 @@ impl Home {
                             updated: Instant::now(),
                         },
                     );
-                    cx.notify();
+                    if visible {
+                        cx.notify();
+                    }
                 });
             });
         });
@@ -275,6 +290,19 @@ fn decode(bytes: &[u8], hero: bool) -> Option<Arc<RenderImage>> {
 }
 
 impl Home {
+    fn publisher_artwork(
+        listing: &screenroom_core::tv_listings::Listing,
+        hero: bool,
+    ) -> impl Iterator<Item = String> + '_ {
+        use screenroom_core::tv_listings::ShelfKind;
+        (hero || listing.shelf != ShelfKind::Recommended)
+            .then_some(listing.hero_artwork.as_slice())
+            .into_iter()
+            .flatten()
+            .cloned()
+            .chain(listing.artwork.clone())
+    }
+
     fn resolve_artwork_request(&self, id: &str, hero: bool) -> Option<Request> {
         if let Some(entry) = self.catalog.entry(id) {
             let url = if hero {
@@ -284,23 +312,20 @@ impl Home {
             };
             return Request::new(url, hero);
         }
-        let matched = hero.then(|| self.catalog.matched_hero(id)).flatten();
-        if let Some(listing) = self.listings.get(id) {
-            let alternatives = if hero {
-                listing.hero_artwork.as_slice()
+        let listing = self.listings.get(id)?;
+        let matched = self.catalog.matched_artwork(id).and_then(|entry| {
+            if hero {
+                entry.hero_artwork()
             } else {
-                &[]
-            };
-            return Request::new(
-                alternatives
-                    .iter()
-                    .cloned()
-                    .chain(matched)
-                    .chain(listing.artwork.clone()),
-                hero,
-            );
-        }
-        matched.and_then(|url| Request::new([url], hero))
+                entry.tile_artwork()
+            }
+        });
+        Request::new(
+            matched
+                .into_iter()
+                .chain(Self::publisher_artwork(listing, hero)),
+            hero,
+        )
     }
 
     fn artwork_request(&mut self, id: &str, hero: bool) -> Option<Request> {
@@ -354,12 +379,38 @@ impl Home {
             }));
         }
         tile_ids.sort_by_key(|(distance, _)| *distance);
+        let awaiting_match = selected
+            .as_deref()
+            .and_then(|id| self.listings.get(id))
+            .is_some_and(|listing| self.catalog.awaiting_hero_match(listing));
         let hero = selected
             .as_deref()
+            .filter(|_| !awaiting_match)
             .and_then(|id| self.artwork_request(id, true));
-        self.media_artwork
-            .pending
-            .retain(|(request, _)| !request.hero || Some(request) == hero.as_ref());
+        self.media_artwork.selected_hero = hero.clone();
+        let next_hero = hero
+            .as_ref()
+            .filter(|request| {
+                self.media_artwork
+                    .cached
+                    .get(*request)
+                    .is_some_and(|entry| entry.image.is_some())
+            })
+            .and_then(|_| {
+                let selected = selected.as_deref()?;
+                let row = self.shelves.get(row_index)?;
+                let index = row.items.iter().position(|id| id == selected)?;
+                let next = row
+                    .items
+                    .get(index + 1)
+                    .or_else(|| index.checked_sub(1).and_then(|index| row.items.get(index)))?;
+                self.catalog.matched_artwork(next)?;
+                Some(next.clone())
+            })
+            .and_then(|id| self.artwork_request(&id, true));
+        self.media_artwork.pending.retain(|(request, _)| {
+            !request.hero || Some(request) == hero.as_ref() || Some(request) == next_hero.as_ref()
+        });
         if let Some(request) = hero {
             if let Some(image) = self.media_artwork.image(&request) {
                 self.media_artwork.displayed_hero = Some(image);
@@ -369,7 +420,7 @@ impl Home {
                 }
                 self.request_artwork(request, window, cx);
             }
-        } else {
+        } else if !awaiting_match {
             self.media_artwork.displayed_hero = None;
         }
         let hero_image = self.media_artwork.displayed_hero.clone();
@@ -381,9 +432,18 @@ impl Home {
                 if image.is_none() {
                     self.request_artwork(request, window, cx);
                 }
+                let image = image.or_else(|| {
+                    self.catalog.matched_artwork(&id)?;
+                    let listing = self.listings.get(&id)?;
+                    let fallback = Request::new(Self::publisher_artwork(listing, false), false)?;
+                    self.media_artwork.image(&fallback)
+                });
                 image.map(|image| (id, image))
             })
             .collect();
+        if let Some(request) = next_hero {
+            self.load_artwork_request(request, true, window, cx);
+        }
         (hero_image, tile_images)
     }
 }

@@ -452,6 +452,7 @@ impl Home {
         }
         self.listings = listings;
         self.listing_shelves = shelves;
+        self.catalog.invalidate_artwork_matches();
         true
     }
 

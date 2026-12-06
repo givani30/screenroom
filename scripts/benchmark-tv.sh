@@ -99,14 +99,16 @@ sleep 2
 sleep 3
 "${device[@]}" shell "dumpsys SurfaceFlinger --latency '$layer'" > "$output.idle-end"
 
-python3 - "$output" "$workload" "$trace" <<'PY'
+python3 - "$output" "$workload" "$trace" "$layer" <<'PY'
 import math
 import re
 import statistics
 import sys
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 
-prefix, workload, traced = sys.argv[1:]
+prefix, workload, traced, layer = sys.argv[1:]
+layer_name = re.sub(r"^[0-9a-f]+ ", "", layer)
 
 
 def surface_timestamps(suffix):
@@ -148,13 +150,15 @@ if traced == "true":
         print(f"SurfaceFlinger median: desired to ready {ready_ms:.1f} ms, ready to display {display_ms:.1f} ms")
 
     # Every frame-phase span is a B|tid|name / E|tid pair from ATrace.
-    # SurfaceFlinger reports CLOCK_MONOTONIC while atrace reports CLOCK_BOOTTIME,
-    # so the input events (which carry their monotonic event time) give the
-    # constant offset between the two clocks.
     MARKER = re.compile(
-        r"-\s*(\d+)\s+\(\s*\d+\)\s+.*?\s(\d+\.\d+):\s*tracing_mark_write:\s*(.*)$"
+        r"-\s*(\d+)\s+\(\s*(\d+)\)\s+.*?\s(\d+\.\d+):\s*tracing_mark_write:\s*(.*)$"
     )
     EVENT_TIME = re.compile(r"eventTimeNano=(\d+)")
+    BLAST_ACQUIRED = re.compile(r"onFrameAvailable - .*\(f:\d+,a:(\d+)\)")
+    BLAST_RELEASE = re.compile(r"releaseBuffer - (.*)\(f:\d+,a:\d+\)frame=(\d+)")
+    BLAST_ACQUIRE = re.compile(r"acquireNextBufferLocked - (.*)\(f:\d+,a:\d+\)frame=(\d+)")
+    FENCE_QUEUED = re.compile(r"Trace GPU completion fence (\d+)")
+    FENCE_WAIT = re.compile(r"waiting for GPU completion (\d+)")
     phases = (
         "GPU acquire",
         "GPU scene prep",
@@ -165,11 +169,20 @@ if traced == "true":
         "GPU cache hit",
         "GPU submit",
         "GPU present",
+        "queueBuffer fence wait",
     )
     times = {name: [] for name in phases}
     times.update({"GPUI frame": [], "GPUI frame preparation": [], "GPUI render and present": []})
-    presents = []  # (GPUI frame start, GPU present end) in atrace seconds
-    deliveries = []  # (atrace seconds, monotonic event time in seconds)
+    deliveries = set()
+    acquired_counts = {}
+    acquired_frames = {}
+    releases = {}
+    queue_waits = []
+    completions = {}
+    tracked_fences = {}
+    clock_offsets = {}
+    submitted = {}
+    unsignaled_latches = 0
     counters = {
         "GPU render elapsed ns": [],
         "GPU cached batches composed": [],
@@ -180,31 +193,115 @@ if traced == "true":
         marker = MARKER.search(line)
         if not marker:
             continue
-        thread, timestamp, payload = marker.groups()
+        thread, process, timestamp, payload = marker.groups()
         timestamp = float(timestamp)
         stack = stacks.setdefault(thread, [])
         if payload.startswith("B|"):
-            stack.append((timestamp, payload.rsplit("|", 1)[-1]))
+            name = payload.split("|", 2)[-1]
+            if name.startswith("fence unsignaled ") and name.endswith(layer_name):
+                unsignaled_latches += 1
+            if (acquired := BLAST_ACQUIRED.fullmatch(name)) and any(
+                phase == "GPU present" for _, phase in stack
+            ):
+                count = int(acquired.group(1))
+                acquired_counts[count] = acquired_counts.get(count, 0) + 1
+            if acquired := BLAST_ACQUIRE.fullmatch(name):
+                if any(phase == "GPU present" for _, phase in stack):
+                    window, frame = acquired.groups()
+                    acquired_frames[process, window, int(frame)] = timestamp
+            if released := BLAST_RELEASE.fullmatch(name):
+                window, frame = released.groups()
+                releases[process, window, int(frame)] = timestamp
+            if fence := FENCE_QUEUED.fullmatch(name):
+                if thread in submitted and any(phase == "GPU present" for _, phase in stack):
+                    tracked_fences[process, int(fence.group(1))] = submitted[thread]
+            stack.append((timestamp, name))
         elif payload.startswith("C|"):
             fields = payload.split("|")
             if len(fields) == 4 and fields[2] in counters:
                 counters[fields[2]].append(int(fields[3]))
+            if len(fields) == 4 and fields[2] == "GPU BOOTTIME minus MONOTONIC ns":
+                clock_offsets.setdefault(process, []).append(int(fields[3]))
         elif payload.startswith("E") and stack:
             start, name = stack.pop()
             enclosing = stack[-1][1] if stack else None
             if name.startswith("deliverInputEvent") and (event := EVENT_TIME.search(name)):
-                deliveries.append((start, int(event.group(1)) / 1e9))
+                deliveries.add(int(event.group(1)))
             if name in times:
                 times[name].append((timestamp - start) * 1000)
+            if name == "waitForever":
+                parents = {phase for _, phase in stack}
+                if {"GPU present", "queueBuffer"} <= parents:
+                    times["queueBuffer fence wait"].append((timestamp - start) * 1000)
+                    queue_waits.append((process, timestamp - start, timestamp))
+                if enclosing and (fence := FENCE_WAIT.fullmatch(enclosing)):
+                    completions.setdefault(process, []).append((timestamp, int(fence.group(1))))
             if name == "GPUI render and present" and enclosing == "GPUI frame":
                 times["GPUI frame preparation"].append((start - stack[-1][0]) * 1000)
-            if name == "GPU present" and stack and stack[0][1] == "GPUI frame":
-                presents.append((stack[0][0], timestamp))
+            if name == "GPU submit":
+                submitted.pop(thread, None)
+                if stack and stack[0][1] == "GPUI frame":
+                    submitted[thread] = (stack[0][0], start)
+            if name == "GPU present":
+                submitted.pop(thread, None)
     for name in ("GPUI frame", "GPUI frame preparation", "GPUI render and present", *phases):
         samples = sorted(times[name])
         if samples:
             p90 = samples[math.ceil(0.9 * len(samples)) - 1]
             print(f"{name}: {len(samples)} calls, median {statistics.median(samples):.1f} ms, p90 {p90:.1f} ms")
+    if acquired_counts:
+        counts = ", ".join(f"{buffers} acquired × {count} frames"
+                           for buffers, count in sorted(acquired_counts.items()))
+        print(f"BLAST acquired at enqueue: {counts}")
+    if queue_waits and completions:
+        # Both threads can wake on the same fence in either order. These
+        # matches indicate timing proximity; ATrace does not expose a fence ID.
+        waits = [(process, end) for process, duration, end in queue_waits if duration >= 0.001]
+        matched = 0
+        for process, end in waits:
+            signals = completions.get(process, [])
+            index = bisect_right(signals, (end - 0.001, math.inf))
+            if index < len(signals) and signals[index][0] <= end + 0.001:
+                matched += 1
+        print(f"Queue waits ≥1 ms ending within 1 ms of GPU completion: {matched}/{len(waits)}")
+    lifetimes = sorted((released_at - acquired_frames[key]) * 1000
+                       for key, released_at in releases.items() if key in acquired_frames)
+    if lifetimes:
+        p90 = lifetimes[math.ceil(0.9 * len(lifetimes)) - 1]
+        print(f"BLAST acquire to release: {len(lifetimes)} matched frame IDs, "
+              f"median {statistics.median(lifetimes):.1f} ms, p90 {p90:.1f} ms")
+    print(f"SurfaceFlinger latch attempts with unsignaled fence: {unsignaled_latches}")
+
+    # The GPU monitor wakes shortly after the producer fence signals. Match
+    # only unique near-coincident ready timestamps after aligning the clocks.
+    ready_rows = sorted((ready, presented) for _, presented, ready in stages)
+    candidates = {}
+    for process, offsets in clock_offsets.items():
+        if max(offsets) - min(offsets) > 100_000:
+            continue
+        offset = round(statistics.median(offsets))
+        for completion, fence in completions.get(process, []):
+            frame = tracked_fences.get((process, fence))
+            if frame is None:
+                continue
+            signal = round(completion * 1e9) - offset
+            left = bisect_left(ready_rows, (signal - 500_000, 0))
+            right = bisect_right(ready_rows, (signal + 500_000, math.inf))
+            if right == left + 1:
+                callback, submit = frame
+                ready, presented = ready_rows[left]
+                candidates.setdefault(left, []).append((
+                    (ready + offset - submit * 1e9) / 1e6,
+                    (presented + offset - callback * 1e9) / 1e6,
+                ))
+    matched_frames = [matches[0] for matches in candidates.values() if len(matches) == 1]
+    if matched_frames:
+        print(f"Fence matches to displayed frames: {len(matched_frames)}/{len(ready_rows)}")
+        for label, samples in zip(("GPU submit start to buffer ready", "GPUI callback to display"),
+                                  zip(*matched_frames)):
+            samples = sorted(samples)
+            p90 = samples[math.ceil(0.9 * len(samples)) - 1]
+            print(f"{label}: median {statistics.median(samples):.1f} ms, p90 {p90:.1f} ms")
 
     gpu_times = sorted(value / 1e6 for value in counters["GPU render elapsed ns"])
     if gpu_times:
@@ -215,39 +312,15 @@ if traced == "true":
     if fills := counters["GPU cached composite pixels"]:
         print(f"Cache fill bounds: median {statistics.median(fills):g} pixels")
 
-    # atrace stamps CLOCK_BOOTTIME while SurfaceFlinger reports CLOCK_MONOTONIC.
-    # Match the queued buffers to the presented frames in order and use the
-    # fastest handoff as the clock offset, so the handoff and end-to-end rows
-    # are relative to that frame.
-    working = [row for row in stages if row[2] < 2**63 - 2]
-    if presents and working:
-        presents.sort()
-        rows = sorted(working, key=lambda row: row[2])
-        count = min(len(presents), len(rows))
-        presents, rows = presents[-count:], rows[-count:]
-        handoffs = [row[2] / 1e9 - present for (_, present), row in zip(presents, rows)]
-        shift = min(handoffs)
-        handoff = sorted((value - shift) * 1000 for value in handoffs)
-        display = sorted((row[1] - row[2]) / 1e6 for row in rows)
-        callback = sorted((row[1] / 1e9 - (start + shift)) * 1000
-                          for (start, _), row in zip(presents, rows))
-        for label, samples in (("present call to buffer ready", handoff),
-                               ("buffer ready to display", display),
-                               ("frame callback to display", callback)):
-            p90 = samples[math.ceil(0.9 * len(samples)) - 1]
-            print(f"{label}: {len(samples)} frames, median {statistics.median(samples):.1f} ms, p90 {p90:.1f} ms")
-
     # Input-to-display estimate: the first frame whose desired presentation
     # time follows the key, minus the key's own monotonic event time.
-    presses = []
-    for stamp, event in sorted(deliveries):
-        if not presses or stamp - presses[-1][0] > 0.1:
-            presses.append((stamp, event))
+    # Each synthetic key's down and up events share the same event time,
+    # which the set above deduplicates.
     latencies = []
-    for _, event in presses:
-        after = [row for row in working if row[0] / 1e9 > event]
+    for event in sorted(deliveries):
+        after = [row for row in stages if row[0] > event]
         if after:
-            latencies.append((after[0][1] / 1e9 - event) * 1000)
+            latencies.append((after[0][1] - event) / 1e6)
     if latencies:
         latencies.sort()
         p90 = latencies[math.ceil(0.9 * len(latencies)) - 1]
