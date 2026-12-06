@@ -9,6 +9,44 @@ use gpui::{
 
 const FADE_DURATION: Duration = Duration::from_millis(230);
 
+/// One layer can be omitted for paired Home profiling on the TV.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum OmitLayer {
+    None,
+    Backdrop,
+    Tint,
+    Foreground,
+}
+
+pub(crate) fn omitted_layer() -> OmitLayer {
+    #[cfg(target_os = "android")]
+    {
+        static MODE: std::sync::OnceLock<OmitLayer> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| {
+            unsafe extern "C" {
+                fn __system_property_get(
+                    name: *const std::ffi::c_char,
+                    value: *mut std::ffi::c_char,
+                ) -> i32;
+            }
+            let mut value = [0u8; 92]; // Android PROP_VALUE_MAX, including NUL.
+            let len = unsafe {
+                __system_property_get(c"debug.screenroom.omit".as_ptr(), value.as_mut_ptr().cast())
+            };
+            match &value[..len as usize] {
+                b"backdrop" => OmitLayer::Backdrop,
+                b"tint" => OmitLayer::Tint,
+                b"foreground" => OmitLayer::Foreground,
+                _ => OmitLayer::None,
+            }
+        })
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        OmitLayer::None
+    }
+}
+
 pub(crate) struct HeroBackdrop {
     fallback: ImageSource,
     target: Option<ImageSource>,
@@ -73,15 +111,20 @@ impl Render for HeroBackdrop {
             .w(self.size.width)
             .h(self.size.height)
             .overflow_hidden()
-            .when_some(base, |backdrop, image| backdrop.child(layer(image, 1.0)))
-            .when_some(self.target.clone(), |backdrop, image| {
-                backdrop.child(layer(image, opacity))
+            .when(omitted_layer() != OmitLayer::Backdrop, |backdrop| {
+                backdrop
+                    .when_some(base, |backdrop, image| backdrop.child(layer(image, 1.0)))
+                    .when_some(self.target.clone(), |backdrop, image| {
+                        backdrop.child(layer(image, opacity))
+                    })
             })
-            .child(div().absolute().inset_0().bg(linear_gradient(
-                180.0,
-                linear_color_stop(rgba(tint), 0.0),
-                linear_color_stop(rgb(0x0a0d13), 1.0),
-            )))
+            .when(omitted_layer() != OmitLayer::Tint, |backdrop| {
+                backdrop.child(div().absolute().inset_0().bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(rgba(tint), 0.0),
+                    linear_color_stop(rgb(0x0a0d13), 1.0),
+                )))
+            })
     }
 }
 

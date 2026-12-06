@@ -1449,6 +1449,7 @@ impl Render for Home {
             // Hero transitions keep enough foreground pixels stable to pay
             // for composition. The Earth backdrop uses the direct draw path.
             gpui_wgpu::set_screenroom_hero_visible(hero.is_some());
+            gpui_wgpu::set_screenroom_home(self.navigation.route() == &Route::Home);
             hero.map(ImageSource::Render)
         };
         #[cfg(target_os = "linux")]
@@ -1538,6 +1539,7 @@ impl Render for Home {
                         .relative()
                         .flex_none()
                         .h(hero_height)
+                        .when(hero::omitted_layer() == hero::OmitLayer::Foreground, |header| header.invisible())
                         .px(rems(2.25))
                         .pt(rems(0.75))
                         .pb(rems(if hero_height_rem < 9.375 { 0.5 } else { 1.1875 }))
@@ -1628,6 +1630,7 @@ impl Render for Home {
                 .child(
                     div()
                         .id("home-shelves")
+                        .when(hero::omitted_layer() == hero::OmitLayer::Foreground, |shelves| shelves.invisible())
                         .relative()
                         .flex_1()
                         .min_h_0()
