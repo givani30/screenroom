@@ -229,6 +229,10 @@ pub fn catalog_options() -> Result<String, String> {
     read_string(jni_str!("catalogOptions"))
 }
 
+pub fn read_trending() -> Option<String> {
+    read_string(jni_str!("readTrending")).ok()
+}
+
 pub fn save_trending(payload: &str) {
     send_string(jni_str!("saveTrending"), payload);
 }

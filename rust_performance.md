@@ -1,9 +1,8 @@
 # Performance pass plan (Rust launcher)
 
-Status: planning document, no code changed yet. Consolidates the static analysis
-of commit `e129922` with external review feedback. The goal is a single
-dedicated optimization sprint on the Xiaomi MiTV AFMU0 (Mali-G310, ARMv7)
-before further feature work.
+The findings below describe the baseline at `e129922`. The performance pass
+covers the Xiaomi MiTV AFMU0 (Mali-G310, ARMv7). See the preview README for
+measured results and open acceptance targets.
 
 ## Context
 
@@ -33,7 +32,76 @@ integration (~900 lines gone).
 | D-pad responsiveness | At least equal to Kotlin |
 | Memory consumption | Below Kotlin baseline |
 
-## Findings
+## Implementation
+
+- Home uses indexed catalog and app lookups, cached drawer search strings and
+  artwork requests, and a shared horizontal viewport window for cards and tile
+  requests. Lightweight placeholders preserve the scroll handle's item indices.
+- Shelf cards keep a fixed size. Only the focused and most recently exited
+  cards run a focus spring, which animates the focus ring and illumination.
+  Boundary repeats and settled scrolls skip animation work.
+- The hero retains the last image while a replacement is pending. A settled
+  scene draws one artwork layer. App and toolbar focus, or a failed replacement,
+  use Earth. A hero slot is reserved independently of tile prefetch, and
+  changing focus cancels stale hero work.
+- The drawer uses the warm inventory. Package events refresh apps and artwork.
+  TV listings use a scoped projection and keep the provider compatibility
+  fallback. Equivalent listing snapshots skip shelf rebuilding.
+- TMDB refreshes at startup and foreground return. TV and movies publish
+  independently, and Sources reports refresh failures. Requests share a
+  transport and keep the parsed match cache in memory.
+- Disk trimming runs when the artwork cache reaches its file or byte budget.
+  The clock updates at minute boundaries in a dedicated view.
+- The renderer allocates path targets only for scenes using paths, keeps
+  unchanged uniforms on the GPU, and moves gradient coordinate calculations
+  and common rectangular sprite setup to the vertex stage.
+
+## Results on the Xiaomi
+
+The Vulkan renderer changes produced the clearest measured gain. In paced
+Favorites profiling, median time inside `QueuePresentKHR` fell from 62.7 ms
+before the shader changes to 23.7 ms after moving gradient coordinates to the
+vertex stage. It reached 13.8 ms in a later run after the image and opacity
+fast paths and the attachment clear for opaque backdrops. This measures the
+presentation call. Displayed frame intervals in the ten-key run still had a
+33 ms median, compared with 66–86 ms for most frames on the installed Rust
+baseline and around 16 ms for most Kotlin frames.
+
+- Both launchers produced zero frames in the five-second idle sample.
+- The eight-key Favorites test estimated median input-to-display latency at
+  63.4 ms for Rust and 58.0 ms for Kotlin. The slowest presses were 125.3 ms
+  and 68.9 ms, respectively. A shallower swapchain raised the Rust median to
+  92.0 ms, so the original queue depth was restored.
+- PSS varied with the workload. Rust used 117 MiB versus Kotlin's 130 MiB
+  after the ten-key run, and 148 MiB versus 102 MiB in paced Favorites
+  navigation. Memory parity remains open.
+- The packaged ARMv7 native library shrank from 21.68 MB to 19.31 MB after
+  release profile tuning and the later shader changes. Startup samples varied
+  too much to establish a speedup.
+- The TV build loaded both Trending shelves automatically. Horizontal
+  scrolling, media hero and details, Earth fallback, and the app drawer were
+  exercised. The Linux fixture and workspace tests passed.
+
+The [preview device notes](screenroom/preview/README.md#launcher-performance-pass)
+record the workload, build hashes, and measurement limits.
+
+## Remaining work
+
+1. Package and test the shorter focus spring on the TV. The candidate passed
+   the Linux fixture check and compiled for ARMv7. Packaging stopped before
+   deployment. Compare the number of frames emitted after a single keypress
+   and check that rapid reversals keep the focus treatment legible.
+2. Repeat the same paced and rapid D-pad sequences on both launchers. Capture
+   input-to-display tail latency and sustained presentation intervals. The
+   16.67 ms frame target and Kotlin responsiveness parity remain open.
+3. Compare PSS after repeated navigation and launch/return with matching
+   populated shelves. Repeat cold starts to separate startup variance from
+   release profile effects.
+4. Verify a failed hero replacement on the TV alongside cached transitions
+   and app/toolbar fallback. Check that the retained image clears to Earth
+   once the replacement fails.
+
+## Baseline findings
 
 Ordered by expected impact on the device. All references are to the tree at
 `e129922`.
@@ -208,19 +276,3 @@ the current baseline and compare it with optimized Kotlin on the same TV.
   loads.
 - 200 ms debounce + abort-on-supersede in `match_focused_media` prevents
   request storms during fast focus movement.
-
-## Suggested attack order
-
-1. **1c, 1f, 2** — index catalog entries, skip zero-distance scroll work, and
-   settle the hero to one artwork layer.
-2. **1a/1b** — springs only for focused and exiting cards, visual scaling,
-   and horizontal windowing of the shelf element tree.
-3. **1d/1e and artwork priority** — gate Home artwork by route, prioritize
-   the active hero, cache artwork requests, and index drawer search.
-4. **3** — reduce snapshot churn, reuse the client and match cache, and
-   throttle cache trimming.
-5. Profile on the TV (frame times, overdraw, idle frames) against the targets
-   table before deciding whether renderer or backend work is warranted.
-
-Record measurements, device observations, and remaining gaps in
-`screenroom/preview/README.md` as items land.

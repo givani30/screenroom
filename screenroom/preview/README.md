@@ -30,7 +30,7 @@ cargo ndk -t armeabi-v7a -P 29 -o screenroom/preview/build/rust/releaseJniLibs \
 (cd screenroom && ./gradlew :preview:assembleRelease)
 ```
 
-The unsigned APK is `screenroom/preview/build/outputs/apk/release/preview-release-unsigned.apk`. Sign it with the key appropriate for the intended installation, then verify the signed APK with the Android SDK build tools. Both commands use the same APK build regardless of how its TMDB access token is configured on the TV.
+The unsigned APK is `screenroom/preview/build/outputs/apk/release/preview-release-unsigned.apk`. Sign it with the key appropriate for the intended installation, then verify the signed APK with the Android SDK build tools. See the media preview section for the personal build option.
 
 ```sh
 apksigner sign --ks /path/to/screenroom.keystore --out screenroom-release.apk \
@@ -58,19 +58,75 @@ The visual polish APK has SHA-256 `83a42996126d989770092ac7d571b72e1edd56c0f4c67
 
 The Android host attaches AccessKit's Android adapter 0.7.5 to the NativeActivity content view. The Home toolbar and shelves, app drawer, Settings, app options, catalog details, and media setup expose labelled controls. Activation uses the same launcher actions as the remote. TalkBack traversal, launch and return, and focus across modal dismissal still need device acceptance. [AccessKit Android adapter](https://docs.rs/accesskit_android/0.7.5/accesskit_android/)
 
+## Launcher performance pass
+
+Measured on the Xiaomi MiTV AFMU0, firmware `V816.0.11.0.UZFAABX`, with the
+separate ARMv7 Rust release on Mali-G310 Vulkan at 1920 × 1080. The installed
+Kotlin reference used its existing optimized APK. Each SurfaceFlinger sample
+used a process restart, three seconds to settle, and the same ten D-pad events
+(Right ×3, Left ×3, Down ×2, Up ×2), followed by five seconds of idle sampling.
+
+| Build | APK SHA-256 | PSS after input | Main layer presentation interval |
+| --- | --- | ---: | --- |
+| Installed Rust baseline | `39d2403f0d3aa5a190310632c67a1f970fcfd10a725055fb7a9740ffbff796d0` | 247 MiB | 43 samples, 42 at 66–86 ms |
+| Kotlin reference | `1043c532c8db2095f2d513249681c490277a07f77f130ff4083bd88bfe40152a` | 130 MiB | 25 samples, 20 at 16 ms |
+| Rust after Home and renderer resource changes | `106617fc73f7f46967b9569341b443b2d1de5ffafbab062ba6ca7bd7a85d855f` | 170 MiB | 25 samples, all at 86 ms or longer |
+| Rust after the first shader pass | `2a47388bed84bace9175c2d6f2bbdce0d2c07fd5fa885be2409b42bdae755089` | 197 MiB | 36 samples, 17 at 33 ms and 16 at 50–66 ms |
+| Rust with cheaper image and opacity-only gradient shaders and ThinLTO | `b256b6eee2186e660c0790eb6c15a3deebe94ab18b81d1ff580cba9b572c8989` | 159 MiB | 37 samples, median 33 ms |
+| Rust using attachment clear for opaque backdrops | `19d180a148ea54bc6af8f4e96faf8c24939380936b239f0ebed577a105ba1470` | 117 MiB | 36 samples, median 33 ms |
+
+In a separate trace with 12 alternating Right and Left presses, median native
+`QueuePresentKHR` time fell from 62.7 ms (53 calls) to 23.7 ms (62 calls) after
+the first shader pass and to 21.8 ms (59 calls) with the image and opacity
+changes. Median acquire and submit calls stayed near 0.1 ms. The median time
+from key delivery to the first subsequent return from `QueuePresentKHR` fell
+from 68.2 ms to 27.3 ms across 12 keys per build. Presentation intervals
+include time between inputs. Each sampled launcher produced zero frames in its
+five-second idle window. In the attachment-clear build, median time in
+`QueuePresentKHR` was 13.8 ms across 189 calls in a separate paced Favorites
+run. The first matching SurfaceFlinger presentation after each of eight keys
+had a median of 63.4 ms on Rust and 58.0 ms on Kotlin. This associates keys
+with the first buffer whose desired presentation timestamp follows the key,
+so it estimates display latency. The same run used 148 MiB PSS on Rust and
+102 MiB on Kotlin. The focused run and the ten-key sample give different
+memory results, and consistently lower memory and 60 Hz frame pacing remain
+unverified. Asking Android for a shallower swapchain raised the
+median estimated input-to-display time to 92.0 ms in the same eight-key
+scenario. The release keeps the original queue depth.
+
+The packaged ARMv7 native library went from 21.68 MB with the default Cargo
+release profile to 19.31 MB after ThinLTO, one codegen unit, and symbol
+stripping, including the later shader changes. The single process launch
+samples varied considerably, from 230 to 1199 ms across intermediate builds.
+They do not establish a startup speedup.
+
+The Linux fixture rendered Home and responded to rightward focus movement,
+opening the drawer from the toolbar, and Escape to return. The shared storage,
+WebGL, and subpixel shaders passed Naga validation. On the TV, a cold app
+process automatically populated both Trending shelves. Ten Right presses
+scrolled Trending TV past its initial viewport to One Piece. Its hero and
+detail artwork loaded, the detail screen offered the Stremio action and showed
+TMDB attribution, and returning through the toolbar showed Earth and the app
+drawer.
+
 ## Media preview
 
-Grant TV listings access from the preview's Apps row to load Watch Next, Stremio previews, and SmartTube recommendations from installed publishers. Open Jellyfin from the same row, enter an HTTPS server address, and authorize the displayed Quick Connect code from a signed-in Jellyfin client. The preview stores its own credentials in Android Keystore-backed preferences.
+Open **Settings → Sources → Allow TV listings** to load Android Watch Next, Stremio previews, and SmartTube recommendations from installed publishers. Jellyfin account setup happens in the Jellyfin app. The Rust launcher uses eligible Jellyfin entries published to Android Watch Next. Live publication and deep links still need verification on the installed Jellyfin version.
 
-To enable TMDB in a local debug build, supply `SCREENROOM_PREVIEW_TMDB_TOKEN` to Gradle. The token is embedded in that debug APK. Keep token-bearing APKs local. Release builds omit the token. The preview saves trending results for cached startup and displays TMDB attribution in details.
+The separate optimized personal preview can embed the owner's TMDB token. Supply the reference checkout's token file to Gradle:
+
+```sh
+(cd screenroom && ./gradlew --offline -PscreenroomGraphicsBackend=auto \
+    -PscreenroomPersonalTmdbTokenFile="$HOME/Code/android-tv/.env" :preview:assembleRelease)
+```
+
+The file can contain `TMDB_ACCESS_TOKEN` or the legacy `TVDB_LOCAL_ACCESS_TOKEN` entry. Ordinary release and same-package upgrade builds omit the embedded token. The separate debug preview accepts `SCREENROOM_PREVIEW_TMDB_TOKEN`. Keep token-bearing APKs local. A saved token under **Settings → Sources** overrides the APK token. Removing the saved token restores the build-time fallback.
+
+The preview refreshes TMDB on startup and foreground return. With a working token and enabled rows, Trending Movies and Trending TV appear as each request finishes. **Settings → Sources → Refresh media** retries manually and reports failures. SmartTube Recommended uses TV listings. TMDB details display artwork attribution.
 
 Settings controls the clock format, UI scale, ambient glow, shelf order and visibility, and Android Home setup. The preview uses the Kotlin launcher's preference keys and value formats for those controls.
 
-TV listings keep the last successful snapshot across a provider error and clear it when permission is denied. Jellyfin shows cached resume items for the connected account while refreshing. Disconnecting clears the saved resume data. Media artwork uses a bounded on-disk cache and two background workers, with the local backdrop available when an image is unavailable.
-
-Provider fixtures cover listing classification and order, Jellyfin resume parsing, TMDB title disambiguation, and digital offer detection. Live listings, pairing, playback, and Stremio handoff still need acceptance on the TV.
-
-Optional provider setup lives under Settings → Sources. Future polish can clarify when to grant TV listings permission and label the TMDB token as optional. Jellyfin titles published to Android Watch Next can appear with TV listings permission and no Screenroom pairing. Quick Connect is only needed for direct server resume. Verify what the installed Jellyfin Android TV version publishes before changing the setup flow.
+TV listings keep the last successful snapshot across a provider error and clear it when permission is denied. Media artwork uses a bounded on-disk cache and two request slots. Provider fixtures cover listing classification and order, TMDB title disambiguation, and digital offer detection. Live listings, playback and return, and Stremio handoff still need acceptance on the latest preview.
 
 ## Linux and core development
 
@@ -79,6 +135,6 @@ cargo run --locked -p screenroom-ui
 cargo test --locked -p screenroom-core -p screenroom-media
 ```
 
-`cargo run -p screenroom-ui` renders the shared Home from local fixtures (favorites, app drawer, settings, media rows with TV listings and Jellyfin progress) without Android services or network access, so navigation and layout changes can be checked on the desktop. `cargo test --locked --workspace` covers randomized navigation invariants, drawer search resolution, listing classification and ordering, Jellyfin resume parsing, and TMDB title disambiguation. Instrument Serif is loaded from the Kotlin app's resources. The four Manrope faces in `crates/screenroom-ui/assets` are static instances of its original Manrope variable font, generated with FontTools `varLib.instancer --static --update-name-table --no-recalc-timestamp` at weights 400, 500, 600, and 700. GPUI selects the correct weight using the metadata of each face. The existing Manrope license is included in the preview.
+`cargo run -p screenroom-ui` renders the shared Home from local fixtures (favorites, app drawer, settings, media rows with TV listings and a simulated Jellyfin Watch Next item) without Android services or network access, so navigation and layout changes can be checked on the desktop. `cargo test --locked --workspace` covers randomized navigation invariants, drawer search resolution, listing classification and ordering, and TMDB title disambiguation. Instrument Serif is loaded from the Kotlin app's resources. The four Manrope faces in `crates/screenroom-ui/assets` are static instances of its original Manrope variable font, generated with FontTools `varLib.instancer --static --update-name-table --no-recalc-timestamp` at weights 400, 500, 600, and 700. GPUI selects the correct weight using the metadata of each face. The existing Manrope license is included in the preview.
 
 The preview pins GPUI and its renderer at 0.3.12 and GPUI Mobile at Git revision `5f6afdb570ac2d14f239c8b1e81e483392e9afdd`. The renderer and GPUI Mobile snapshot carry local Android patches for backend selection and accessibility. The Java IME host comes from the same GPUI Mobile revision and is included under Apache 2.0.

@@ -15,6 +15,7 @@ pub enum CatalogKind {
     Tv,
 }
 
+#[derive(PartialEq)]
 pub struct Listing {
     pub id: String,
     pub package: String,

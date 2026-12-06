@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, HashSet},
+    sync::Mutex,
     time::Duration,
 };
 
@@ -96,8 +97,17 @@ impl Tmdb {
         if token.trim().is_empty() {
             return Ok(None);
         }
+        // The authorization header is set on each request. The transport can
+        // reuse its connections across token and language changes.
+        static HTTP: Mutex<Option<Client>> = Mutex::new(None);
+        let mut http = HTTP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if http.is_none() {
+            *http = Some(client(Duration::from_millis(2500))?);
+        }
         Ok(Some(Self {
-            http: client(Duration::from_millis(2500))?,
+            http: http.as_ref().expect("initialized above").clone(),
             base: Url::parse("https://api.themoviedb.org/3").expect("fixed TMDB URL"),
             token: token.trim().to_owned(),
             language: language.into(),
@@ -181,6 +191,7 @@ impl Tmdb {
             matching_titles(results.results, query.kind, query.year, &normalized)
         };
         let entry = unique_entry(candidates);
+        cache.revision += 1;
         cache.records.retain(|_, record| record.until > now);
         let ttl = if entry.is_some() { MATCH_TTL } else { MISS_TTL };
         cache.records.insert(
@@ -285,6 +296,14 @@ impl Tmdb {
 #[derive(Default, Deserialize, Serialize)]
 pub struct MatchCache {
     records: BTreeMap<String, MatchRecord>,
+    #[serde(skip)]
+    revision: u64,
+}
+
+impl MatchCache {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
 }
 
 #[derive(Deserialize, Serialize)]

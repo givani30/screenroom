@@ -1,21 +1,31 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{collections::HashMap, sync::LazyLock};
 
 use gpui::{
     Context, ImageSource, ObjectFit, ScrollHandle, Task, Window, div, img, linear_color_stop,
     linear_gradient, prelude::*, px, rems, rgb, rgba,
 };
 use screenroom_core::navigation::{Route, Shelf};
-use screenroom_media::tmdb::{Details, Entry, Kind, Tmdb, TrendingCache};
+use screenroom_media::tmdb::{Details, Entry, Kind, MatchCache, Tmdb, TrendingCache};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{Home, MEDIA_RUNTIME, android, artwork::Request};
+
+static MATCH_CACHE: LazyLock<Mutex<Option<MatchCache>>> = LazyLock::new(|| Mutex::new(None));
+
+pub fn save_tmdb_token(token: &str) -> Result<(), String> {
+    let mut cache = MATCH_CACHE.blocking_lock();
+    android::save_tmdb_token(token)?;
+    *cache = None;
+    Ok(())
+}
 
 #[derive(Deserialize)]
 struct Options {
     token: String,
     language: String,
-    trending: Option<String>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -28,10 +38,12 @@ struct SavedTrending {
 
 #[derive(Default)]
 pub struct Catalog {
+    index: HashMap<String, (bool, usize)>,
     movies: Vec<Entry>,
     shows: Vec<Entry>,
     refreshed: Option<Instant>,
     refresh: Option<Task<()>>,
+    pub refresh_message: Option<&'static str>,
     details_task: Option<Task<()>>,
     details: Option<Details>,
     details_entry: Option<Entry>,
@@ -76,10 +88,21 @@ impl Catalog {
     }
 
     pub fn entry(&self, id: &str) -> Option<&Entry> {
-        self.movies
-            .iter()
-            .chain(&self.shows)
-            .find(|entry| entry_id(entry) == id)
+        let &(movie, index) = self.index.get(id)?;
+        if movie {
+            self.movies.get(index)
+        } else {
+            self.shows.get(index)
+        }
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index.clear();
+        for (movie, entries) in [(true, &self.movies), (false, &self.shows)] {
+            for (index, entry) in entries.iter().enumerate() {
+                self.index.entry(entry_id(entry)).or_insert((movie, index));
+            }
+        }
     }
 
     pub fn close(&mut self) {
@@ -327,7 +350,8 @@ impl Home {
     }
 
     pub fn refresh_catalog(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.catalog.refresh.is_some()
+        if self.token_panel.is_updating()
+            || self.catalog.refresh.is_some()
             || self
                 .catalog
                 .refreshed
@@ -336,79 +360,118 @@ impl Home {
             return;
         }
         let Ok(runtime) = &*MEDIA_RUNTIME else { return };
-        let (cached_tx, cached_rx) = async_channel::bounded(1);
+        enum Update {
+            Cached(Vec<Entry>, Vec<Entry>),
+            Live(Kind, Vec<Entry>),
+        }
+        let (updates, receiver) = async_channel::unbounded();
         let request = AbortOnDropHandle::new(runtime.spawn(async move {
-            let options = tokio::task::spawn_blocking(|| {
-                serde_json::from_str::<Options>(&android::catalog_options().ok()?).ok()
+            let (options, saved) = tokio::task::spawn_blocking(|| {
+                let options =
+                    serde_json::from_str::<Options>(&android::catalog_options().ok()?).ok()?;
+                let saved = android::read_trending()
+                    .and_then(|value| serde_json::from_str::<SavedTrending>(&value).ok())
+                    .unwrap_or_default();
+                Some((options, saved))
             })
             .await
-            .ok()??;
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-            let saved = options
-                .trending
-                .as_deref()
-                .and_then(|value| serde_json::from_str::<SavedTrending>(value).ok())
-                .unwrap_or_default();
+            .ok()
+            .flatten()
+            .ok_or("Could not read TMDB settings")?;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "Could not read the system clock")?
+                .as_secs();
             let mut cache = saved.movies;
             let cached_movies = cache.cached_movies(&options.language, now);
-            let cached_shows = if saved.language == options.language
+            let fresh_shows = saved.language == options.language
                 && now
                     .checked_sub(saved.shows_at)
-                    .is_some_and(|age| age < 7 * 86400)
-            {
-                saved.shows
-            } else {
-                Vec::new()
+                    .is_some_and(|age| age < 7 * 86400);
+            let cached_shows = if fresh_shows { saved.shows } else { Vec::new() };
+            let _ = updates.try_send(Update::Cached(cached_movies, cached_shows.clone()));
+            let Some(client) = Tmdb::new(&options.token, &options.language)
+                .map_err(|_| "Could not initialize TMDB")?
+            else {
+                return Err("Add a TMDB access token to load trending titles");
             };
-            let _ = cached_tx.try_send((cached_movies.clone(), cached_shows.clone()));
-            drop(cached_tx);
-            let client = Tmdb::new(&options.token, &options.language).ok()??;
             let mut shows_cache = TrendingCache::default();
             let (movies, shows) = futures_util::future::join(
-                client.trending(Kind::Movie, &mut cache, now, false),
-                client.trending(Kind::Tv, &mut shows_cache, now, false),
+                async {
+                    let result = client.trending(Kind::Movie, &mut cache, now, false).await;
+                    if let Ok(entries) = result.as_ref() {
+                        let _ = updates.try_send(Update::Live(Kind::Movie, entries.clone()));
+                    }
+                    result
+                },
+                async {
+                    let result = client
+                        .trending(Kind::Tv, &mut shows_cache, now, false)
+                        .await;
+                    if let Ok(entries) = result.as_ref() {
+                        let _ = updates.try_send(Update::Live(Kind::Tv, entries.clone()));
+                    }
+                    result
+                },
             )
             .await;
-            if movies.is_ok() || shows.is_ok() {
-                let snapshot = SavedTrending {
-                    movies: cache,
-                    language: options.language,
-                    shows_at: if shows.is_ok() { now } else { saved.shows_at },
-                    shows: shows.as_ref().unwrap_or(&cached_shows).clone(),
-                };
-                if let Ok(payload) = serde_json::to_string(&snapshot) {
-                    let _ =
-                        tokio::task::spawn_blocking(move || android::save_trending(&payload)).await;
-                }
+            if movies.is_err() && shows.is_err() {
+                return Err("Could not refresh TMDB trending titles");
             }
-            Some((movies.ok(), shows.ok()))
+            let message = match (&movies, &shows) {
+                (Err(_), Ok(_)) => Some("Could not refresh Trending Movies"),
+                (Ok(_), Err(_)) => Some("Could not refresh Trending TV"),
+                _ => None,
+            };
+            let snapshot = SavedTrending {
+                movies: cache,
+                language: options.language,
+                shows_at: if shows.is_ok() {
+                    now
+                } else if fresh_shows {
+                    saved.shows_at
+                } else {
+                    0
+                },
+                shows: shows.unwrap_or(cached_shows),
+            };
+            if let Ok(payload) = serde_json::to_string(&snapshot) {
+                let _ = tokio::task::spawn_blocking(move || android::save_trending(&payload)).await;
+            }
+            Ok(message)
         }));
+        self.catalog.refresh_message = Some("Refreshing TMDB");
         self.catalog.refresh = Some(cx.spawn_in(window, async move |home, cx| {
-            if let Ok((movies, shows)) = cached_rx.recv().await {
+            while let Ok(update) = receiver.recv().await {
                 let _ = home.update(cx, |home, cx| {
-                    if home.catalog.movies.is_empty() {
-                        home.catalog.movies = movies;
+                    let catalog = &mut home.catalog;
+                    match update {
+                        Update::Cached(movies, shows) => {
+                            if catalog.movies.is_empty() {
+                                catalog.movies = movies;
+                            }
+                            if catalog.shows.is_empty() {
+                                catalog.shows = shows;
+                            }
+                        }
+                        Update::Live(Kind::Movie, movies) => catalog.movies = movies,
+                        Update::Live(Kind::Tv, shows) => catalog.shows = shows,
                     }
-                    if home.catalog.shows.is_empty() {
-                        home.catalog.shows = shows;
-                    }
+                    catalog.rebuild_index();
                     home.sync_shelves();
                     cx.notify();
                 });
             }
-            let outcome = request.await.ok().flatten();
+            let outcome = request.await.unwrap_or(Err("TMDB refresh interrupted"));
             let _ = home.update(cx, |home, cx| {
                 home.catalog.refresh = None;
-                home.catalog.refreshed = Some(Instant::now());
-                if let Some((movies, shows)) = outcome {
-                    if let Some(movies) = movies {
-                        home.catalog.movies = movies;
+                home.catalog.refresh_message = match outcome {
+                    Ok(message) => {
+                        home.catalog.refreshed = Some(Instant::now());
+                        message
                     }
-                    if let Some(shows) = shows {
-                        home.catalog.shows = shows;
-                    }
-                    home.sync_shelves();
-                }
+                    Err(message) => Some(message),
+                };
                 cx.notify();
             });
         }));
@@ -464,7 +527,7 @@ impl Home {
             navigation::Focus,
             tv_listings::{CatalogKind, ShelfKind},
         };
-        use screenroom_media::tmdb::{MatchCache, Query};
+        use screenroom_media::tmdb::Query;
 
         let target = match self.navigation.focus() {
             Focus::Shelf { item: Some(id), .. } if self.navigation.route() == &Route::Home => self
@@ -487,6 +550,9 @@ impl Home {
         if target == self.catalog.match_target {
             return;
         }
+        if let Some(previous) = &self.catalog.match_target {
+            self.media_artwork.invalidate_hero_request(&previous.id);
+        }
         self.catalog.match_target = target.clone();
         self.catalog.matched = None;
         self.catalog.match_task = None;
@@ -496,16 +562,24 @@ impl Home {
         let request_target = target.clone();
         let request = AbortOnDropHandle::new(runtime.spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let (options, mut cache) = tokio::task::spawn_blocking(|| {
-                let options =
-                    serde_json::from_str::<Options>(&android::catalog_options().ok()?).ok()?;
-                let cache = android::read_catalog_matches()
-                    .and_then(|value| serde_json::from_str::<MatchCache>(&value).ok())
-                    .unwrap_or_default();
-                Some((options, cache))
+            let options = tokio::task::spawn_blocking(|| {
+                serde_json::from_str::<Options>(&android::catalog_options().ok()?).ok()
             })
             .await
             .ok()??;
+            let mut shared_cache = MATCH_CACHE.lock().await;
+            if shared_cache.is_none() {
+                let cache = tokio::task::spawn_blocking(|| {
+                    android::read_catalog_matches()
+                        .and_then(|value| serde_json::from_str::<MatchCache>(&value).ok())
+                        .unwrap_or_default()
+                })
+                .await
+                .ok()?;
+                *shared_cache = Some(cache);
+            }
+            let cache = shared_cache.as_mut()?;
+            let revision = cache.revision();
             let client = Tmdb::new(&options.token, &options.language).ok()??;
             let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
             let query = Query {
@@ -515,14 +589,17 @@ impl Home {
                 tmdb_id: request_target.tmdb_id,
                 imdb_id: request_target.imdb_id.as_deref(),
             };
-            let result = client
-                .match_entry(&query, &mut cache, now, true)
-                .await
-                .ok()?;
-            if let Ok(payload) = serde_json::to_string(&cache) {
-                let _ =
-                    tokio::task::spawn_blocking(move || android::save_catalog_matches(&payload))
-                        .await;
+            let result = client.match_entry(&query, cache, now, true).await.ok()?;
+            if cache.revision() != revision {
+                // Keep saves in mutation order even if focus cancels this request.
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Some(cache) = shared_cache.as_ref()
+                        && let Ok(payload) = serde_json::to_string(cache)
+                    {
+                        android::save_catalog_matches(&payload);
+                    }
+                })
+                .await;
             }
             result
         }));
@@ -530,6 +607,7 @@ impl Home {
             let result = request.await.ok().flatten();
             let _ = home.update(cx, |home, cx| {
                 if home.catalog.match_target.as_ref() == Some(&target) {
+                    home.media_artwork.invalidate_hero_request(&target.id);
                     home.catalog.matched = result;
                     home.catalog.match_task = None;
                     cx.notify();
