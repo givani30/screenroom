@@ -51,8 +51,24 @@ mkdir -p "$(dirname "$output")"
 "${device[@]}" shell am force-stop "$package"
 "${device[@]}" shell am start -W -n "$component" > "$output.startup"
 sleep 5
-layer=$("${device[@]}" shell dumpsys SurfaceFlinger --list |
-    awk -v prefix="$package/$activity#" '!found && index($0, prefix) == 1 { print; found = 1 }')
+# The component can own more than one layer, and the drawing layer is listed
+# either as "<name>#<id>" or as "<surface id> <name>#<id>". Pick the candidate
+# that carries the most frame history.
+mapfile -t candidates < <("${device[@]}" shell dumpsys SurfaceFlinger --list |
+    awk -v prefix="$package/$activity#" '
+        index($0, prefix) == 1 { print }
+        { name = $0; sub(/^[0-9a-f]+ /, "", name) }
+        index(name, prefix) == 1 { print }')
+layer=
+best=0
+for candidate in "${candidates[@]}"; do
+    rows=$("${device[@]}" shell "dumpsys SurfaceFlinger --latency '$candidate'" |
+        awk '$2 > 0 && $2 < 9223372036854775806 { count++ } END { print count + 0 }')
+    if ((rows > best)); then
+        best=$rows
+        layer=$candidate
+    fi
+done
 if [[ -z $layer ]]; then
     echo "Could not find the native SurfaceFlinger layer for $component" >&2
     exit 1
@@ -124,28 +140,95 @@ if traced == "true":
         ready_ms = statistics.median((ready - desired) / 1e6 for desired, _, ready in stages)
         display_ms = statistics.median((presented - ready) / 1e6 for _, presented, ready in stages)
         print(f"SurfaceFlinger median: desired to ready {ready_ms:.1f} ms, ready to display {display_ms:.1f} ms")
-    starts = {}
-    durations = {}
-    trace_sections = {"GPUI frame", "GPUI render and present", "QueuePresentKHR"}
+
+    # Every frame-phase span is a B|tid|name / E|tid pair from ATrace.
+    # SurfaceFlinger reports CLOCK_MONOTONIC while atrace reports CLOCK_BOOTTIME,
+    # so the input events (which carry their monotonic event time) give the
+    # constant offset between the two clocks.
+    MARKER = re.compile(
+        r"-\s*(\d+)\s+\(\s*\d+\)\s+.*?\s(\d+\.\d+):\s*tracing_mark_write:\s*(.*)$"
+    )
+    EVENT_TIME = re.compile(r"eventTimeNano=(\d+)")
+    phases = (
+        "GPU acquire",
+        "GPU scene prep",
+        "GPU encode instances",
+        "GPU encode commands",
+        "GPU submit",
+        "GPU present",
+    )
+    times = {name: [] for name in phases}
+    times.update({"GPUI frame": [], "GPUI frame preparation": [], "GPUI render and present": []})
+    presents = []  # (GPUI frame start, GPU present end) in atrace seconds
+    deliveries = []  # (atrace seconds, monotonic event time in seconds)
+    stacks = {}
     for line in Path(f"{prefix}.trace").read_text(errors="replace").splitlines():
-        event = re.search(r"(?:android_main|gpui-present)-(\d+).*? (\d+\.\d+): tracing_mark_write: (.*)", line)
-        if not event:
+        marker = MARKER.search(line)
+        if not marker:
             continue
-        thread, timestamp, marker = event.groups()
-        stack = starts.setdefault(thread, [])
-        if marker.startswith("B|"):
-            stack.append((float(timestamp), marker.rsplit("|", 1)[-1]))
-        elif marker.startswith("E") and stack:
+        thread, timestamp, payload = marker.groups()
+        timestamp = float(timestamp)
+        stack = stacks.setdefault(thread, [])
+        if payload.startswith("B|"):
+            stack.append((timestamp, payload.rsplit("|", 1)[-1]))
+        elif payload.startswith("E") and stack:
             start, name = stack.pop()
-            if name in trace_sections:
-                durations.setdefault(name, []).append((float(timestamp) - start) * 1000)
-            if name == "GPUI render and present" and stack and stack[-1][1] == "GPUI frame":
-                durations.setdefault("GPUI frame preparation", []).append((start - stack[-1][0]) * 1000)
-    for name in ("GPUI frame", "GPUI frame preparation", "GPUI render and present", "QueuePresentKHR"):
-        samples = sorted(durations.get(name, []))
+            enclosing = stack[-1][1] if stack else None
+            if name.startswith("deliverInputEvent") and (event := EVENT_TIME.search(name)):
+                deliveries.append((start, int(event.group(1)) / 1e9))
+            if name in times:
+                times[name].append((timestamp - start) * 1000)
+            if name == "GPUI render and present" and enclosing == "GPUI frame":
+                times["GPUI frame preparation"].append((start - stack[-1][0]) * 1000)
+            if name == "GPU present" and stack and stack[0][1] == "GPUI frame":
+                presents.append((stack[0][0], timestamp))
+    for name in ("GPUI frame", "GPUI frame preparation", "GPUI render and present", *phases):
+        samples = sorted(times[name])
         if samples:
             p90 = samples[math.ceil(0.9 * len(samples)) - 1]
             print(f"{name}: {len(samples)} calls, median {statistics.median(samples):.1f} ms, p90 {p90:.1f} ms")
+
+    # atrace stamps CLOCK_BOOTTIME while SurfaceFlinger reports CLOCK_MONOTONIC.
+    # Match the queued buffers to the presented frames in order and use the
+    # fastest handoff as the clock offset, so the handoff and end-to-end rows
+    # are relative to that frame.
+    working = [row for row in stages if row[2] < 2**63 - 2]
+    if presents and working:
+        presents.sort()
+        rows = sorted(working, key=lambda row: row[2])
+        count = min(len(presents), len(rows))
+        presents, rows = presents[-count:], rows[-count:]
+        handoffs = [row[2] / 1e9 - present for (_, present), row in zip(presents, rows)]
+        shift = min(handoffs)
+        handoff = sorted((value - shift) * 1000 for value in handoffs)
+        display = sorted((row[1] - row[2]) / 1e6 for row in rows)
+        callback = sorted((row[1] / 1e9 - (start + shift)) * 1000
+                          for (start, _), row in zip(presents, rows))
+        for label, samples in (("present call to buffer ready", handoff),
+                               ("buffer ready to display", display),
+                               ("frame callback to display", callback)):
+            p90 = samples[math.ceil(0.9 * len(samples)) - 1]
+            print(f"{label}: {len(samples)} frames, median {statistics.median(samples):.1f} ms, p90 {p90:.1f} ms")
+
+    # Input-to-display estimate: the first frame whose desired presentation
+    # time follows the key, minus the key's own monotonic event time.
+    presses = []
+    for stamp, event in sorted(deliveries):
+        if not presses or stamp - presses[-1][0] > 0.1:
+            presses.append((stamp, event))
+    latencies = []
+    for _, event in presses:
+        after = [row for row in working if row[0] / 1e9 > event]
+        if after:
+            latencies.append((after[0][1] / 1e9 - event) * 1000)
+    if latencies:
+        latencies.sort()
+        p90 = latencies[math.ceil(0.9 * len(latencies)) - 1]
+        print(
+            f"input to display estimate: {len(latencies)} keys, median "
+            f"{statistics.median(latencies):.1f} ms, p90 {p90:.1f} ms, "
+            f"slowest {latencies[-1]:.1f} ms"
+        )
 
 print(f"Raw captures: {prefix}.*")
 PY
