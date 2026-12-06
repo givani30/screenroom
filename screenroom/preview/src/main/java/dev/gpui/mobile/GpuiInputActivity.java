@@ -23,9 +23,13 @@ public class GpuiInputActivity extends NativeActivity {
     @Override protected void onCreate(Bundle state) {
         // NativeActivity's dlopen alone does not register JNI native methods.
         try {
-            String library = getPackageManager().getActivityInfo(getComponentName(),
-                    PackageManager.GET_META_DATA).metaData.getString("android.app.lib_name");
-            if (library != null) System.loadLibrary(library);
+            // The MainActivity activity-alias exposes no meta-data, so fall back
+            // to this app's only GPUI library when opened from the app list.
+            Bundle metaData = getPackageManager().getActivityInfo(getComponentName(),
+                    PackageManager.GET_META_DATA).metaData;
+            String library = metaData != null ? metaData.getString("android.app.lib_name") : null;
+            if (library == null) library = "screenroom_ui";
+            System.loadLibrary(library);
         } catch (PackageManager.NameNotFoundException error) {
             throw new IllegalStateException(error);
         }
