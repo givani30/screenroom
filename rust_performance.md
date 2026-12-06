@@ -174,6 +174,14 @@ before choosing a scheduling or presentation change.
 
 ### Pass 1 — GPU-side caching and composition
 
+The Xiaomi checkpoint retained stable foreground batches during media
+hero transitions. The measured median GPU render time fell from 23.7 to
+18.4 ms in paced hero navigation. The median presentation interval fell
+from 33.4 to 16.7 ms and the p95 stayed at 33.4 ms. Start Pass 2 with
+this build and investigate the remaining GPU and presentation tails.
+The [preview device notes](screenroom/preview/README.md#gpu-foreground-caching-pass-1)
+record the APK, cache footprint, and comparison.
+
 Retain rendered GPU content that can be reused across frames. Start with
 populated Home during hero fades and focus transitions. Separate shelves,
 posters, and text that stay static from content that changes frequently.

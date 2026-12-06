@@ -440,6 +440,11 @@ impl WgpuContext {
             );
         }
 
+        #[cfg(target_os = "android")]
+        if adapter.get_info().backend == wgpu::Backend::Vulkan {
+            required_features |= adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+        }
+
         let color_atlas_texture_format = Self::select_color_texture_format(adapter)?;
         #[cfg(target_family = "wasm")]
         let required_limits = if adapter.get_info().backend == wgpu::Backend::Gl {

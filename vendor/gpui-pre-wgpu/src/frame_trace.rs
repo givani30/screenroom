@@ -15,6 +15,14 @@ pub struct FrameTrace(());
 
 #[cfg(target_os = "android")]
 impl FrameTrace {
+    pub fn enabled() -> bool {
+        unsafe { ndk_sys::ATrace_isEnabled() }
+    }
+
+    pub fn counter(name: &CStr, value: i64) {
+        unsafe { ndk_sys::ATrace_setCounter(name.as_ptr(), value) }
+    }
+
     /// Begin a named section, or return `None` when tracing is off.
     #[inline]
     pub fn begin(name: &CStr) -> Option<Self> {
