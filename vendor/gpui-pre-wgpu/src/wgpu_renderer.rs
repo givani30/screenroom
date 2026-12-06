@@ -217,6 +217,7 @@ struct WgpuRendererCore {
     atlas: Arc<WgpuAtlas>,
     path_globals_offset: u64,
     gamma_offset: u64,
+    uploaded_globals: Option<(Size<DevicePixels>, bool, bool)>,
     instance_data_capacity: u64,
     max_instance_data_size: u64,
     instance_data_alignment: u64,
@@ -1458,6 +1459,7 @@ impl WgpuRendererCore {
             atlas,
             path_globals_offset,
             gamma_offset,
+            uploaded_globals: None,
             instance_data_capacity,
             max_instance_data_size,
             instance_data_alignment,
@@ -1535,41 +1537,47 @@ impl WgpuRendererCore {
         );
 
         self.atlas.before_frame();
-        self.ensure_intermediate_textures(size);
+        if !scene.paths.is_empty() {
+            self.ensure_intermediate_textures(size);
+        }
 
-        let gamma_params = GammaParams {
-            gamma_ratios: self.rendering_params.gamma_ratios,
-            grayscale_enhanced_contrast: self.rendering_params.grayscale_enhanced_contrast,
-            subpixel_enhanced_contrast: self.rendering_params.subpixel_enhanced_contrast,
-            is_bgr: self.is_bgr as u32,
-            _pad: 0,
-        };
-        let globals = GlobalParams {
-            viewport_size: [size.width.0 as f32, size.height.0 as f32],
-            premultiplied_alpha: premultiplied_alpha as u32,
-            pad: 0,
-        };
-        let path_globals = GlobalParams {
-            premultiplied_alpha: 0,
-            ..globals
-        };
-        self.resources.queue.write_buffer(
-            &self.resources.globals_buffer,
-            0,
-            bytemuck::bytes_of(&globals),
-        );
-        self.resources.queue.write_buffer(
-            &self.resources.globals_buffer,
-            self.path_globals_offset,
-            bytemuck::bytes_of(&path_globals),
-        );
-        self.resources.queue.write_buffer(
-            &self.resources.globals_buffer,
-            self.gamma_offset,
-            bytemuck::bytes_of(&gamma_params),
-        );
+        let globals_key = (size, premultiplied_alpha, self.is_bgr);
+        if self.uploaded_globals != Some(globals_key) {
+            let gamma_params = GammaParams {
+                gamma_ratios: self.rendering_params.gamma_ratios,
+                grayscale_enhanced_contrast: self.rendering_params.grayscale_enhanced_contrast,
+                subpixel_enhanced_contrast: self.rendering_params.subpixel_enhanced_contrast,
+                is_bgr: self.is_bgr as u32,
+                _pad: 0,
+            };
+            let globals = GlobalParams {
+                viewport_size: [size.width.0 as f32, size.height.0 as f32],
+                premultiplied_alpha: premultiplied_alpha as u32,
+                pad: 0,
+            };
+            let path_globals = GlobalParams {
+                premultiplied_alpha: 0,
+                ..globals
+            };
+            self.resources.queue.write_buffer(
+                &self.resources.globals_buffer,
+                0,
+                bytemuck::bytes_of(&globals),
+            );
+            self.resources.queue.write_buffer(
+                &self.resources.globals_buffer,
+                self.path_globals_offset,
+                bytemuck::bytes_of(&path_globals),
+            );
+            self.resources.queue.write_buffer(
+                &self.resources.globals_buffer,
+                self.gamma_offset,
+                bytemuck::bytes_of(&gamma_params),
+            );
+            self.uploaded_globals = Some(globals_key);
+        }
 
-        self.record_frame(scene, target_view, clear_color)
+        self.record_frame(scene, target_view, size, clear_color)
             .inspect_err(|_| {
                 // Queue writes are staged before encoding; flush them even if the frame fails.
                 self.resources.queue.submit(std::iter::empty());
@@ -1580,8 +1588,44 @@ impl WgpuRendererCore {
         &mut self,
         scene: &Scene,
         frame_view: &wgpu::TextureView,
-        clear_color: wgpu::Color,
+        size: Size<DevicePixels>,
+        mut clear_color: wgpu::Color,
     ) -> Result<wgpu::SubmissionIndex> {
+        let covers_target = |bounds: Bounds<ScaledPixels>| {
+            bounds.origin.x.0 <= 0.0
+                && bounds.origin.y.0 <= 0.0
+                && bounds.right().0 >= size.width.0 as f32
+                && bounds.bottom().0 >= size.height.0 as f32
+        };
+        let mut batches = scene.batches().peekable();
+        let mut quads_to_skip = 0;
+        if let Some(PrimitiveBatch::Quads(range)) = batches.peek() {
+            for index in range.clone().rev() {
+                let quad = &scene.quads[index];
+                let Some(color) = quad.background.as_solid() else {
+                    continue;
+                };
+                if color.a == 1.0
+                    && (0.0..1.0).contains(&color.h)
+                    && covers_target(quad.bounds)
+                    && covers_target(quad.content_mask.bounds)
+                    && quad.border_widths == Default::default()
+                    && quad.corner_radii == Default::default()
+                {
+                    let color = color.to_rgb();
+                    clear_color = wgpu::Color {
+                        r: color.r.into(),
+                        g: color.g.into(),
+                        b: color.b.into(),
+                        a: 1.0,
+                    };
+                    // This opaque backdrop would cover the entire clear and
+                    // every earlier quad. The attachment clear can draw it.
+                    quads_to_skip = index + 1;
+                    break;
+                }
+            }
+        }
         let mut instance_offset = 0;
         let instance_bindings = self
             .write_instances(scene, &mut instance_offset)
@@ -1622,12 +1666,12 @@ impl WgpuRendererCore {
                 ..Default::default()
             });
 
-            for batch in scene.batches() {
+            for batch in batches {
                 match batch {
                     PrimitiveBatch::Quads(range) => self.draw_instances(
                         &instance_bindings.quads,
                         &self.resources().pipelines.quads,
-                        instance_range(range),
+                        instance_range(range.start.max(quads_to_skip)..range.end),
                         &mut pass,
                     ),
                     PrimitiveBatch::Shadows(range) => self.draw_instances(

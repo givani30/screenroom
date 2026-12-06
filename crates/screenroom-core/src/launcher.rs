@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TvApp {
     pub id: String,
@@ -105,18 +107,28 @@ impl FavoriteOrder {
 #[derive(Default)]
 pub struct Launcher {
     apps: Vec<TvApp>,
+    app_indices: HashMap<String, usize>,
+    search_labels: Vec<String>,
+    pinned: HashSet<String>,
     favorites: Vec<String>,
 }
 
 impl Launcher {
     pub fn replace_apps(&mut self, apps: Vec<TvApp>) {
+        self.app_indices.clear();
+        self.search_labels.clear();
+        for (index, app) in apps.iter().enumerate() {
+            self.app_indices.entry(app.id.clone()).or_insert(index);
+            self.search_labels.push(app.label.to_lowercase());
+        }
         self.apps = apps;
     }
 
     pub fn restore_favorites(&mut self, favorites: Vec<String>) {
         self.favorites.clear();
+        self.pinned.clear();
         for app in favorites {
-            if !self.favorites.contains(&app) {
+            if self.pinned.insert(app.clone()) {
                 self.favorites.push(app);
             }
         }
@@ -124,16 +136,16 @@ impl Launcher {
 
     pub fn set_pinned(&mut self, id: &str, pinned: bool) {
         if pinned {
-            if !self.is_pinned(id) {
+            if self.pinned.insert(id.to_owned()) {
                 self.favorites.push(id.to_owned());
             }
-        } else {
+        } else if self.pinned.remove(id) {
             self.favorites.retain(|app| app != id);
         }
     }
 
     pub fn is_pinned(&self, id: &str) -> bool {
-        self.favorites.iter().any(|app| app == id)
+        self.pinned.contains(id)
     }
 
     pub fn favorite_ids(&self) -> &[String] {
@@ -145,14 +157,15 @@ impl Launcher {
     }
 
     pub fn app(&self, id: &str) -> Option<&TvApp> {
-        self.apps.iter().find(|app| app.id == id)
+        self.apps.get(*self.app_indices.get(id)?)
     }
 
     pub fn matching_apps(&self, query: &str) -> impl Iterator<Item = &TvApp> {
         let query = query.trim().to_lowercase();
         self.apps
             .iter()
-            .filter(move |app| app.label.to_lowercase().contains(&query))
+            .zip(&self.search_labels)
+            .filter_map(move |(app, label)| label.contains(&query).then_some(app))
     }
 
     /// Guards activation so a stale selection can never launch an app that the

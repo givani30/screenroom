@@ -3,7 +3,7 @@ use gpui::{
 };
 use gpui_kit::component::input::{Input, InputContentType, InputEvent, InputState};
 
-use crate::{Home, android};
+use crate::Home;
 
 pub struct TokenPanel {
     input: Entity<InputState>,
@@ -14,6 +14,10 @@ pub struct TokenPanel {
 }
 
 impl TokenPanel {
+    pub fn is_updating(&self) -> bool {
+        self.update.is_some()
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Home>) -> Self {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -175,7 +179,7 @@ impl Home {
         self.sync_shelves();
         let save = cx
             .background_executor()
-            .spawn(async move { android::save_tmdb_token(&token) });
+            .spawn(async move { crate::catalog::save_tmdb_token(&token) });
         self.token_panel.status = "Updating saved token".into();
         self.token_panel.update = Some(cx.spawn_in(window, async move |home, cx| {
             let saved = save.await.is_ok();

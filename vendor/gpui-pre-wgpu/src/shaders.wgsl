@@ -428,8 +428,39 @@ fn prepare_gradient_color(tag: u32, color_space: u32,
     return result;
 }
 
+// Gradient progress is affine across the quad. Interpolate the unclamped
+// value from the vertices and apply the color stops in the fragment stage.
+fn linear_gradient_progress(background: Background, position: vec2<f32>, bounds: Bounds) -> f32 {
+    // -90 degrees to match the CSS gradient angle.
+    let radians = (background.gradient_angle_or_pattern_height % 360.0 - 90.0) * M_PI_F / 180.0;
+    var direction = vec2<f32>(cos(radians), sin(radians));
+    if (bounds.size.x > bounds.size.y) {
+        direction.y *= bounds.size.y / bounds.size.x;
+    } else {
+        direction.x *= bounds.size.x / bounds.size.y;
+    }
+
+    let half_size = bounds.size / 2.0;
+    let center_to_point = position - (bounds.origin + half_size);
+    let distance = dot(center_to_point, direction) / length(direction);
+    let axis_size = select(bounds.size.y, bounds.size.x, abs(direction.x) > abs(direction.y));
+    return distance / axis_size + 0.5;
+}
+
+fn gradient_stop_fraction(progress: f32, stops: vec2<f32>) -> f32 {
+    return clamp((progress - stops.x) / (stops.y - stops.x), 0.0, 1.0);
+}
+
+fn linear_gradient_color(color_space: u32, color0: vec4<f32>, color1: vec4<f32>, progress: f32, stops: vec2<f32>) -> vec4<f32> {
+    let color = mix(color0, color1, gradient_stop_fraction(progress, stops));
+    if (color_space == 1u) {
+        return oklab_to_linear_srgb(color);
+    }
+    return srgba_to_linear(color);
+}
+
 fn gradient_color(background: Background, position: vec2<f32>, bounds: Bounds,
-    solid_color: vec4<f32>, color0: vec4<f32>, color1: vec4<f32>) -> vec4<f32> {
+    solid_color: vec4<f32>, color0: vec4<f32>, color1: vec4<f32>, progress: f32) -> vec4<f32> {
     var background_color = vec4<f32>(0.0);
 
     switch (background.tag) {
@@ -437,46 +468,8 @@ fn gradient_color(background: Background, position: vec2<f32>, bounds: Bounds,
             return solid_color;
         }
         case 1u: {
-            // Linear gradient background.
-            // -90 degrees to match the CSS gradient angle.
-            let angle = background.gradient_angle_or_pattern_height;
-            let radians = (angle % 360.0 - 90.0) * M_PI_F / 180.0;
-            var direction = vec2<f32>(cos(radians), sin(radians));
-            let stop0_percentage = background.colors[0].percentage;
-            let stop1_percentage = background.colors[1].percentage;
-
-            // Expand the short side to be the same as the long side
-            if (bounds.size.x > bounds.size.y) {
-                direction.y *= bounds.size.y / bounds.size.x;
-            } else {
-                direction.x *= bounds.size.x / bounds.size.y;
-            }
-
-            // Get the t value for the linear gradient with the color stop percentages.
-            let half_size = bounds.size / 2.0;
-            let center = bounds.origin + half_size;
-            let center_to_point = position - center;
-            var t = dot(center_to_point, direction) / length(direction);
-            // Check the direct to determine the use x or y
-            if (abs(direction.x) > abs(direction.y)) {
-                t = (t + half_size.x) / bounds.size.x;
-            } else {
-                t = (t + half_size.y) / bounds.size.y;
-            }
-
-            // Adjust t based on the stop percentages
-            t = (t - stop0_percentage) / (stop1_percentage - stop0_percentage);
-            t = clamp(t, 0.0, 1.0);
-
-            switch (background.color_space) {
-                default: {
-                    background_color = srgba_to_linear(mix(color0, color1, t));
-                }
-                case 1u: {
-                    let oklab_color = mix(color0, color1, t);
-                    background_color = oklab_to_linear_srgb(oklab_color);
-                }
-            }
+            let stops = vec2<f32>(background.colors[0].percentage, background.colors[1].percentage);
+            return linear_gradient_color(background.color_space, color0, color1, progress, stops);
         }
         case 2u: {
             // pattern slash
@@ -536,6 +529,8 @@ struct QuadVarying {
     @location(3) @interpolate(flat) background_solid: vec4<f32>,
     @location(4) @interpolate(flat) background_color0: vec4<f32>,
     @location(5) @interpolate(flat) background_color1: vec4<f32>,
+    @location(6) gradient_progress: f32,
+    @location(7) @interpolate(flat) simple_background: u32,
 }
 
 @vertex
@@ -557,6 +552,38 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.background_color1 = gradient.color1;
     out.border_color = hsla_to_rgba(quad.border_color);
     out.quad_id = instance_id;
+    if (quad.background.tag == 1u) {
+        let position = quad.bounds.origin + unit_vertex * quad.bounds.size;
+        out.gradient_progress = linear_gradient_progress(quad.background, position, quad.bounds);
+        // Linear gradients do not use the solid background color.
+        out.background_solid = vec4<f32>(
+            quad.background.colors[0].percentage, quad.background.colors[1].percentage, 0.0, 0.0);
+    }
+    let unrounded = quad.corner_radii.top_left == 0.0 &&
+        quad.corner_radii.bottom_left == 0.0 &&
+        quad.corner_radii.top_right == 0.0 &&
+        quad.corner_radii.bottom_right == 0.0;
+    let no_border = quad.border_widths.top == 0.0 &&
+        quad.border_widths.left == 0.0 &&
+        quad.border_widths.right == 0.0 &&
+        quad.border_widths.bottom == 0.0;
+    // Large rectangular backgrounds need no per-fragment quad record lookup.
+    if (unrounded && no_border) {
+        switch (quad.background.tag) {
+            case 0u: { out.simple_background = 1u; }
+            case 1u: {
+                out.simple_background = 2u + quad.background.color_space;
+                // The Home backdrop and card overlays fade only alpha. Convert
+                // their common RGB once instead of converting every pixel.
+                if (all(gradient.color0.rgb == gradient.color1.rgb)) {
+                    out.background_solid.z = 1.0;
+                    out.background_color0 = linear_gradient_color(quad.background.color_space,
+                        gradient.color0, gradient.color1, 0.0, vec2<f32>(0.0, 1.0));
+                }
+            }
+            default: {}
+        }
+    }
     out.clip_distances = distance_from_clip_rect(unit_vertex, quad.bounds, quad.content_mask);
     return out;
 }
@@ -568,10 +595,24 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let quad = load_quad(input.quad_id);
+    if (input.simple_background == 1u) {
+        return blend_color(input.background_solid, 1.0);
+    }
+    if (input.simple_background >= 2u) {
+        if (input.background_solid.z != 0.0) {
+            let t = gradient_stop_fraction(input.gradient_progress, input.background_solid.xy);
+            let alpha = mix(input.background_color0.a, input.background_color1.a, t);
+            return blend_color(vec4<f32>(input.background_color0.rgb, alpha), 1.0);
+        }
+        let color = linear_gradient_color(input.simple_background - 2u,
+            input.background_color0, input.background_color1, input.gradient_progress,
+            input.background_solid.xy);
+        return blend_color(color, 1.0);
+    }
 
+    let quad = load_quad(input.quad_id);
     let background_color = gradient_color(quad.background, input.position.xy, quad.bounds,
-        input.background_solid, input.background_color0, input.background_color1);
+        input.background_solid, input.background_color0, input.background_color1, input.gradient_progress);
 
     let unrounded = quad.corner_radii.top_left == 0.0 &&
         quad.corner_radii.bottom_left == 0.0 &&
@@ -1104,8 +1145,12 @@ fn fs_path_rasterization(input: PathRasterizationVarying) -> @location(0) vec4<f
         background.solid,
         background.colors,
     );
+    var progress = 0.0;
+    if (background.tag == 1u) {
+        progress = linear_gradient_progress(background, input.position.xy, bounds);
+    }
     let color = gradient_color(background, input.position.xy, bounds,
-        prepared_gradient.solid, prepared_gradient.color0, prepared_gradient.color1);
+        prepared_gradient.solid, prepared_gradient.color0, prepared_gradient.color1, progress);
     return vec4<f32>(color.rgb * color.a * alpha, color.a * alpha);
 }
 
@@ -1276,6 +1321,9 @@ struct PolySpriteVarying {
     @location(0) tile_position: vec2<f32>,
     @location(1) @interpolate(flat) sprite_id: u32,
     @location(3) clip_distances: vec4<f32>,
+    @location(4) edge_distances: vec4<f32>,
+    @location(5) @interpolate(flat) sprite_flags: u32,
+    @location(6) @interpolate(flat) opacity: f32,
 }
 
 @vertex
@@ -1287,6 +1335,14 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.position = to_device_position(unit_vertex, sprite.bounds);
     out.tile_position = to_tile_position(unit_vertex, sprite.tile);
     out.sprite_id = instance_id;
+    let position = unit_vertex * sprite.bounds.size;
+    out.edge_distances = vec4<f32>(position, sprite.bounds.size - position);
+    let unrounded = sprite.corner_radii.top_left == 0.0 &&
+        sprite.corner_radii.bottom_left == 0.0 &&
+        sprite.corner_radii.top_right == 0.0 &&
+        sprite.corner_radii.bottom_right == 0.0;
+    out.sprite_flags = select(0u, 1u, sprite.grayscale != 0u) | select(0u, 2u, unrounded);
+    out.opacity = sprite.opacity;
     out.clip_distances = distance_from_clip_rect(unit_vertex, sprite.bounds, sprite.content_mask);
     return out;
 }
@@ -1299,15 +1355,21 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let sprite = load_poly_sprite(input.sprite_id);
-    let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+    var distance: f32;
+    if ((input.sprite_flags & 2u) != 0u) {
+        let edges = min(input.edge_distances.xy, input.edge_distances.zw);
+        distance = -min(edges.x, edges.y);
+    } else {
+        let sprite = load_poly_sprite(input.sprite_id);
+        distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+    }
 
     var color = sample;
-    if (sprite.grayscale != 0u) {
+    if ((input.sprite_flags & 1u) != 0u) {
         let grayscale = dot(color.rgb, GRAYSCALE_FACTORS);
         color = vec4<f32>(vec3<f32>(grayscale), sample.a);
     }
-    return blend_color(color, sprite.opacity * saturate(0.5 - distance));
+    return blend_color(color, input.opacity * saturate(0.5 - distance));
 }
 
 // --- surfaces --- //
