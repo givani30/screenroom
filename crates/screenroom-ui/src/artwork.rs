@@ -13,7 +13,7 @@ use screenroom_media::artwork::MAX_IMAGE_BYTES;
 use sha2::{Digest, Sha256};
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::{Home, android, jellyfin::MEDIA_RUNTIME};
+use crate::{Home, MEDIA_RUNTIME, android};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Request {
@@ -46,6 +46,7 @@ pub struct MediaArtwork {
     cached: BTreeMap<Request, Cached>,
     pending: Vec<(Request, Task<()>)>,
     displayed_hero: Option<(String, Arc<RenderImage>)>,
+    previous_hero: Option<Arc<RenderImage>>,
 }
 
 impl MediaArtwork {
@@ -55,6 +56,11 @@ impl MediaArtwork {
             entry.updated = Instant::now();
         }
         entry.image.clone()
+    }
+
+    /// The hero image the current one is crossfading from, if any.
+    pub fn previous_hero(&self) -> Option<Arc<RenderImage>> {
+        self.previous_hero.clone()
     }
 }
 
@@ -233,7 +239,7 @@ fn decode(bytes: &[u8], hero: bool) -> Option<Arc<RenderImage>> {
 }
 
 impl Home {
-    pub fn artwork_request(&self, id: &str, hero: bool, cx: &Context<Self>) -> Option<Request> {
+    pub fn artwork_request(&self, id: &str, hero: bool, _cx: &Context<Self>) -> Option<Request> {
         if let Some(entry) = self.catalog.entry(id) {
             let url = if hero {
                 entry.hero_artwork()
@@ -258,25 +264,7 @@ impl Home {
                 hero,
             );
         }
-        let item = self
-            .jellyfin
-            .read(cx)
-            .items
-            .iter()
-            .find(|item| Some(item.item_id.as_str()) == id.strip_prefix("jellyfin:"))?;
-        let alternatives = if hero {
-            item.hero_artwork.as_slice()
-        } else {
-            &[]
-        };
-        Request::new(
-            alternatives
-                .iter()
-                .map(ToString::to_string)
-                .chain(matched)
-                .chain(std::iter::once(item.artwork.to_string())),
-            hero,
-        )
+        matched.and_then(|url| Request::new([url], hero))
     }
 
     pub fn prepare_artwork(
@@ -321,10 +309,23 @@ impl Home {
             }
             image
         });
-        if self.media_artwork.displayed_hero.as_ref().map(|(id, _)| id) != selected.as_ref() {
-            self.media_artwork.displayed_hero = None;
-        }
+        // Keep the previous hero visible while the next image loads, then
+        // crossfade over it. An unloaded hero never falls back to the default
+        // backdrop, matching the reference preview behavior.
         if let Some((id, image)) = selected.zip(hero_image) {
+            if self
+                .media_artwork
+                .displayed_hero
+                .as_ref()
+                .map(|(current, _)| current)
+                != Some(&id)
+            {
+                self.media_artwork.previous_hero = self
+                    .media_artwork
+                    .displayed_hero
+                    .take()
+                    .map(|(_, image)| image);
+            }
             self.media_artwork.displayed_hero = Some((id, image));
         }
         let hero_image = self

@@ -75,7 +75,6 @@ pub enum Control {
     Credits,
     Row(&'static str),
     Listings,
-    Jellyfin,
     Refresh,
     TmdbToken,
     ChooseHome,
@@ -88,7 +87,7 @@ impl Control {
         Some(match self {
             Self::Favorites => ("Edit favorites", "Pin, remove, or reorder apps"),
             Self::Rows => ("Home rows", "Choose and reorder your shelves"),
-            Self::Sources => ("Sources", "TV channels and Jellyfin"),
+            Self::Sources => ("Sources", "TV channels and media providers"),
             Self::Credits => ("Credits", "Artwork and data providers"),
             Self::HomeButton => ("Home button", "Set up Screenroom for your remote"),
             Self::Clock => (
@@ -150,7 +149,6 @@ impl Control {
                 }
             ),
             Self::Listings => "Allow TV listings".into(),
-            Self::Jellyfin => "Jellyfin Quick Connect".into(),
             Self::Refresh => "Refresh media".into(),
             Self::TmdbToken => "TMDB access token".into(),
             Self::ChooseHome => "Choose Android Home".into(),
@@ -174,12 +172,7 @@ const SYSTEM_CONTROLS: &[Control] = &[
     Control::Android,
 ];
 
-pub const SOURCES: &[Control] = &[
-    Control::Listings,
-    Control::Jellyfin,
-    Control::TmdbToken,
-    Control::Refresh,
-];
+pub const SOURCES: &[Control] = &[Control::Listings, Control::TmdbToken, Control::Refresh];
 pub const HOME_BUTTON: &[Control] = &[
     Control::ChooseHome,
     Control::Overlay,
@@ -259,7 +252,7 @@ fn setting(
                 .text_color(rgb(0xaeb5c0))
                 .child("›"),
         )
-        .when(focused, |tile| tile.child(crate::focus_ring(0.5625)));
+        .when(focused, |tile| tile.child(crate::focus_ring(0.5625, 1.0)));
     crate::modal_button(label, focused, contents, cx, move |home, window, cx| {
         if home
             .settings_controls()
@@ -524,19 +517,12 @@ impl crate::Home {
                 #[cfg(target_os = "android")]
                 Control::Listings => crate::android::request_listings_permission(),
                 #[cfg(target_os = "android")]
-                Control::Jellyfin => {
-                    self.navigation.open(Route::Jellyfin);
-                    self.jellyfin.update(cx, |panel, cx| panel.enter(cx));
-                }
-                #[cfg(target_os = "android")]
                 Control::TmdbToken => self.open_tmdb_token(window, cx),
                 #[cfg(target_os = "android")]
                 Control::Refresh => {
                     self.refresh_listings(window, cx);
                     self.catalog.invalidate();
                     self.refresh_catalog(window, cx);
-                    self.jellyfin
-                        .update(cx, |panel, cx| panel.force_refresh(window, cx));
                 }
                 #[cfg(target_os = "android")]
                 control => crate::android::open_home_setting(control),

@@ -9,7 +9,7 @@ use screenroom_media::tmdb::{Details, Entry, Kind, Tmdb, TrendingCache};
 use serde::{Deserialize, Serialize};
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::{Home, android, artwork::Request, jellyfin::MEDIA_RUNTIME};
+use crate::{Home, MEDIA_RUNTIME, android, artwork::Request};
 
 #[derive(Deserialize)]
 struct Options {
@@ -464,48 +464,24 @@ impl Home {
             navigation::Focus,
             tv_listings::{CatalogKind, ShelfKind},
         };
-        use screenroom_media::{
-            jellyfin::ItemKind,
-            tmdb::{MatchCache, Query},
-        };
+        use screenroom_media::tmdb::{MatchCache, Query};
 
         let target = match self.navigation.focus() {
-            Focus::Shelf { item: Some(id), .. } if self.navigation.route() == &Route::Home => {
-                if let Some(item) = self
-                    .listings
-                    .get(id)
-                    .filter(|item| item.shelf != ShelfKind::Recommended)
-                {
-                    Some(MatchTarget {
-                        id: id.clone(),
-                        title: item.title.clone(),
-                        kind: item.catalog_kind.map(|kind| match kind {
-                            CatalogKind::Movie => Kind::Movie,
-                            CatalogKind::Tv => Kind::Tv,
-                        }),
-                        year: item.release_year,
-                        tmdb_id: None,
-                        imdb_id: None,
-                    })
-                } else {
-                    self.jellyfin
-                        .read(cx)
-                        .items
-                        .iter()
-                        .find(|item| id.strip_prefix("jellyfin:") == Some(item.item_id.as_str()))
-                        .map(|item| MatchTarget {
-                            id: id.clone(),
-                            title: item.art_title.clone(),
-                            kind: item.kind.map(|kind| match kind {
-                                ItemKind::Movie => Kind::Movie,
-                                ItemKind::Tv => Kind::Tv,
-                            }),
-                            year: item.year,
-                            tmdb_id: item.tmdb_id,
-                            imdb_id: item.imdb_id.clone(),
-                        })
-                }
-            }
+            Focus::Shelf { item: Some(id), .. } if self.navigation.route() == &Route::Home => self
+                .listings
+                .get(id)
+                .filter(|item| item.shelf != ShelfKind::Recommended)
+                .map(|item| MatchTarget {
+                    id: id.clone(),
+                    title: item.title.clone(),
+                    kind: item.catalog_kind.map(|kind| match kind {
+                        CatalogKind::Movie => Kind::Movie,
+                        CatalogKind::Tv => Kind::Tv,
+                    }),
+                    year: item.release_year,
+                    tmdb_id: None,
+                    imdb_id: None,
+                }),
             _ => None,
         };
         if target == self.catalog.match_target {

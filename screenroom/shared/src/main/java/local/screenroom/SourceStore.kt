@@ -19,34 +19,6 @@ internal class SourceStore(context: Context) {
         prefs.edit().putString(key, value.trim()).apply()
     }
 
-    fun jellyfin(): JellyfinCredentials? {
-        val values = prefs.all
-        val address = values["jellyfin"] as? String ?: return null
-        val user = values["jellyUser"] as? String ?: return null
-        val encrypted = values["jellyToken"] as? String ?: return null
-        if (address.isBlank() || user.isBlank() || encrypted.isBlank()) return null
-        return JellyfinCredentials(address, user, decrypt(encrypted), values["jellyResumeV1"] as? String)
-    }
-
-    fun saveJellyfin(address: String, user: String, token: String): Boolean = synchronized(prefs) {
-        require(address.isNotBlank() && user.isNotBlank() && token.isNotBlank())
-        val encrypted = encrypt(token)
-        prefs.edit().putString("jellyfin", address.trim()).putString("jellyUser", user.trim())
-            .putString("jellyToken", encrypted).remove("jellyResumeV1").commit()
-    }
-
-    fun disconnectJellyfin(): Boolean = synchronized(prefs) {
-        prefs.edit().putString("jellyToken", "").remove("jellyResumeV1").commit()
-    }
-
-    fun saveResume(address: String, user: String, payload: String) = synchronized(prefs) {
-        val current = prefs.all
-        if (current["jellyfin"] == address && current["jellyUser"] == user &&
-            (current["jellyToken"] as? String)?.isNotBlank() == true) {
-            prefs.edit().putString("jellyResumeV1", payload).apply()
-        }
-    }
-
     fun secret(key: String): String {
         val encrypted = read(key)
         if (encrypted.isEmpty()) return ""
@@ -97,4 +69,3 @@ internal class SourceStore(context: Context) {
     }
 }
 
-internal class JellyfinCredentials(val address: String, val user: String, val token: String, val resume: String?)
