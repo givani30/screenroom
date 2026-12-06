@@ -468,6 +468,11 @@ fn gradient_color(background: Background, position: vec2<f32>, bounds: Bounds,
             return solid_color;
         }
         case 1u: {
+            if (solid_color.z != 0.0) {
+                let t = gradient_stop_fraction(progress, solid_color.xy);
+                let alpha = mix(color0.a, color1.a, t);
+                return vec4<f32>(color0.rgb, alpha);
+            }
             let stops = vec2<f32>(background.colors[0].percentage, background.colors[1].percentage);
             return linear_gradient_color(background.color_space, color0, color1, progress, stops);
         }
@@ -558,6 +563,13 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
         // Linear gradients do not use the solid background color.
         out.background_solid = vec4<f32>(
             quad.background.colors[0].percentage, quad.background.colors[1].percentage, 0.0, 0.0);
+        // Opacity-only gradients (Home backdrop, card overlays, focus rings) share one RGB.
+        // Convert it once in the vertex stage instead of running srgb/oklab pow() per pixel.
+        if (all(gradient.color0.rgb == gradient.color1.rgb)) {
+            out.background_solid.z = 1.0;
+            out.background_color0 = linear_gradient_color(quad.background.color_space,
+                gradient.color0, gradient.color1, 0.0, vec2<f32>(0.0, 1.0));
+        }
     }
     let unrounded = quad.corner_radii.top_left == 0.0 &&
         quad.corner_radii.bottom_left == 0.0 &&
@@ -573,13 +585,6 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
             case 0u: { out.simple_background = 1u; }
             case 1u: {
                 out.simple_background = 2u + quad.background.color_space;
-                // The Home backdrop and card overlays fade only alpha. Convert
-                // their common RGB once instead of converting every pixel.
-                if (all(gradient.color0.rgb == gradient.color1.rgb)) {
-                    out.background_solid.z = 1.0;
-                    out.background_color0 = linear_gradient_color(quad.background.color_space,
-                        gradient.color0, gradient.color1, 0.0, vec2<f32>(0.0, 1.0));
-                }
             }
             default: {}
         }

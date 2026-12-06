@@ -279,8 +279,32 @@ fn decode(bytes: &[u8], hero: bool) -> Option<Arc<RenderImage>> {
     limits.max_alloc = Some(48 * 1024 * 1024);
     reader.limits(limits);
     let image = reader.decode().ok()?;
-    let (width, height) = if hero { (960, 540) } else { (320, 180) };
-    let mut pixels = image.thumbnail(width, height).into_rgba8();
+    let mut pixels = if hero {
+        image.thumbnail(960, 540).into_rgba8()
+    } else {
+        image
+            .resize_to_fill(320, 180, image::imageops::FilterType::Triangle)
+            .into_rgba8()
+    };
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    if !hero {
+        let (width, height) = pixels.dimensions();
+        crate::tile_bake::bake_media_tile_bgra(pixels.as_mut(), width, height);
+    }
+    Some(Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(
+        pixels
+    )])))
+}
+
+pub fn decode_earth(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let image = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
+    let mut pixels = image.thumbnail(960, 640).into_rgba8();
     for pixel in pixels.pixels_mut() {
         pixel.0.swap(0, 2);
     }

@@ -340,7 +340,7 @@ impl Home {
         cx: &mut Context<Self>,
     ) -> (ImageSource, Option<ImageSource>) {
         let Some(entry) = self.catalog.details_entry.as_ref() else {
-            return (ImageSource::Image(self.artwork.clone()), None);
+            return (self.artwork.clone(), None);
         };
         let backdrop = Request::new(entry.hero_artwork(), true);
         let viewport = window.viewport_size();
@@ -361,7 +361,7 @@ impl Home {
         let backdrop = resolve(backdrop);
         let poster = resolve(poster);
         (
-            backdrop.unwrap_or_else(|| ImageSource::Image(self.artwork.clone())),
+            backdrop.unwrap_or_else(|| self.artwork.clone()),
             poster,
         )
     }

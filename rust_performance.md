@@ -306,6 +306,66 @@ the paced replay and rapid reversal repeats. GPU p95 and input tails
 improved, with remaining cadence and GPU headroom gaps.
 [Xiaomi Pass 3 captures](screenroom/preview/README.md#gpui-home-rendering-pass-3)
 
+### Pass 4 — Post-Pass-3 experiments
+
+Pass 3 data on the Xiaomi shows Rapid Hero (continuous 2-image crossfade)
+already near the 12 ms headroom target at **12.9–14.7 ms GPU p95**, whereas
+**Paced Hero jumps to 31.2 ms GPU p95** and **Favorites (1-image Earth
+backdrop, no foreground cache) jumps to 43.9 ms GPU p95**, with first-visible
+focus response at **96–100 ms** versus Kotlin's **62 ms** and PSS at
+**157–194 MiB** versus **102–130 MiB**. The Pass 4 experiments target those
+remaining gaps:
+
+1. **Mali DVFS cold-wakeup mitigation (ADPF).** Wire `APerformanceHintManager`
+   via `dlsym` (API 33+, opt-out via `debug.screenroom.adpf=0`) to report frame
+   work durations and fire a boost hint on `KeyDown` after idle so PowerHAL
+   ramps clocks before `Home::render` and Vulkan submit; verify Mali `devfreq`
+   frequencies during paced vs rapid runs.
+2. **Eliminate zero-progress Frame 1.** Seed `HeroFade`, `start_pending_scrolls`,
+   and `focus_spring` by one refresh step (~16 ms) so Frame 1 after a D-pad
+   press renders visible focus, fade, and scroll progress instead of burning a
+   cold frame at `t = 0`.
+3. **Pre-bake media card scrims & rounded corners + fix `shaders.wgsl`
+   opacity-only gradient gate.** Bake the 42%→100% bottom scrim and
+   rounded-corner alpha into the `320×180` BGRA tile decode pass (collapsing 3
+   rounded SDF / `pow(2.4)` draws into 1 `plain` sprite draw), and lift the
+   opacity-only gradient fast path out of `if (unrounded && no_border)` in
+   `shaders.wgsl` so `focus_ring` and fallback cards skip
+   `srgba_to_linear(pow(..., 2.4))`.
+4. **Upgrade fused backdrop & Earth asset.** Downsample `backdrop.jpg`
+   (`1700×1131` → `960×639` on Android, cutting ~11 MiB PSS and 3.7× texture
+   fetch footprint on Favorites); disable blending (`blend: None`) on the opaque
+   fused backdrop, split into branchless 1-image and 2-image pipelines, and
+   hoist normalized UVs and tint alpha into `@vertex` varyings (removing
+   per-fragment `textureDimensions` and divisions).
+5. **Fix `retained.rs` pipeline recompilation & per-frame byte copying.**
+   Persist the composite `RenderPipeline` across layer evictions and
+   `HERO_VISIBLE` toggles, and replace per-frame `Vec<u8>`/`Arc<[u8]>` instance
+   copies with fixed-size 128-bit content hashes.
+6. **Input, CPU prep, and ARMv7 NEON cleanup.** Short-circuit JNI
+   `new KeyEvent()` in `unicode_char_for_key_event` for non-character
+   D-pad/navigation keys, isolate `HeroTitle` into its own `Entity` (like
+   `Clock` and `HeroBackdrop`), and enable `-C target-feature=+neon` for
+   `armv7-linux-androideabi`.
+7. **Follow-up candidates (deferred until measured after items 1–6).** Opaque
+   (`blend: None`) card-interior pipeline for Mali Forward Pixel Kill, hoisting
+   `focus_ring` overlays out of resting shelves to unlock foreground caching on
+   Favorites, and planar YCbCr 4:2:0 (`R8Unorm` + `Rg8Unorm`) hero backdrops if
+   backdrop bandwidth still dominates.
+
+**Pass 4 measured outcome on Xiaomi (`ea9d9cfd...`):** Rapid Hero reached
+**91/92** one-refresh intervals (`16.7 ms` active p95, `1` missed refresh) with
+**7.8 ms median / 8.0 ms p95 GPU render time** (meeting the 12 ms GPU p95
+target) and `154.6 MiB` PSS. Favorites moved from `43.9 ms` to **17.9 ms GPU
+p95** (`145/151` one-refresh, `16.7 ms` active p95, `6` misses, `117.1 MiB` PSS,
+`52.6 ms` input median, `46.8 ms` first-after-idle callback-to-display). Paced
+Hero moved from `31.2 ms` to **23.4 ms GPU p95** (`139/147` one-refresh, `8`
+misses, `67.2 ms` input p90). All three workloads emitted zero idle frames. An
+ADPF A/B (`debug.screenroom.adpf=0`) left GPU p95 unchanged (`18.0 ms`
+Favorites, `23.4 ms` Paced Hero), showing Mali GPU DVFS still accounts for the
+remaining paced-only 18–23 ms GPU p95 tail. See
+[Xiaomi Pass 4 captures](screenroom/preview/README.md#pass-4).
+
 ### End-to-end acceptance
 
 The target is one new frame per refresh while visual changes are active

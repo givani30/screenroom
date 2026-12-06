@@ -517,6 +517,45 @@ An additional eight-second trace of the settled Home showed zero GPUI
 frames. The installed candidate hash matched. Output cadence under motion and
 the 12 ms GPU p95 target remain open.
 
+### Pass 4
+
+The Pass 4 ARMv7 release APK
+`ea9d9cfd957597db57daf3e8bff8ce7112f6810101b34d694fd3cbd4cb8aa0a7`
+(`19,652,020` byte `libscreenroom_ui.so`, built with `-C target-feature=+neon`)
+matched the installed hash on the Xiaomi (SDK 34, Mali-G310 Vulkan, 1920 × 1080
+at 59.94 Hz). It combines Earth downsampling (`960×639`), opaque branchless 1-
+and 2-image fused backdrop pipelines with vertex-interpolated UVs, pre-baked
+`320×180` media tile scrims and rounded corners, the lifted opacity-only
+gradient path in `shaders.wgsl`, persistent composite pipeline + 128-bit
+`BatchHasher` in `retained.rs`, isolated `HeroTitle` entity, 16 ms Frame 1
+animation leads, D-pad JNI keycode short-circuiting, and opt-out-able ADPF
+hints (`debug.screenroom.adpf`).
+
+Logcat confirmed Mali-G310 Vulkan and `ADPF hint session created for tid=31023
+target=12ms`. Visual captures on Favorites and Continue Watching showed clean
+Earth and hero backdrops, baked media scrims and rounded corners, focus rings,
+and titles.
+
+| Workload | One-refresh intervals | Active p95 | Misses | GPU median / p95 (ms) | Input median / p90 (ms) | PSS (KiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| Favorites | 145/151 | 16.7 ms | 6 | 6.0 / 17.9 | 52.6 / 79.1 | 119,866 |
+| Paced hero | 139/147 | 33.4 ms | 8 | 7.8 / 23.4 | 61.5 / 67.2 | 157,334 |
+| Rapid hero | 91/92 | 16.7 ms | 1 | 7.8 / 8.0 | 51.7 / 71.5 | 158,318 |
+
+All three runs presented zero frames in the three-second idle window. Trace
+counters confirmed 159 fused 1-image backdrop draws in Favorites, 153 fused
+draws (75 1-image, 78 2-image) in Paced hero, and 93 fused 1-image draws in
+Rapid hero, with `GPU cache lookup` at `0.2 ms` median / `0.3 ms` p90 (0 cache
+fills/hits in these runs). First-after-idle callback-to-display dropped to
+`46.8 ms` on Favorites and `57.6 ms` on Paced hero.
+
+An ADPF A/B check (`debug.screenroom.adpf=0`) showed GPU p95 was unchanged
+(`18.0 ms` Favorites, `23.4 ms` Paced hero; Favorites `143/149`, 6 misses; Paced
+hero `142/147`, `16.7 ms` active p95, 5 misses, `62.7 ms` first-after-idle
+callback-to-display). Thus the Pass 4 GPU and cadence gains came from the
+shader, backdrop, Earth, tile-baking, NEON, and Frame-1 changes rather than
+ADPF.
+
 ## Media preview
 
 The optimized compatibility APK (`03ac72c4edafade65347628dcb1866bfe4d4feb3f8392c6b3d62da5f542a4df5`) restored Continue Watching above Favorites and SmartTube Recommended on the Xiaomi. Both were absent on the preceding performance build despite TV listings permission already being granted. Restoring the provider's default projection and leaving Watch Next filtering in Rust recovered both rows on cold launch. Trending Movies and Trending TV remained visible. Android Settings opened from Rust Settings and Back returned to the Rust activity.

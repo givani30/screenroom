@@ -260,6 +260,49 @@ static ANDROID_APP: OnceLock<AndroidApp> = OnceLock::new();
 /// Initialised once during `android_main`; read-only thereafter.
 static PLATFORM: OnceLock<Arc<AndroidPlatform>> = OnceLock::new();
 
+fn is_non_character_keycode(key_code: i32) -> bool {
+    use super::keyboard::*;
+    matches!(
+        key_code,
+        AKEYCODE_HOME
+            | AKEYCODE_BACK
+            | AKEYCODE_DPAD_UP
+            | AKEYCODE_DPAD_DOWN
+            | AKEYCODE_DPAD_LEFT
+            | AKEYCODE_DPAD_RIGHT
+            | AKEYCODE_DPAD_CENTER
+            | AKEYCODE_VOLUME_UP
+            | AKEYCODE_VOLUME_DOWN
+            | AKEYCODE_VOLUME_MUTE
+            | AKEYCODE_ALT_LEFT
+            | AKEYCODE_ALT_RIGHT
+            | AKEYCODE_SHIFT_LEFT
+            | AKEYCODE_SHIFT_RIGHT
+            | AKEYCODE_ENTER
+            | AKEYCODE_DEL
+            | AKEYCODE_MENU
+            | AKEYCODE_PAGE_UP
+            | AKEYCODE_PAGE_DOWN
+            | AKEYCODE_ESCAPE
+            | AKEYCODE_FORWARD_DEL
+            | AKEYCODE_CTRL_LEFT
+            | AKEYCODE_CTRL_RIGHT
+            | AKEYCODE_CAPS_LOCK
+            | AKEYCODE_SCROLL_LOCK
+            | AKEYCODE_META_LEFT
+            | AKEYCODE_META_RIGHT
+            | AKEYCODE_FUNCTION
+            | AKEYCODE_SYSRQ
+            | AKEYCODE_BREAK
+            | AKEYCODE_MOVE_HOME
+            | AKEYCODE_MOVE_END
+            | AKEYCODE_INSERT
+            | AKEYCODE_F1..=AKEYCODE_F12
+            | AKEYCODE_NUM_LOCK
+            | AKEYCODE_NUMPAD_ENTER
+    )
+}
+
 /// Get the unicode character produced by an Android key event via JNI.
 ///
 /// This creates a `android.view.KeyEvent` Java object and calls
@@ -596,11 +639,19 @@ fn process_input_events(app: &AndroidApp) {
                             let key_code: u32 = key_event.key_code().into();
                             let meta_state: u32 = key_event.meta_state().0;
 
-                            let unicode_char = unicode_char_for_key_event(
-                                key_code as i32,
-                                action,
-                                meta_state as i32,
-                            );
+                            if action == 0 {
+                                super::adpf::on_input();
+                            }
+
+                            let unicode_char = if is_non_character_keycode(key_code as i32) {
+                                0
+                            } else {
+                                unicode_char_for_key_event(
+                                    key_code as i32,
+                                    action,
+                                    meta_state as i32,
+                                )
+                            };
 
                             if unicode_char != 0 {
                                 log::trace!(
