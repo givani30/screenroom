@@ -9,7 +9,6 @@ use gpui_mobile::android::jni::{activity, with_env};
 use jni::{jni_sig, jni_str, objects::JValue};
 use screenroom_core::launcher::TvApp;
 use screenroom_core::tv_listings::{Listing, ListingsSnapshot};
-use screenroom_media::jellyfin::Credentials;
 use serde::Deserialize;
 
 pub enum HostEvent {
@@ -198,78 +197,6 @@ pub fn launch_listing(listing: &Listing) {
     }) {
         log::error!("Could not open TV listing: {error}");
     }
-}
-
-#[derive(Deserialize)]
-pub struct JellyfinSettings {
-    pub device_id: String,
-    pub address: String,
-    user: Option<String>,
-    token: Option<String>,
-    pub resume: Option<String>,
-}
-
-impl JellyfinSettings {
-    pub fn credentials(&mut self) -> Option<Credentials> {
-        Some(Credentials {
-            user_id: self.user.take()?,
-            token: self.token.take()?,
-        })
-    }
-}
-
-pub fn jellyfin_settings() -> Result<JellyfinSettings, String> {
-    serde_json::from_str(&read_string(jni_str!("jellyfinSettings"))?)
-        .map_err(|error| error.to_string())
-}
-
-pub fn save_jellyfin(address: &str, credentials: Credentials) -> Result<(), String> {
-    let payload = serde_json::json!({"address": address, "user": credentials.user_id, "token": credentials.token});
-    with_env(|env| {
-        let activity = activity(env)?;
-        let payload = env
-            .new_string(payload.to_string())
-            .map_err(|error| error.to_string())?;
-        let saved = env
-            .call_method(
-                &activity,
-                jni_str!("saveJellyfin"),
-                jni_sig!("(Ljava/lang/String;)Z"),
-                &[JValue::Object(&payload)],
-            )
-            .and_then(|result| result.z())
-            .map_err(|error| error.to_string())?;
-        saved
-            .then_some(())
-            .ok_or_else(|| "Could not save Jellyfin credentials".into())
-    })
-}
-
-pub fn save_jellyfin_resume(address: &str, user: &str, resume: &str) {
-    let payload = serde_json::json!({"address": address, "user": user, "resume": resume});
-    send_string(jni_str!("saveJellyfinResume"), &payload.to_string());
-}
-
-pub fn disconnect_jellyfin() -> Result<(), String> {
-    with_env(|env| {
-        let activity = activity(env)?;
-        let saved = env
-            .call_method(
-                &activity,
-                jni_str!("disconnectJellyfin"),
-                jni_sig!("()Z"),
-                &[],
-            )
-            .and_then(|result| result.z())
-            .map_err(|error| error.to_string())?;
-        saved
-            .then_some(())
-            .ok_or_else(|| "Could not disconnect Jellyfin".into())
-    })
-}
-
-pub fn launch_jellyfin(id: &str) {
-    send_string(jni_str!("launchJellyfin"), id);
 }
 
 pub fn launch_app(id: &str) {

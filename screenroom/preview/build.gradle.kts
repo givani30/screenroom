@@ -17,6 +17,27 @@ val localTmdbToken = providers.environmentVariable("SCREENROOM_PREVIEW_TMDB_TOKE
 require(localTmdbToken.isEmpty() || localTmdbToken.matches(Regex("[A-Za-z0-9._-]+"))) {
     "SCREENROOM_PREVIEW_TMDB_TOKEN has an invalid format."
 }
+// Explicit opt-in for embedding the owner's personal TMDB token in the separate
+// optimized preview. The file path is provided; the token value itself is read at
+// build time and never recorded in this repository.
+val personalTmdbTokenFile = providers.gradleProperty("screenroomPersonalTmdbTokenFile")
+    .orElse(providers.environmentVariable("SCREENROOM_PERSONAL_TMDB_TOKEN_FILE"))
+    .orElse("")
+    .get()
+val personalTmdbToken = if (personalTmdbTokenFile.isEmpty()) "" else run {
+    val file = file(personalTmdbTokenFile)
+    check(file.isFile) { "screenroomPersonalTmdbTokenFile does not point to a readable file." }
+    val lines = file.readLines().mapNotNull { line ->
+        val separator = line.indexOf('=')
+        if (separator <= 0) return@mapNotNull null
+        line.substring(0, separator).trim() to line.substring(separator + 1).trim()
+    }.toMap()
+    val token = lines["TMDB_ACCESS_TOKEN"] ?: lines["TVDB_LOCAL_ACCESS_TOKEN"] ?: ""
+    check(token.matches(Regex("[A-Za-z0-9._-]+"))) {
+        "The TMDB token file has no valid TMDB_ACCESS_TOKEN (or TVDB_LOCAL_ACCESS_TOKEN) entry."
+    }
+    token
+}
 
 android {
     namespace = "local.screenroom"
@@ -40,6 +61,11 @@ android {
     buildTypes.named("debug") {
         if (upgradeVersion == null) {
             buildConfigField("String", "TMDB_ACCESS_TOKEN", "\"$localTmdbToken\"")
+        }
+    }
+    buildTypes.named("release") {
+        if (upgradeVersion == null && personalTmdbToken.isNotEmpty()) {
+            buildConfigField("String", "TMDB_ACCESS_TOKEN", "\"$personalTmdbToken\"")
         }
     }
 
