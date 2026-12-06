@@ -153,6 +153,39 @@ presentation to a worker left the median at
 33.4 ms, and the GLES trial still hit invalid pipelines. The preview retains
 synchronous Vulkan presentation.
 
+### Frame preparation and pacing follow-up
+
+A second pass compared the existing Choreographer scheduler with a 16.67 ms
+wall clock and with immediate frame demand paced only by Vulkan FIFO. All
+three used the same scene and artwork at 1920 × 1080.
+
+| Scheduler | Hero at one refresh | Median hero interval | Favorites at one refresh |
+| --- | ---: | ---: | ---: |
+| Choreographer | 49/101 | 33.4 ms | 40/87 |
+| Fixed clock | 46/96 | 33.4 ms | 46/93 |
+| FIFO backpressure | 48/101 | 33.4 ms | 45/92 |
+
+The fixed clock and FIFO-only pacing offered no sustained improvement. The
+preview uses Choreographer. With the opt-in app trace, the instrumented
+Choreographer run spent a median 12.9 ms preparing each drawn hero frame and
+11.5 ms rendering and presenting it. The benchmark now reports these phases
+and the SurfaceFlinger ready-to-display split directly from `--trace` captures.
+
+The shelf-cache APK `21fefa34e6248396f6fa172035891e41d4bcc95da1cfaacc0cd495c2ab9721c1`
+reuses the layout and paint of resting shelf cards with stable bounds,
+artwork, labels, and progress. In the instrumented hero comparison, median
+preparation dropped from 12.9 to 9.1 ms. Median render and present time rose
+from 11.5 to 15.3 ms, and the total frame callback median stayed at 25.1 ms.
+The hero reached one refresh on 50/102 active intervals and Favorites on
+45/97. Both retained a 33.4 ms median and presented zero idle frames. The
+Linux fixture matched the previous hero capture pixel for pixel in the
+compared crop excluding the clock. The shelf cache and the trace markers
+are enabled in the installed Vulkan preview.
+
+The [next performance experiments](../../rust_performance.md#next-performance-experiments)
+target the remaining preparation cost and the time between GPU submission
+and display.
+
 ## Media preview
 
 The optimized compatibility APK (`03ac72c4edafade65347628dcb1866bfe4d4feb3f8392c6b3d62da5f542a4df5`) restored Continue Watching above Favorites and SmartTube Recommended on the Xiaomi. Both were absent on the preceding performance build despite TV listings permission already being granted. Restoring the provider's default projection and leaving Watch Next filtering in Rust recovered both rows on cold launch. Trending Movies and Trending TV remained visible. Android Settings opened from Rust Settings and Back returned to the Rust activity.

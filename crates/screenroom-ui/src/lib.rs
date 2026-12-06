@@ -45,6 +45,17 @@ struct AppArtwork {
     banner: bool,
 }
 
+fn same_image(left: &Option<ImageSource>, right: &Option<ImageSource>) -> bool {
+    match (left, right) {
+        (Some(ImageSource::Image(left)), Some(ImageSource::Image(right))) => {
+            Arc::ptr_eq(left, right)
+        }
+        (Some(ImageSource::Render(left)), Some(ImageSource::Render(right))) => left.id == right.id,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// A scroll movement requested by focus, applied smoothly during the next render.
 struct ScrollPending {
     handle: ScrollHandle,
@@ -167,6 +178,8 @@ struct Home {
     move_scroll: ScrollHandle,
     drawer_scroll: ScrollHandle,
     horizontal_scroll: BTreeMap<String, ScrollHandle>,
+    shelf_cards: BTreeMap<String, BTreeMap<String, CachedShelfCard>>,
+    shelf_card_frame: u64,
     listings: BTreeMap<String, Listing>,
     listing_shelves: Vec<Shelf>,
     #[cfg(target_os = "android")]
@@ -300,6 +313,8 @@ impl Home {
             move_scroll: ScrollHandle::new(),
             drawer_scroll: ScrollHandle::new(),
             horizontal_scroll: BTreeMap::new(),
+            shelf_cards: BTreeMap::new(),
+            shelf_card_frame: 0,
             listings: BTreeMap::new(),
             listing_shelves: Vec::new(),
             #[cfg(target_os = "android")]
@@ -765,17 +780,18 @@ impl Home {
         cx.stop_propagation();
     }
 
-    fn shelf_card_window(&self, shelf: &Shelf, window: &Window) -> (f32, std::ops::Range<usize>) {
+    fn shelf_card_window(
+        shelf: &Shelf,
+        scroll: Option<&ScrollHandle>,
+        window: &Window,
+    ) -> (f32, std::ops::Range<usize>) {
         let card_width = if shelf.id == "favorites" {
             7.875
         } else {
             12.375
         };
         let row_width = (window.viewport_size().width - window.rem_size() * 4.5).max(px(0.0));
-        let offset = self
-            .horizontal_scroll
-            .get(&shelf.id)
-            .map_or(px(0.0), |scroll| -scroll.offset().x);
+        let offset = scroll.map_or(px(0.0), |scroll| -scroll.offset().x);
         let stride = window.rem_size() * (card_width + 0.875);
         let first = ((offset / stride).floor() as usize).saturating_sub(2);
         let end = (((offset + row_width) / stride).ceil() as usize).saturating_add(2);
@@ -1178,12 +1194,38 @@ fn focus_ring(radius: f32, fraction: f32) -> gpui::Div {
         ))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum CardKind {
     App,
     AppBanner,
     Media,
     Action,
+}
+
+struct ShelfCard {
+    label: String,
+    kind: CardKind,
+    artwork: Option<ImageSource>,
+    progress: Option<f32>,
+}
+
+impl Render for ShelfCard {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        card(
+            "resting-card",
+            &self.label,
+            false,
+            self.kind,
+            self.artwork.clone(),
+            self.progress,
+            false,
+        )
+    }
+}
+
+struct CachedShelfCard {
+    content: Entity<ShelfCard>,
+    frame: u64,
 }
 
 fn card(
@@ -1468,6 +1510,8 @@ impl Render for Home {
                 cx,
             );
         });
+        self.shelf_card_frame += 1;
+        let shelf_card_frame = self.shelf_card_frame;
         let view = div()
             .id("screenroom-home")
             .role(gpui::Role::Group)
@@ -1603,7 +1647,8 @@ impl Render for Home {
                                 }
                                 _ => None,
                             };
-                            let (card_width, visible_cards) = self.shelf_card_window(shelf, window);
+                            let (card_width, visible_cards) = Self::shelf_card_window(shelf, self.horizontal_scroll.get(&shelf.id), window);
+                            let cached_cards = self.shelf_cards.entry(shelf.id.clone()).or_default();
                             div()
                                 .flex()
                                 .flex_col()
@@ -1706,6 +1751,47 @@ impl Render for Home {
                                                 .listings
                                                 .get(item)
                                                 .and_then(|listing| listing.progress);
+                                            let kind = match shelf.id.as_str() {
+                                                "favorites" if app_artwork.is_some_and(|artwork| artwork.banner) => {
+                                                    CardKind::AppBanner
+                                                }
+                                                "favorites" => CardKind::App,
+                                                _ => CardKind::Media,
+                                            };
+                                            let contents = if focused || exiting {
+                                                card(item.clone(), label, focused, kind, icon, progress, true)
+                                                    .into_any_element()
+                                            } else {
+                                                let new_card = || ShelfCard {
+                                                    label: label.to_owned(),
+                                                    kind,
+                                                    artwork: icon.clone(),
+                                                    progress,
+                                                };
+                                                let cached = cached_cards
+                                                    .entry(item.clone())
+                                                    .or_insert_with(|| CachedShelfCard {
+                                                        content: cx.new(|_| new_card()),
+                                                        frame: shelf_card_frame,
+                                                    });
+                                                let current = cached.content.read(cx);
+                                                if current.label != label
+                                                    || current.kind != kind
+                                                    || current.progress != progress
+                                                    || !same_image(&current.artwork, &icon)
+                                                {
+                                                    // A new view identity updates the cached paint
+                                                    // in this frame, including newly loaded artwork.
+                                                    cached.content = cx.new(|_| new_card());
+                                                }
+                                                cached.frame = shelf_card_frame;
+                                                cached.content.clone().cached(
+                                                    gpui::StyleRefinement::default()
+                                                        .flex_none()
+                                                        .w(rems(card_width))
+                                                        .h(rems(card_width * 9.0 / 16.0)),
+                                                ).into_any_element()
+                                            };
                                             Self::home_button(
                                                 label,
                                                 Focus::Shelf {
@@ -1713,25 +1799,7 @@ impl Render for Home {
                                                     item: Some(item.clone()),
                                                 },
                                                 focused,
-                                                card(
-                                                    item.clone(),
-                                                    label,
-                                                    focused,
-                                                    match shelf.id.as_str() {
-                                                        "favorites"
-                                                            if app_artwork.is_some_and(
-                                                                |artwork| artwork.banner,
-                                                            ) =>
-                                                        {
-                                                            CardKind::AppBanner
-                                                        }
-                                                        "favorites" => CardKind::App,
-                                                        _ => CardKind::Media,
-                                                    },
-                                                    icon,
-                                                    progress,
-                                                    focused || exiting,
-                                                ),
+                                                contents,
                                                 cx,
                                             ).into_any_element()
                                         })),
@@ -1977,6 +2045,10 @@ impl Render for Home {
             }
             _ => view,
         };
+        self.shelf_cards.retain(|_, cards| {
+            cards.retain(|_, card| card.frame == shelf_card_frame);
+            !cards.is_empty()
+        });
         let view = view.when_some(self.settings_controls(), |view, (title, controls)| {
             let panel = settings::element(
                 title,

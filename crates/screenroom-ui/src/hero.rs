@@ -1,7 +1,6 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
+
+use crate::same_image;
 
 use gpui::{
     Context, ImageSource, IntoElement, ObjectFit, Pixels, Render, Size, Window, div, img,
@@ -147,17 +146,6 @@ impl HeroFade {
     }
 }
 
-fn same_image(left: &Option<ImageSource>, right: &Option<ImageSource>) -> bool {
-    match (left, right) {
-        (Some(ImageSource::Image(left)), Some(ImageSource::Image(right))) => {
-            Arc::ptr_eq(left, right)
-        }
-        (Some(ImageSource::Render(left)), Some(ImageSource::Render(right))) => left.id == right.id,
-        (None, None) => true,
-        _ => false,
-    }
-}
-
 // Compose's default tween easing, cubic Bézier (0.4, 0, 0.2, 1).
 fn fast_out_slow_in(progress: f32) -> f32 {
     if progress <= 0.0 {
@@ -182,6 +170,7 @@ fn fast_out_slow_in(progress: f32) -> f32 {
 mod tests {
     use super::*;
     use gpui::{Image, ImageFormat};
+    use std::sync::Arc;
 
     fn image(id: u8) -> Option<ImageSource> {
         Some(ImageSource::Image(Arc::new(Image::from_bytes(
