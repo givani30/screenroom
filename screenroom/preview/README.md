@@ -281,6 +281,56 @@ input-to-display does not regress. Per the plan this stops the host
 migration; the next experiment is GPU timestamps on the existing Vulkan
 path to see whether reducing GPU work shortens the fence wait.
 
+### GPU foreground caching (Pass 1)
+
+Android Home with a media hero retains one contiguous run of repeated
+foreground draw batches in a Vulkan texture. A hit replaces the run with
+one scissored, native-resolution composite at the same point in draw order.
+The hero fade and changing focus still draw directly. Moving shelves, new
+artwork, text, progress, style, and clipping changes change the batch
+inputs. The cache holds one 8,294,400-byte texture at 1920 × 1080 under an
+8 MiB limit. It drops the texture on resize, surface teardown, or device
+recovery. The Earth backdrop uses direct rendering. Early Favorites
+profiling found nine fills for one hit, which led to that eligibility rule.
+
+The optimized ARMv7 release APK
+`a54c0d500df4356f21a0169fe7c092f9f5a15f71344acc1acb40a8988a41a147`
+was signed and installed with a matching hash. Both arms used the
+NativeActivity SurfaceFlinger layer, Mali-G310 Vulkan at 1920 × 1080, and
+59.94 Hz. The comparison used the same APK, artwork, and D-pad workloads.
+
+| Workload | One-refresh intervals, direct → cached | Active missed refreshes | GPU median / p95 | Input median / p90 |
+| --- | --- | --- | --- | --- |
+| Paced hero | 51/104 → 79/112 | 54 → 38 | 23.7 / 50.5 → 18.4 / 53.3 ms | 102.5 / 113.0 → 90.9 / 96.7 ms |
+| Rapid hero | 38/79 → 57/86 | 41 → 31 | 24.7 / 24.8 → 19.4 / 19.5 ms | 74.6 / 111.8 → 64.1 / 94.4 ms |
+
+Paced hero preparation measured 9.1 → 8.4 ms at the median and host present
+measured 11.5 → 8.6 ms. Both hero workloads moved from a 33.4 ms to a
+16.7 ms median presentation interval. The active p95 remained at 33.4 ms.
+Favorites used direct drawing in both arms and landed 46/93 and 47/95
+intervals within one refresh, with median input estimates of 94.8 and
+95.4 ms. All six first runs presented zero frames in their three-second idle
+windows. A second paced hero pair landed 47/102 → 71/107 within one refresh
+and repeated the 23.7 → 18.4 ms GPU median. The cached repeat recorded one
+idle frame. Post-workload PSS was 161.1 → 162.3 MiB for paced hero and
+167.8 → 166.5 MiB for rapid hero. These are process snapshots. The retained
+texture has its own 7.9 MiB allocation while live.
+Vulkan timestamps span the render passes, including a fill when it occurs.
+The benchmark correlates input with SurfaceFlinger presentation, and active
+statistics exclude gaps of 100 ms or more. The installed Kotlin reference
+had a 16.7 ms active p95 across all three workloads.
+
+The paced and rapid hero screenshots from the first pairs matched within
+0.02 RGB levels RMS after excluding the clock. A separate scrolling run
+recorded 6 fills and 103 hits. Later screenshot pairs drifted as artwork
+changed, and the extended scale and launch-return sequence did not yield
+matched captures. The Linux fixture built and the workspace tests passed.
+
+Set `adb shell setprop debug.screenroom.gpu_cache 0` for direct drawing.
+The benchmark restarts the process and reports cache fills, hits, and GPU
+timestamps with `--trace`. Restore default caching with
+`adb shell 'setprop debug.screenroom.gpu_cache ""'`.
+
 ## Media preview
 
 The optimized compatibility APK (`03ac72c4edafade65347628dcb1866bfe4d4feb3f8392c6b3d62da5f542a4df5`) restored Continue Watching above Favorites and SmartTube Recommended on the Xiaomi. Both were absent on the preceding performance build despite TV listings permission already being granted. Restoring the provider's default projection and leaving Watch Next filtering in Rust recovered both rows on cold launch. Trending Movies and Trending TV remained visible. Android Settings opened from Rust Settings and Back returned to the Rust activity.

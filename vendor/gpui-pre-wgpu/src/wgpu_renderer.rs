@@ -18,6 +18,13 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
+mod retained;
+#[cfg(target_os = "android")]
+mod timing;
+
+#[cfg(target_os = "android")]
+pub use retained::set_screenroom_hero_visible;
+
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
@@ -197,6 +204,9 @@ struct WgpuResources {
     path_intermediate_view: Option<wgpu::TextureView>,
     path_msaa_texture: Option<wgpu::Texture>,
     path_msaa_view: Option<wgpu::TextureView>,
+    retention: retained::Retention,
+    #[cfg(target_os = "android")]
+    timing: Option<timing::GpuTiming>,
 }
 
 struct CachedTextureBindGroup {
@@ -210,6 +220,7 @@ impl WgpuResources {
         self.path_intermediate_view = None;
         self.path_msaa_texture = None;
         self.path_msaa_view = None;
+        self.retention = retained::Retention::default();
     }
 }
 
@@ -1157,6 +1168,7 @@ impl WgpuRenderer {
         self.is_bgr = is_bgr;
         if let Some(core) = self.core_mut() {
             core.is_bgr = is_bgr;
+            core.resources.retention = retained::Retention::default();
         }
     }
 
@@ -1176,6 +1188,7 @@ impl WgpuRenderer {
             return;
         };
         let resources = &mut core.resources;
+        resources.retention = retained::Retention::default();
         resources.pipelines = WgpuRendererCore::create_pipelines(
             &resources.device,
             &resources.bind_group_layouts,
@@ -1247,6 +1260,7 @@ impl WgpuRenderer {
             self.device_errors
                 .observe_error(&mut self.observed_error_generation)
         }) {
+            core.resources.retention = retained::Retention::default();
             self.failed_frame_count += 1;
             log::error!(
                 "GPU error during frame (failure {} of 10): {error}",
@@ -1449,6 +1463,8 @@ impl WgpuRendererCore {
 
         Self {
             resources: WgpuResources {
+                #[cfg(target_os = "android")]
+                timing: None,
                 device,
                 queue,
                 pipelines,
@@ -1463,6 +1479,7 @@ impl WgpuRendererCore {
                 path_intermediate_view: None,
                 path_msaa_texture: None,
                 path_msaa_view: None,
+                retention: retained::Retention::default(),
             },
             atlas,
             path_globals_offset,
@@ -1589,6 +1606,7 @@ impl WgpuRendererCore {
 
         self.record_frame(scene, target_view, size, clear_color)
             .inspect_err(|_| {
+                self.resources.retention = retained::Retention::default();
                 // Queue writes are staged before encoding; flush them even if the frame fails.
                 self.resources.queue.submit(std::iter::empty());
             })
@@ -1663,6 +1681,58 @@ impl WgpuRendererCore {
                     label: Some("main_encoder"),
                 });
 
+        #[cfg(target_os = "android")]
+        let timing = if FrameTrace::enabled()
+            && scene.paths.is_empty()
+            && self
+                .resources
+                .device
+                .features()
+                .contains(wgpu::Features::TIMESTAMP_QUERY)
+        {
+            let resources = &mut self.resources;
+            let timing = resources
+                .timing
+                .get_or_insert_with(|| timing::GpuTiming::new(&resources.device, &resources.queue));
+            timing.acquire(&resources.device).cloned()
+        } else {
+            None
+        };
+        let mut cached_batches = Vec::new();
+        let reuse = if retained::enabled()
+            && self.adapter_info.backend == wgpu::Backend::Vulkan
+            && scene.paths.is_empty()
+        {
+            let mut retention = std::mem::take(&mut self.resources.retention);
+            cached_batches = batches.by_ref().collect::<Vec<_>>();
+            let reuse = retention.prepare(self, scene, &cached_batches, size, quads_to_skip);
+            self.resources.retention = retention;
+            if let Some(reuse) = &reuse {
+                if reuse.fill {
+                    let _trace = FrameTrace::begin(c"GPU cache fill");
+                    let mut pass = self.resources.retention.fill_pass(
+                        &mut encoder,
+                        #[cfg(target_os = "android")]
+                        timing.as_ref().map(|slot| slot.writes(true, false)),
+                    );
+                    for batch in &cached_batches[reuse.range.clone()] {
+                        self.draw_regular_batch(
+                            &instance_bindings,
+                            batch,
+                            quads_to_skip,
+                            &mut pass,
+                        )?;
+                    }
+                } else {
+                    let _trace = FrameTrace::begin(c"GPU cache hit");
+                }
+            }
+            reuse
+        } else {
+            self.resources.retention = retained::Retention::default();
+            None
+        };
+
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
@@ -1675,103 +1745,66 @@ impl WgpuRendererCore {
                     },
                     depth_slice: None,
                 })],
+                #[cfg(target_os = "android")]
+                timestamp_writes: timing
+                    .as_ref()
+                    .map(|slot| slot.writes(!reuse.as_ref().is_some_and(|reuse| reuse.fill), true)),
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
 
-            for batch in batches {
-                match batch {
-                    PrimitiveBatch::Quads(range) => self.draw_instances(
-                        &instance_bindings.quads,
-                        &self.resources().pipelines.quads,
-                        instance_range(range.start.max(quads_to_skip)..range.end),
-                        &mut pass,
-                    ),
-                    PrimitiveBatch::Shadows(range) => self.draw_instances(
-                        &instance_bindings.shadows,
-                        &self.resources().pipelines.shadows,
-                        instance_range(range),
-                        &mut pass,
-                    ),
-                    PrimitiveBatch::Paths(range) => {
-                        let paths = &scene.paths[range];
-                        if paths.is_empty() {
-                            continue;
+            for (index, batch) in cached_batches.into_iter().chain(batches).enumerate() {
+                if let Some(reuse) = &reuse {
+                    if index == reuse.range.start {
+                        #[cfg(target_os = "android")]
+                        if FrameTrace::enabled() {
+                            FrameTrace::counter(
+                                c"GPU cached batches composed",
+                                reuse.range.len() as i64,
+                            );
                         }
+                        self.resources.retention.composite(&mut pass);
+                    }
+                    if reuse.range.contains(&index) {
+                        continue;
+                    }
+                }
+                if let PrimitiveBatch::Paths(range) = &batch {
+                    let paths = &scene.paths[range.clone()];
+                    if paths.is_empty() {
+                        continue;
+                    }
 
-                        drop(pass);
-                        let rasterized = self.draw_paths_to_intermediate(
-                            &mut encoder,
-                            paths,
-                            &mut instance_offset,
-                        )?;
+                    drop(pass);
+                    let rasterized =
+                        self.draw_paths_to_intermediate(&mut encoder, paths, &mut instance_offset)?;
 
-                        pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("main_pass_continued"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: frame_view,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Load,
-                                    store: wgpu::StoreOp::Store,
-                                },
-                                depth_slice: None,
-                            })],
-                            depth_stencil_attachment: None,
-                            ..Default::default()
-                        });
+                    pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("main_pass_continued"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: frame_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: None,
+                        ..Default::default()
+                    });
 
-                        if rasterized {
-                            self.draw_paths_from_intermediate(
-                                paths,
-                                &mut instance_offset,
-                                &mut pass,
-                            )?;
-                        }
+                    if rasterized {
+                        self.draw_paths_from_intermediate(paths, &mut instance_offset, &mut pass)?;
                     }
-                    PrimitiveBatch::Underlines(range) => self.draw_instances(
-                        &instance_bindings.underlines,
-                        &self.resources().pipelines.underlines,
-                        instance_range(range),
-                        &mut pass,
-                    ),
-                    PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                        self.draw_sprites(
-                            &instance_bindings.monochrome_sprites,
-                            texture_id,
-                            &self.resources().pipelines.mono_sprites,
-                            instance_range(range),
-                            &mut pass,
-                        )?;
-                    }
-                    PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                        let resources = self.resources();
-                        self.draw_sprites(
-                            &instance_bindings.subpixel_sprites,
-                            texture_id,
-                            resources
-                                .pipelines
-                                .subpixel_sprites
-                                .as_ref()
-                                .unwrap_or(&resources.pipelines.mono_sprites),
-                            instance_range(range),
-                            &mut pass,
-                        )?;
-                    }
-                    PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                        self.draw_sprites(
-                            &instance_bindings.polychrome_sprites,
-                            texture_id,
-                            &self.resources().pipelines.poly_sprites,
-                            instance_range(range),
-                            &mut pass,
-                        )?;
-                    }
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
-                    PrimitiveBatch::Surfaces(_surfaces) => {}
+                } else {
+                    self.draw_regular_batch(&instance_bindings, &batch, quads_to_skip, &mut pass)?;
                 }
             }
+        }
+        #[cfg(target_os = "android")]
+        if let Some(slot) = &timing {
+            slot.resolve(&mut encoder);
         }
         drop(encode_commands);
 
@@ -1780,7 +1813,77 @@ impl WgpuRendererCore {
             .resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
+        #[cfg(target_os = "android")]
+        if let Some(slot) = &timing {
+            self.resources.timing.as_ref().unwrap().read(slot);
+        }
         Ok(submission)
+    }
+
+    fn draw_regular_batch(
+        &self,
+        instance_bindings: &InstanceBindings,
+        batch: &PrimitiveBatch,
+        quads_to_skip: usize,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) -> Result<()> {
+        match batch {
+            PrimitiveBatch::Quads(range) => self.draw_instances(
+                &instance_bindings.quads,
+                &self.resources().pipelines.quads,
+                instance_range(range.start.max(quads_to_skip)..range.end),
+                pass,
+            ),
+            PrimitiveBatch::Shadows(range) => self.draw_instances(
+                &instance_bindings.shadows,
+                &self.resources().pipelines.shadows,
+                instance_range(range.clone()),
+                pass,
+            ),
+            PrimitiveBatch::Underlines(range) => self.draw_instances(
+                &instance_bindings.underlines,
+                &self.resources().pipelines.underlines,
+                instance_range(range.clone()),
+                pass,
+            ),
+            PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                self.draw_sprites(
+                    &instance_bindings.monochrome_sprites,
+                    *texture_id,
+                    &self.resources().pipelines.mono_sprites,
+                    instance_range(range.clone()),
+                    pass,
+                )?;
+            }
+            PrimitiveBatch::SubpixelSprites { texture_id, range } => {
+                let resources = self.resources();
+                self.draw_sprites(
+                    &instance_bindings.subpixel_sprites,
+                    *texture_id,
+                    resources
+                        .pipelines
+                        .subpixel_sprites
+                        .as_ref()
+                        .unwrap_or(&resources.pipelines.mono_sprites),
+                    instance_range(range.clone()),
+                    pass,
+                )?;
+            }
+            PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                self.draw_sprites(
+                    &instance_bindings.polychrome_sprites,
+                    *texture_id,
+                    &self.resources().pipelines.poly_sprites,
+                    instance_range(range.clone()),
+                    pass,
+                )?;
+            }
+            // Surfaces are macOS-only for video playback and are not
+            // implemented by the WGPU renderer.
+            PrimitiveBatch::Surfaces(_surfaces) => {}
+            PrimitiveBatch::Paths(_) => unreachable!("paths require their own pass"),
+        }
+        Ok(())
     }
 
     fn write_instances(
