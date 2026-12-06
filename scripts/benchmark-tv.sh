@@ -85,7 +85,16 @@ if $trace; then
     "${device[@]}" shell atrace -b 8192 -a "$package" --async_start gfx input view >/dev/null
     trap '"${device[@]}" shell atrace --async_stop > "$output.trace"' EXIT
 fi
+# A smooth paced sequence can exceed SurfaceFlinger's 127-frame history.
+# Read once during the sequence while the device-side input loop continues.
+if [[ $workload != rapid-hero ]]; then
+    (sleep 2.5; "${device[@]}" shell "dumpsys SurfaceFlinger --latency '$layer'" > "$output.mid-latency") &
+    mid_reader=$!
+else
+    : > "$output.mid-latency"
+fi
 "${device[@]}" shell "for key in $keys; do input keyevent \"\$key\"; sleep $pause; done"
+if [[ -n ${mid_reader:-} ]]; then wait "$mid_reader"; fi
 if [[ $workload == rapid-hero ]]; then
     sleep 0.4
 fi
@@ -121,6 +130,13 @@ def surface_timestamps(suffix):
 
 
 period, timestamps = surface_timestamps("latency")
+history_may_wrap = len(timestamps) >= 127
+mid_file = Path(f"{prefix}.mid-latency")
+if mid_file.exists() and mid_file.stat().st_size:
+    _, early = surface_timestamps("mid-latency")
+    if early:
+        history_may_wrap = len(early) >= 127
+        timestamps = sorted(set(early).union(timestamps), key=lambda row: row[1])
 frames = sorted({presented for _, presented, _ in timestamps})
 if period <= 0 or len(frames) < 2:
     sys.exit("SurfaceFlinger returned too few valid frames.")
@@ -140,6 +156,9 @@ print(
     f"{len(intervals) - len(active)} intervals ≥100 ms, {idle_frames} frames in 3 s idle"
 )
 print(f"Active presentation p95 {p95_interval:.1f} ms, {missed_refreshes} missed refreshes")
+for refreshes in sorted({round(ms * 1e6 / period) for ms in active}):
+    count = sum(round(ms * 1e6 / period) == refreshes for ms in active)
+    print(f"{refreshes} refresh intervals: {count}")
 
 if traced == "true":
     stages = [(desired, presented, ready) for desired, presented, ready in timestamps
@@ -302,6 +321,21 @@ if traced == "true":
             samples = sorted(samples)
             p90 = samples[math.ceil(0.9 * len(samples)) - 1]
             print(f"{label}: median {statistics.median(samples):.1f} ms, p90 {p90:.1f} ms")
+        # The workload starts from rest. Classify using the entire display
+        # history, so a missing fence match cannot create an artificial gap.
+        prior = dict(zip(frames[1:], frames))
+        groups = {"first after idle": [], "sustained": []}
+        for index, matches in candidates.items():
+            if len(matches) == 1:
+                presented = ready_rows[index][1]
+                if presented not in prior and history_may_wrap:
+                    continue  # Oldest surviving frame may be mid-animation.
+                first = presented not in prior or presented - prior[presented] >= 100_000_000
+                groups["first after idle" if first else "sustained"].append(matches[0][1])
+        for label, samples in groups.items():
+            if samples:
+                print(f"GPUI callback to display ({label}): {len(samples)} frames, "
+                      f"median {statistics.median(samples):.1f} ms")
 
     gpu_times = sorted(value / 1e6 for value in counters["GPU render elapsed ns"])
     if gpu_times:
@@ -318,6 +352,8 @@ if traced == "true":
     # which the set above deduplicates.
     latencies = []
     for event in sorted(deliveries):
+        if history_may_wrap and stages and event < stages[0][0]:
+            continue  # SurfaceFlinger's ring may have dropped the response.
         after = [row for row in stages if row[0] > event]
         if after:
             latencies.append((after[0][1] - event) / 1e6)

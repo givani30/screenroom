@@ -257,6 +257,55 @@ or a higher submit rate with the same display cadence. If the surface
 path changes, exercise recreation, background and return, IME, and
 accessibility before making it the default.
 
+### Pass 3 — GPUI Home rendering
+
+**Recommendation.** Compare two ways of drawing one complete Home interaction
+on the Xiaomi before investing in another general renderer change. Pass 1
+moved paced hero from 51/104 to 79/112 one-refresh intervals by changing
+what gets drawn. Favorites still draws directly: the early cache trial
+filled nine times for one hit.
+
+1. **Give GPUI Home a retained scene with explicit moving parts.** Keep GPUI
+   layout and input handling. At layout or content change, produce stable
+   shelf geometry, artwork handles and text runs; on animation ticks update
+   just scroll offsets, the entering/exiting focus treatments, title and
+   fade progress. Keep focus out of resting card content so moving it does
+   not invalidate a row. Reuse geometry or small bounded surfaces where
+   their lifetime justifies it. This targets Favorites as well as hero and
+   avoids inferring stability from consecutive renderer batches. It can
+   save preparation yet still shade too many pixels. Check GPU time and
+   displayed frames before expanding the scene to other routes.
+2. **Fuse backdrop composition into a single draw.** A smaller independent
+   option if fixed-scene attribution implicates the backdrop: sample the two
+   cropped hero images, apply the current blend and tint in one fragment
+   operation, and draw the result at output resolution. Use one image at
+   rest. Validate crop, color space, gradient, Earth fallback and interrupted
+   fades against the existing output. This can remove overlapping draws;
+   the two texture reads during a fade remain. It has limited scope if the
+   worst frames are first-frame wakeups or foreground cache fills.
+
+**Decision sequence.** First replay identical populated content and D-pad
+timings on the current release and Kotlin reference. Separate the first
+frame after idle from sustained motion, using the existing fence trace.
+On the Rust build, replay the sequence with backdrop, tint and foreground
+omitted one at a time. Prioritize a retained scene if redrawing stable
+foreground content accounts for missed refreshes during focus or scroll.
+Prioritize backdrop fusion if backdrop and tint dominate hero frames.
+Validate the selected change against the Rust control with all layers visible.
+
+Use the existing paced Favorites, paced hero, rapid reversal and idle
+workloads at 1080p. Record first visible focus response, input p90, missed
+refreshes, display interval distribution and PSS for control and candidate. Report GPU
+timing only where comparable. Require a repeatable reduction in misses
+across the affected workloads with preserved visuals, input tails and idle
+behavior before adoption. Keep the 16.68 ms display and 12 ms p95 GPU
+headroom targets separate.
+
+Backdrop fusion reduced misses in all three Xiaomi workloads, including
+the paced replay and rapid reversal repeats. GPU p95 and input tails
+improved, with remaining cadence and GPU headroom gaps.
+[Xiaomi Pass 3 captures](screenroom/preview/README.md#gpui-home-rendering-pass-3)
+
 ### End-to-end acceptance
 
 The target is one new frame per refresh while visual changes are active

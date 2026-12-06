@@ -436,6 +436,87 @@ held near 60 ms. All four samples returned zero idle frames. These runs
 used different artwork by design, so the frame count and GPU timings
 describe the visible artwork change together.
 
+### GPUI Home rendering (Pass 3)
+
+The Xiaomi replay used populated Favorites and Continue Watching at
+1920 × 1080 and 59.94 Hz. The installed Rust control was the Pass 2
+artwork build above. The Kotlin reference APK was
+`1043c532c8db2095f2d513249681c490277a07f77f130ff4083bd88bfe40152a`.
+The visible content matched in the exercised rows, with differences in
+title wrapping and focus styling between implementations.
+
+| Drawn scene | Favorites misses | Paced hero misses | Rapid hero misses |
+|---|---:|---:|---:|
+| Rust control | 52 | 24 | 25 |
+| Kotlin reference | 12 | 0 | 0 |
+| Rust without backdrop images | 42 | 9 | 4 |
+| Rust without tint | 13 | 10 | 4 |
+| Rust without foreground | 8 | 12 | 1 |
+
+Omission runs used `debug.screenroom.omit` with `backdrop`, `tint`, or
+`foreground` and restarted the process between runs. Clear the property
+with `adb shell 'setprop debug.screenroom.omit ""'`. The foreground
+experiment kept layout and input but hid the visible focus treatment.
+The benchmark now samples SurfaceFlinger during paced runs as well as
+afterward to recover history when the 127-frame buffer wraps. This recovered
+all six Kotlin paced hero responses and 150 one-refresh intervals.
+
+Rust fence matches put median callback-to-display at 91 ms for the
+first frame after idle and 76 ms during sustained Favorites motion.
+Paced hero measured 89 and 62 ms. A separate Favorites screen recording
+measured the first visible focus change at 110 ms on Rust and 62 ms on
+Kotlin. These are capture estimates.
+
+The candidate fused backdrop art and tint into one draw on Vulkan. The
+installed test APK hash matched
+`8c08b9ef34c7012ec616374b038220d1b2830459265a20f1dfcfc1fc694a54e1`.
+
+| Workload | One-refresh intervals, control → candidate | Misses | Input p90 (ms) | GPU p95 (ms) | PSS (MiB) |
+|---|---:|---:|---:|---:|---:|
+| Favorites | 45/92 → 98/114 | 52 → 26 | 109.4 → 100.0 | 60.4 → 45.5 | 149 → 149 |
+| Paced hero | 57/78 → 85/94 | 24 → 13 | 95.9 → 77.6 | 53.3 → 36.3 | 157 → 155 |
+| Rapid hero | 51/75 → 79/82 | 25 → 4 | 98.6 → 71.1 | 19.5 → 13.5 | 205 → 162 |
+
+All six samples drew zero idle frames. Trace counters confirmed single-image
+fusion in all three candidate workloads. Settled Earth and both hero
+screenshots matched the control in the sampled backdrop region to within
+0.05 RGB levels on average on a 0–255 scale. First visible Favorites focus
+response in a separate video sample was 100 ms with the candidate.
+The repeat with an added ordering guard missed 21, 19, and 23 refreshes
+respectively. The guard allowed fusion on only 30 paced hero and 14
+rapid hero frames. Rapid hero GPU p95 returned to 19.5 ms.
+
+The revised compositor handles shelf sprites that GPUI orders between
+the two backdrop images. The test APK was
+`87c4311dc45a7d7fb01335c6a4dd62a6784d19377c598f55d86e3123d9ae1b37`.
+
+| Workload | One-refresh intervals | Misses | Input p90 (ms) | GPU p95 (ms) | PSS (MiB) |
+|---|---:|---:|---:|---:|---:|
+| Favorites | 113/124 | 17 | 101.3 | 43.9 | 157 |
+| Paced hero | 93/100 | 8 | 78.9 | 31.2 | 162 |
+| Rapid hero | 77/83 | 8 | 81.8 | 14.7 | 168 |
+
+A separate rapid hero run recorded 90/92 one-refresh intervals, 5 misses,
+56.0 ms input p90, and 12.9 ms GPU p95. The trace confirmed 74 fused
+two-image draws. All runs drew zero frames during the three-second idle
+sample. The first visible Favorites response measured 96 ms.
+Settled Earth and both hero backdrop samples differed by less than 0.5
+RGB levels on average on a 0–255 scale. A screen recording of the
+reversal showed the blend progressing in both directions. The desktop
+UI tests also passed, including the fade reversal continuity test.
+In a separate immediate reversal capture, the estimated blend peaked at
+0.81 and returned through intermediate values toward the original image.
+
+The paired repeat reproduced the result. Favorites missed 52 → 20
+refreshes and paced hero missed 26 → 10. Input p90 was 120 → 96 ms
+and 98 → 78 ms, respectively. PSS was 157 → 194 MiB for Favorites and
+164 → 157 MiB for hero. The Favorites memory measurement varied between
+runs. Paced hero presented one frame in its three-second idle sample near
+the clock minute boundary. The source of that frame was outside the trace.
+An additional eight-second trace of the settled Home showed zero GPUI
+frames. The installed candidate hash matched. Output cadence under motion and
+the 12 ms GPU p95 target remain open.
+
 ## Media preview
 
 The optimized compatibility APK (`03ac72c4edafade65347628dcb1866bfe4d4feb3f8392c6b3d62da5f542a4df5`) restored Continue Watching above Favorites and SmartTube Recommended on the Xiaomi. Both were absent on the preceding performance build despite TV listings permission already being granted. Restoring the provider's default projection and leaving Watch Next filtering in Rust recovered both rows on cold launch. Trending Movies and Trending TV remained visible. Android Settings opened from Rust Settings and Back returned to the Rust activity.

@@ -20,6 +20,10 @@ use std::sync::Arc;
 
 mod retained;
 #[cfg(target_os = "android")]
+mod backdrop;
+#[cfg(target_os = "android")]
+pub use backdrop::set_screenroom_home;
+#[cfg(target_os = "android")]
 mod timing;
 
 #[cfg(target_os = "android")]
@@ -205,6 +209,8 @@ struct WgpuResources {
     path_msaa_texture: Option<wgpu::Texture>,
     path_msaa_view: Option<wgpu::TextureView>,
     retention: retained::Retention,
+    #[cfg(target_os = "android")]
+    backdrop: Option<backdrop::Pipeline>,
     #[cfg(target_os = "android")]
     timing: Option<timing::GpuTiming>,
 }
@@ -1482,6 +1488,8 @@ impl WgpuRendererCore {
                 path_msaa_texture: None,
                 path_msaa_view: None,
                 retention: retained::Retention::default(),
+                #[cfg(target_os = "android")]
+                backdrop: None,
             },
             atlas,
             path_globals_offset,
@@ -1675,6 +1683,13 @@ impl WgpuRendererCore {
         self.prepare_texture_bind_groups(scene);
         drop(encode_instances);
 
+        #[cfg(target_os = "android")]
+        let composition = backdrop::Composition::from_scene(self, scene, size, quads_to_skip);
+        #[cfg(target_os = "android")]
+        if composition.is_some() && self.resources.backdrop.is_none() {
+            self.resources.backdrop = Some(backdrop::Pipeline::new(self));
+        }
+
         let encode_commands = FrameTrace::begin(c"GPU encode commands");
         let mut encoder =
             self.resources()
@@ -1755,6 +1770,14 @@ impl WgpuRendererCore {
                 ..Default::default()
             });
 
+            #[cfg(target_os = "android")]
+            if let Some(frame) = &composition {
+                self.resources
+                    .backdrop
+                    .as_ref()
+                    .unwrap()
+                    .draw(frame, self, &mut pass);
+            }
             for (index, batch) in cached_batches.into_iter().chain(batches).enumerate() {
                 if let Some(reuse) = &reuse {
                     if index == reuse.range.start {
@@ -1768,6 +1791,51 @@ impl WgpuRendererCore {
                         self.resources.retention.composite(&mut pass);
                     }
                     if reuse.range.contains(&index) {
+                        continue;
+                    }
+                }
+                #[cfg(target_os = "android")]
+                if let (Some(frame), PrimitiveBatch::PolychromeSprites { texture_id, range }) =
+                    (&composition, &batch)
+                {
+                    let mut start = range.start;
+                    for index in frame.sprite_indices.iter().copied().filter(|i| range.contains(i))
+                    {
+                        self.draw_regular_batch(
+                            &instance_bindings,
+                            &PrimitiveBatch::PolychromeSprites {
+                                texture_id: *texture_id,
+                                range: start..index,
+                            },
+                            quads_to_skip,
+                            &mut pass,
+                        )?;
+                        start = index + 1;
+                    }
+                    if start != range.start {
+                        self.draw_regular_batch(
+                            &instance_bindings,
+                            &PrimitiveBatch::PolychromeSprites {
+                                texture_id: *texture_id,
+                                range: start..range.end,
+                            },
+                            quads_to_skip,
+                            &mut pass,
+                        )?;
+                        continue;
+                    }
+                }
+                #[cfg(target_os = "android")]
+                if let (Some(frame), PrimitiveBatch::Quads(range)) = (&composition, &batch) {
+                    if range.contains(&frame.tint_index) {
+                        for keep in [range.start..frame.tint_index, frame.tint_index + 1..range.end] {
+                            self.draw_regular_batch(
+                                &instance_bindings,
+                                &PrimitiveBatch::Quads(keep),
+                                quads_to_skip,
+                                &mut pass,
+                            )?;
+                        }
                         continue;
                     }
                 }
