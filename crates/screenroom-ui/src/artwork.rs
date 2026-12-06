@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::{Cursor, Read},
     path::{Path, PathBuf},
@@ -17,7 +17,7 @@ use crate::{Home, MEDIA_RUNTIME, android};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Request {
-    candidates: Vec<String>,
+    candidates: Arc<[String]>,
     hero: bool,
 }
 
@@ -30,7 +30,7 @@ impl Request {
             }
         }
         (!unique.is_empty()).then_some(Self {
-            candidates: unique,
+            candidates: unique.into(),
             hero,
         })
     }
@@ -43,13 +43,25 @@ struct Cached {
 
 #[derive(Default)]
 pub struct MediaArtwork {
+    tile_requests: HashMap<String, Option<Request>>,
+    hero_requests: HashMap<String, Option<Request>>,
     cached: BTreeMap<Request, Cached>,
     pending: Vec<(Request, Task<()>)>,
-    displayed_hero: Option<(String, Arc<RenderImage>)>,
+    displayed_hero: Option<Arc<RenderImage>>,
+    hero_started: Option<Instant>,
     previous_hero: Option<Arc<RenderImage>>,
 }
 
 impl MediaArtwork {
+    pub fn invalidate_requests(&mut self) {
+        self.tile_requests.clear();
+        self.hero_requests.clear();
+    }
+
+    pub fn invalidate_hero_request(&mut self, id: &str) {
+        self.hero_requests.remove(id);
+    }
+
     pub fn image(&mut self, request: &Request) -> Option<Arc<RenderImage>> {
         let entry = self.cached.get_mut(request)?;
         if entry.image.is_some() {
@@ -58,15 +70,29 @@ impl MediaArtwork {
         entry.image.clone()
     }
 
-    /// The hero image the current one is crossfading from, if any.
-    pub fn previous_hero(&self) -> Option<Arc<RenderImage>> {
-        self.previous_hero.clone()
+    fn clear_hero(&mut self) {
+        self.displayed_hero = None;
+        self.previous_hero = None;
+        self.hero_started = None;
+    }
+
+    pub fn hero_transition(&mut self, reduce_motion: bool) -> (Option<Arc<RenderImage>>, f32) {
+        if let Some(started) = self.hero_started {
+            let progress = started.elapsed().as_secs_f32() / 0.230;
+            if !reduce_motion && progress < 1.0 {
+                return (self.previous_hero.clone(), progress);
+            }
+        }
+        self.previous_hero = None;
+        self.hero_started = None;
+        (None, 1.0)
     }
 }
 
 impl Home {
     pub fn request_artwork(&mut self, request: Request, window: &Window, cx: &mut Context<Self>) {
         if self.media_artwork.pending.len() >= 2
+            || (!request.hero && self.media_artwork.pending.iter().any(|(key, _)| !key.hero))
             || self
                 .media_artwork
                 .pending
@@ -91,8 +117,8 @@ impl Home {
                 .await
                 .ok()
                 .flatten();
-            for uri in candidates {
-                if let Some(image) = load_artwork(uri, hero, directory.as_deref()).await {
+            for uri in candidates.iter() {
+                if let Some(image) = load_artwork(uri.clone(), hero, directory.as_deref()).await {
                     return Some(image);
                 }
             }
@@ -182,9 +208,17 @@ async fn load_artwork(
     .flatten()
 }
 
+struct DiskCacheUsage {
+    directory: PathBuf,
+    bytes: u64,
+    files: usize,
+}
+
 fn store_artwork(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static CACHE_WRITES: Mutex<()> = Mutex::new(());
-    let _guard = CACHE_WRITES
+    const BYTE_LIMIT: u64 = 48 * 1024 * 1024;
+    const FILE_LIMIT: usize = 80;
+    static CACHE_USAGE: Mutex<Option<DiskCacheUsage>> = Mutex::new(None);
+    let mut usage = CACHE_USAGE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(directory) = path.parent() else {
@@ -194,27 +228,49 @@ fn store_artwork(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let temp = directory.join("incoming");
     fs::write(&temp, bytes)?;
     fs::rename(&temp, path)?;
+    if let Some(known) = usage.as_mut().filter(|known| known.directory == directory) {
+        // Counting a replacement as a new entry only brings the next trim forward.
+        known.bytes += bytes.len() as u64;
+        known.files += 1;
+        if known.bytes <= BYTE_LIMIT && known.files <= FILE_LIMIT {
+            return Ok(());
+        }
+    }
+
     let mut entries: Vec<(PathBuf, SystemTime, u64)> = fs::read_dir(directory)?
         .filter_map(|entry| {
             let entry = entry.ok()?;
+            let path = entry.path();
+            if path.extension()?.to_str()? != "image" {
+                return None;
+            }
             let metadata = entry.metadata().ok()?;
-            (entry.path().extension()?.to_str()? == "image").then(|| {
-                (
-                    entry.path(),
-                    metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                    metadata.len(),
-                )
-            })
+            Some((
+                path,
+                metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                metadata.len(),
+            ))
         })
         .collect();
-    entries.sort_by_key(|(_, modified, _)| std::cmp::Reverse(*modified));
-    let mut total = 0;
-    for (index, (file, _, size)) in entries.into_iter().enumerate() {
-        total += size;
-        if total > 48 * 1024 * 1024 || index >= 80 {
-            let _ = fs::remove_file(file);
+    let mut kept = DiskCacheUsage {
+        directory: directory.to_owned(),
+        bytes: entries.iter().map(|(_, _, size)| size).sum(),
+        files: entries.len(),
+    };
+    if kept.bytes > BYTE_LIMIT || kept.files > FILE_LIMIT {
+        // Free headroom in one sweep so a full cache can absorb subsequent writes.
+        entries.sort_by_key(|(_, modified, _)| *modified);
+        for (file, _, size) in entries {
+            if kept.bytes <= BYTE_LIMIT - MAX_IMAGE_BYTES as u64 && kept.files <= FILE_LIMIT - 8 {
+                break;
+            }
+            if fs::remove_file(file).is_ok() {
+                kept.bytes -= size;
+                kept.files -= 1;
+            }
         }
     }
+    *usage = Some(kept);
     Ok(())
 }
 
@@ -239,7 +295,7 @@ fn decode(bytes: &[u8], hero: bool) -> Option<Arc<RenderImage>> {
 }
 
 impl Home {
-    pub fn artwork_request(&self, id: &str, hero: bool, _cx: &Context<Self>) -> Option<Request> {
+    fn resolve_artwork_request(&self, id: &str, hero: bool) -> Option<Request> {
         if let Some(entry) = self.catalog.entry(id) {
             let url = if hero {
                 entry.hero_artwork()
@@ -267,6 +323,25 @@ impl Home {
         matched.and_then(|url| Request::new([url], hero))
     }
 
+    fn artwork_request(&mut self, id: &str, hero: bool) -> Option<Request> {
+        let cached = if hero {
+            &self.media_artwork.hero_requests
+        } else {
+            &self.media_artwork.tile_requests
+        };
+        if let Some(request) = cached.get(id) {
+            return request.clone();
+        }
+        let request = self.resolve_artwork_request(id, hero);
+        let cached = if hero {
+            &mut self.media_artwork.hero_requests
+        } else {
+            &mut self.media_artwork.tile_requests
+        };
+        cached.insert(id.to_owned(), request.clone());
+        request
+    }
+
     pub fn prepare_artwork(
         &mut self,
         window: &Window,
@@ -278,10 +353,7 @@ impl Home {
             Focus::Toolbar | Focus::ToolbarSettings => (None, None),
         };
         let selected = selected.map(str::to_owned);
-        let hero = selected
-            .as_deref()
-            .and_then(|id| self.artwork_request(id, true, cx));
-        let mut tiles = Vec::new();
+        let mut tile_ids = Vec::new();
         let row_index = self
             .shelves
             .iter()
@@ -291,51 +363,43 @@ impl Home {
             if index.abs_diff(row_index) > 2 {
                 continue;
             }
-            let start = selected
-                .as_deref()
-                .and_then(|id| row.items.iter().position(|item| item == id))
-                .unwrap_or(0);
-            let low = start.saturating_sub(3);
-            tiles.extend(row.items.iter().skip(low).take(7).filter_map(|id| {
-                self.artwork_request(id, false, cx)
-                    .map(|key| (index.abs_diff(row_index), id.clone(), key))
+            let (_, visible) = self.shelf_card_window(row, window);
+            let start = visible.start.min(row.items.len());
+            let end = visible.end.min(row.items.len());
+            tile_ids.extend(row.items[start..end].iter().map(|id| {
+                let distance = index.abs_diff(row_index);
+                let focused = distance == 0 && Some(id.as_str()) == selected.as_deref();
+                ((!focused, distance), id.clone())
             }));
         }
-        tiles.sort_by_key(|(distance, _, _)| *distance);
-        let hero_image = hero.and_then(|request| {
-            let image = self.media_artwork.image(&request);
-            if image.is_none() {
+        tile_ids.sort_by_key(|(distance, _)| *distance);
+        let hero = selected
+            .as_deref()
+            .and_then(|id| self.artwork_request(id, true));
+        self.media_artwork
+            .pending
+            .retain(|(request, _)| !request.hero || Some(request) == hero.as_ref());
+        if let Some(request) = hero {
+            if let Some(image) = self.media_artwork.image(&request) {
+                let artwork = &mut self.media_artwork;
+                if artwork.displayed_hero.as_ref().map(|current| current.id) != Some(image.id) {
+                    artwork.previous_hero = artwork.displayed_hero.replace(image);
+                    artwork.hero_started = Some(Instant::now());
+                }
+            } else {
+                if self.media_artwork.cached.contains_key(&request) {
+                    self.media_artwork.clear_hero();
+                }
                 self.request_artwork(request, window, cx);
             }
-            image
-        });
-        // Keep the previous hero visible while the next image loads, then
-        // crossfade over it. An unloaded hero never falls back to the default
-        // backdrop, matching the reference preview behavior.
-        if let Some((id, image)) = selected.zip(hero_image) {
-            if self
-                .media_artwork
-                .displayed_hero
-                .as_ref()
-                .map(|(current, _)| current)
-                != Some(&id)
-            {
-                self.media_artwork.previous_hero = self
-                    .media_artwork
-                    .displayed_hero
-                    .take()
-                    .map(|(_, image)| image);
-            }
-            self.media_artwork.displayed_hero = Some((id, image));
+        } else {
+            self.media_artwork.clear_hero();
         }
-        let hero_image = self
-            .media_artwork
-            .displayed_hero
-            .as_ref()
-            .map(|(_, image)| image.clone());
-        let tile_images = tiles
+        let hero_image = self.media_artwork.displayed_hero.clone();
+        let tile_images = tile_ids
             .into_iter()
-            .filter_map(|(_, id, request)| {
+            .filter_map(|(_, id)| {
+                let request = self.artwork_request(&id, false)?;
                 let image = self.media_artwork.image(&request);
                 if image.is_none() {
                     self.request_artwork(request, window, cx);
