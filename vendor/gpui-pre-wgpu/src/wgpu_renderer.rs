@@ -217,6 +217,8 @@ struct WgpuResources {
 
 struct CachedTextureBindGroup {
     texture_generation: u64,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    size: [u32; 2],
     bind_group: wgpu::BindGroup,
 }
 
@@ -1746,7 +1748,7 @@ impl WgpuRendererCore {
             }
             reuse
         } else {
-            self.resources.retention = retained::Retention::default();
+            self.resources.retention.clear_layer();
             None
         };
 
@@ -2059,6 +2061,7 @@ impl WgpuRendererCore {
                 texture_id,
                 CachedTextureBindGroup {
                     texture_generation: texture_info.generation,
+                    size: texture_info.size,
                     bind_group,
                 },
             );
@@ -3126,6 +3129,22 @@ mod tests {
         validate_wgsl(
             SUBPIXEL_SHADERS,
             naga::valid::Capabilities::DUAL_SOURCE_BLENDING,
+        );
+    }
+
+    #[test]
+    fn backdrop_shader_is_valid_wgsl() {
+        validate_wgsl(
+            include_str!("wgpu_renderer/backdrop.wgsl"),
+            naga::valid::Capabilities::empty(),
+        );
+    }
+
+    #[test]
+    fn retained_shader_is_valid_wgsl() {
+        validate_wgsl(
+            include_str!("wgpu_renderer/retained.wgsl"),
+            naga::valid::Capabilities::empty(),
         );
     }
 

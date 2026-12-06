@@ -39,12 +39,59 @@ const TEXTURE_BYTE_LIMIT: u64 = 8 * 1024 * 1024;
 const MIN_BATCHES: usize = 2;
 const MAX_UNUSED_FRAMES: usize = 8;
 
-type BatchKey = Arc<[u8]>;
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BatchKey {
+    h1: u64,
+    h2: u64,
+    bytes: u32,
+}
+
+struct BatchHasher {
+    h1: u64,
+    h2: u64,
+    bytes: u32,
+}
+
+impl BatchHasher {
+    fn new() -> Self {
+        Self {
+            h1: 0xcbf29ce484222325,
+            h2: 0x9e3779b97f4a7c15,
+            bytes: 0,
+        }
+    }
+
+    fn write(&mut self, data: &[u8]) {
+        self.bytes = self.bytes.wrapping_add(data.len() as u32);
+        for &byte in data {
+            self.h1 ^= u64::from(byte);
+            self.h1 = self.h1.wrapping_mul(0x100000001b3);
+            self.h2 = self.h2.wrapping_add(u64::from(byte));
+            self.h2 = self.h2.wrapping_mul(0x517cc1b727220a95).rotate_left(7);
+        }
+    }
+
+    fn finish(self) -> BatchKey {
+        BatchKey {
+            h1: self.h1 ^ (self.h1 >> 32),
+            h2: self.h2 ^ (self.h2 >> 32),
+            bytes: self.bytes,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Retention {
     previous: FxHashSet<BatchKey>,
+    pipeline: Option<wgpu::RenderPipeline>,
     layer: Option<Layer>,
+}
+
+impl Retention {
+    pub(super) fn clear_layer(&mut self) {
+        self.previous.clear();
+        self.layer = None;
+    }
 }
 
 struct Layer {
@@ -53,7 +100,6 @@ struct Layer {
     rect: PixelRect,
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
-    pipeline: wgpu::RenderPipeline,
     unused_frames: usize,
 }
 
@@ -127,11 +173,11 @@ impl Retention {
                 wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
             )
         {
-            *self = Self::default();
+            self.clear_layer();
             return None;
         }
         if self.layer.as_ref().is_some_and(|layer| layer.size != size) {
-            *self = Self::default();
+            self.clear_layer();
         }
 
         let info: Vec<_> = batches
@@ -196,9 +242,12 @@ impl Retention {
             let (_, range, rect) = best?;
             let keys = info[range.clone()]
                 .iter()
-                .map(|item| item.as_ref().unwrap().key.clone())
+                .map(|item| item.as_ref().unwrap().key)
                 .collect();
-            let layer = self.layer.get_or_insert_with(|| Layer::new(core, size));
+            let pipeline = self.pipeline.get_or_insert_with(|| create_pipeline(core));
+            let layer = self
+                .layer
+                .get_or_insert_with(|| Layer::new(core, size, pipeline));
             #[cfg(target_os = "android")]
             if FrameTrace::enabled() {
                 FrameTrace::counter(c"GPU cached composite pixels", rect.area() as i64);
@@ -241,16 +290,54 @@ impl Retention {
 
     pub(super) fn composite(&self, pass: &mut wgpu::RenderPass<'_>) {
         let layer = self.layer.as_ref().unwrap();
+        let pipeline = self.pipeline.as_ref().unwrap();
         layer.rect.scissor(pass);
-        pass.set_pipeline(&layer.pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &layer.bind_group, &[]);
         pass.draw(0..3, 0..1);
         pass.set_scissor_rect(0, 0, layer.size.width.0 as u32, layer.size.height.0 as u32);
     }
 }
 
+fn create_pipeline(core: &WgpuRendererCore) -> wgpu::RenderPipeline {
+    let device = &core.resources.device;
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("retained foreground composite"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("retained.wgsl").into()),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("retained foreground composite"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: core.target_format,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 impl Layer {
-    fn new(core: &WgpuRendererCore, size: Size<DevicePixels>) -> Self {
+    fn new(
+        core: &WgpuRendererCore,
+        size: Size<DevicePixels>,
+        pipeline: &wgpu::RenderPipeline,
+    ) -> Self {
         let device = &core.resources.device;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("retained foreground pixels"),
@@ -267,35 +354,6 @@ impl Layer {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("retained foreground composite"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("retained.wgsl").into()),
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("retained foreground composite"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: core.target_format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("retained foreground texture"),
             layout: &pipeline.get_bind_group_layout(0),
@@ -314,7 +372,6 @@ impl Layer {
             rect: PixelRect::new(Bounds::default(), size),
             view,
             bind_group,
-            pipeline,
             unused_frames: 0,
         }
     }
@@ -339,15 +396,15 @@ fn batch_info(
             bounds = Some(bounds.map_or(rect, |bounds| bounds.union(rect)));
         }
     };
-    let mut key = Vec::new();
+    let mut hasher = BatchHasher::new();
     macro_rules! describe {
         ($kind:expr, $instances:expr) => {{
-            key.push($kind);
+            hasher.write(&[$kind]);
             for instance in $instances {
                 include(instance.bounds, instance.content_mask.bounds);
                 // GPU instance layouts have initialized bytes. Order is the
                 // first word and is irrelevant within an ordered batch.
-                key.extend_from_slice(
+                hasher.write(
                     &unsafe { WgpuRendererCore::instance_bytes(std::slice::from_ref(instance)) }
                         [4..],
                 );
@@ -374,11 +431,11 @@ fn batch_info(
                 return None;
             }
             describe!(1, sprites);
-            key.extend_from_slice(&generation(texture_id)?.to_ne_bytes());
+            hasher.write(&generation(texture_id)?.to_ne_bytes());
         }
         PrimitiveBatch::PolychromeSprites { texture_id, range } => {
             describe!(2, &scene.polychrome_sprites[range.clone()]);
-            key.extend_from_slice(&generation(texture_id)?.to_ne_bytes());
+            hasher.write(&generation(texture_id)?.to_ne_bytes());
         }
         _ => return None,
     }
@@ -389,7 +446,7 @@ fn batch_info(
         return None;
     }
     Some(BatchInfo {
-        key: key.into(),
+        key: hasher.finish(),
         rect,
         pixels,
     })
