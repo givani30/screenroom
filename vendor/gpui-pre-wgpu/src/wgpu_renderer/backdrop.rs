@@ -1,0 +1,232 @@
+use super::*;
+use gpui::{linear_color_stop, linear_gradient, rgb, rgba};
+
+thread_local! {
+    static HOME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn set_screenroom_home(visible: bool) {
+    HOME.set(visible);
+}
+
+pub(super) struct Composition {
+    pub tint_index: usize,
+    pub sprite_indices: SmallVec<[usize; 2]>,
+    textures: [AtlasTextureId; 2],
+    params: [[f32; 4]; 5],
+}
+
+impl Composition {
+    pub fn from_scene(
+        core: &WgpuRendererCore,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        skipped: usize,
+    ) -> Option<Self> {
+        if !HOME.get() || core.adapter_info.backend != wgpu::Backend::Vulkan || skipped == 0 {
+            return None;
+        }
+        // Home paints the backdrop immediately above the root. Only replace
+        // its exact gradient and one or two covering, unrounded image sprites.
+        let (tint_index, tint, alpha) =
+            scene
+                .quads
+                .iter()
+                .enumerate()
+                .skip(skipped)
+                .find_map(|(index, quad)| {
+                    let bounds = quad.bounds;
+                    if bounds.origin != Default::default()
+                        || bounds.size.width.0 != size.width.0 as f32
+                        || bounds.intersect(&quad.content_mask.bounds) != bounds
+                        || quad.border_widths != Default::default()
+                        || quad.corner_radii != Default::default()
+                    {
+                        return None;
+                    }
+                    let alpha = [0x33u32, 0xa6].into_iter().find(|alpha| {
+                        quad.background
+                            == linear_gradient(
+                                180.0,
+                                linear_color_stop(rgba(0x0a0d1300 | alpha), 0.0),
+                                linear_color_stop(rgb(0x0a0d13), 1.0),
+                            )
+                    })?;
+                    Some((index, quad, alpha))
+                })?;
+        let bounds = tint.bounds;
+        let mut sprite_indices = SmallVec::<[usize; 2]>::new();
+        for (index, sprite) in scene.polychrome_sprites.iter().enumerate() {
+            if sprite.order >= tint.order {
+                break;
+            }
+            let visible = sprite.bounds.intersect(&sprite.content_mask.bounds);
+            if !visible.intersects(&bounds) {
+                continue;
+            }
+            if visible != bounds
+                || sprite.corner_radii != Default::default()
+                || sprite.grayscale != false.into()
+                || sprite_indices.len() == 2
+            {
+                return None;
+            }
+            sprite_indices.push(index);
+        }
+        let count = sprite_indices.len();
+        let first = &scene.polychrome_sprites[*sprite_indices.first()?];
+        let last = &scene.polychrome_sprites[*sprite_indices.last()?];
+        if first.opacity != 1.0 {
+            return None;
+        }
+        let textures = [first.tile.texture_id, last.tile.texture_id];
+        if !textures
+            .iter()
+            .all(|id| core.resources.atlas_texture_bind_groups.contains_key(id))
+        {
+            return None;
+        }
+        let uv = |s: &gpui::PolychromeSprite| {
+            let tile = s.tile.bounds;
+            let x = tile.size.width.0 as f32 / s.bounds.size.width.0;
+            let y = tile.size.height.0 as f32 / s.bounds.size.height.0;
+            [
+                tile.origin.x.0 as f32 - s.bounds.origin.x.0 * x,
+                tile.origin.y.0 as f32 - s.bounds.origin.y.0 * y,
+                x,
+                y,
+            ]
+        };
+        let height = bounds.size.height.0;
+        Some(Self {
+            tint_index,
+            sprite_indices,
+            textures,
+            params: [
+                [
+                    2.0,
+                    -2.0 * height / size.height.0 as f32,
+                    bounds.size.width.0,
+                    height,
+                ],
+                uv(first),
+                uv(last),
+                [
+                    10.0 / 255.0,
+                    13.0 / 255.0,
+                    19.0 / 255.0,
+                    alpha as f32 / 255.0,
+                ],
+                [if count == 2 { last.opacity } else { 0.0 }, 0.0, 0.0, 0.0],
+            ],
+        })
+    }
+}
+
+pub(super) struct Pipeline {
+    pipeline: wgpu::RenderPipeline,
+    buffer: wgpu::Buffer,
+    params: wgpu::BindGroup,
+}
+
+impl Pipeline {
+    pub fn new(core: &WgpuRendererCore) -> Self {
+        let resources = &core.resources;
+        let device = &resources.device;
+        let params = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Home backdrop parameters"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let texture = &resources.bind_group_layouts.texture;
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&params), Some(texture), Some(texture)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Home backdrop"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("backdrop.wgsl").into()),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Home backdrop"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: core.target_format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 80,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let params = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &params,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        Self {
+            pipeline,
+            buffer,
+            params,
+        }
+    }
+
+    pub fn draw(
+        &self,
+        frame: &Composition,
+        core: &WgpuRendererCore,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
+        core.resources
+            .queue
+            .write_buffer(&self.buffer, 0, bytemuck::bytes_of(&frame.params));
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.params, &[]);
+        for (i, id) in frame.textures.iter().enumerate() {
+            pass.set_bind_group(
+                i as u32 + 1,
+                &core.resources.atlas_texture_bind_groups[id].bind_group,
+                &[],
+            );
+        }
+        pass.draw(0..4, 0..1);
+        FrameTrace::counter(
+            c"Home backdrop images fused",
+            frame.sprite_indices.len() as i64,
+        );
+    }
+}

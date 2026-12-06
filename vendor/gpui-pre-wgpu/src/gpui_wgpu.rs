@@ -18,4 +18,5 @@ pub use wgpu_renderer::{GpuContext, WgpuRenderer, WgpuSurfaceConfig};
 #[cfg(target_os = "android")]
 pub use wgpu_renderer::{
     AndroidGraphicsBackend, set_android_graphics_backend, set_screenroom_hero_visible,
+    set_screenroom_home,
 };
