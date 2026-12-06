@@ -1444,7 +1444,12 @@ impl Render for Home {
             (None, BTreeMap::new())
         };
         #[cfg(target_os = "android")]
-        let hero = hero.map(ImageSource::Render);
+        let hero = {
+            // Hero transitions keep enough foreground pixels stable to pay
+            // for composition. The Earth backdrop uses the direct draw path.
+            gpui_wgpu::set_screenroom_hero_visible(hero.is_some());
+            hero.map(ImageSource::Render)
+        };
         #[cfg(target_os = "linux")]
         let hero = match (self.navigation.route(), self.navigation.focus()) {
             (Route::Home, Focus::Shelf { item: Some(id), .. }) => self.demo_heroes.get(id).cloned(),

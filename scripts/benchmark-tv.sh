@@ -127,6 +127,8 @@ active = [interval for interval in intervals if interval < 100]
 if not active:
     sys.exit("No presentation intervals under 100 ms.")
 single_refresh = sum(interval <= period / 1e6 * 1.1 for interval in active)
+missed_refreshes = sum(max(0, round(interval * 1e6 / period) - 1) for interval in active)
+p95_interval = sorted(active)[math.ceil(0.95 * len(active)) - 1]
 idle_start = max((presented for _, presented, _ in surface_timestamps("idle-start")[1]), default=0)
 idle_frames = len({presented for _, presented, _ in surface_timestamps("idle-end")[1]
                    if presented > idle_start})
@@ -135,6 +137,7 @@ print(
     f"one-refresh intervals, median {statistics.median(active):.1f} ms, "
     f"{len(intervals) - len(active)} intervals ≥100 ms, {idle_frames} frames in 3 s idle"
 )
+print(f"Active presentation p95 {p95_interval:.1f} ms, {missed_refreshes} missed refreshes")
 
 if traced == "true":
     stages = [(desired, presented, ready) for desired, presented, ready in timestamps
@@ -157,6 +160,9 @@ if traced == "true":
         "GPU scene prep",
         "GPU encode instances",
         "GPU encode commands",
+        "GPU cache lookup",
+        "GPU cache fill",
+        "GPU cache hit",
         "GPU submit",
         "GPU present",
     )
@@ -164,6 +170,11 @@ if traced == "true":
     times.update({"GPUI frame": [], "GPUI frame preparation": [], "GPUI render and present": []})
     presents = []  # (GPUI frame start, GPU present end) in atrace seconds
     deliveries = []  # (atrace seconds, monotonic event time in seconds)
+    counters = {
+        "GPU render elapsed ns": [],
+        "GPU cached batches composed": [],
+        "GPU cached composite pixels": [],
+    }
     stacks = {}
     for line in Path(f"{prefix}.trace").read_text(errors="replace").splitlines():
         marker = MARKER.search(line)
@@ -174,6 +185,10 @@ if traced == "true":
         stack = stacks.setdefault(thread, [])
         if payload.startswith("B|"):
             stack.append((timestamp, payload.rsplit("|", 1)[-1]))
+        elif payload.startswith("C|"):
+            fields = payload.split("|")
+            if len(fields) == 4 and fields[2] in counters:
+                counters[fields[2]].append(int(fields[3]))
         elif payload.startswith("E") and stack:
             start, name = stack.pop()
             enclosing = stack[-1][1] if stack else None
@@ -190,6 +205,15 @@ if traced == "true":
         if samples:
             p90 = samples[math.ceil(0.9 * len(samples)) - 1]
             print(f"{name}: {len(samples)} calls, median {statistics.median(samples):.1f} ms, p90 {p90:.1f} ms")
+
+    gpu_times = sorted(value / 1e6 for value in counters["GPU render elapsed ns"])
+    if gpu_times:
+        p95 = gpu_times[math.ceil(0.95 * len(gpu_times)) - 1]
+        print(f"GPU render timestamps: {len(gpu_times)} samples, median {statistics.median(gpu_times):.1f} ms, p95 {p95:.1f} ms")
+    if batches := counters["GPU cached batches composed"]:
+        print(f"Cached batches replaced by one composite: median {statistics.median(batches):g} per cache draw")
+    if fills := counters["GPU cached composite pixels"]:
+        print(f"Cache fill bounds: median {statistics.median(fills):g} pixels")
 
     # atrace stamps CLOCK_BOOTTIME while SurfaceFlinger reports CLOCK_MONOTONIC.
     # Match the queued buffers to the presented frames in order and use the
