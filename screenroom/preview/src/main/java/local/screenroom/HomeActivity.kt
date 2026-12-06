@@ -215,39 +215,6 @@ class HomeActivity : GpuiInputActivity() {
         return snapshot
     }
 
-    fun jellyfinSettings(): String {
-        val deviceId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID) ?: ""
-        val credentials = sources.jellyfin()
-        return JSONObject()
-            .put("device_id", deviceId)
-            .put("address", sources.read("jellyfin"))
-            .put("user", credentials?.user)
-            .put("token", credentials?.token)
-            .put("resume", credentials?.resume)
-            .toString()
-    }
-
-    fun saveJellyfin(payload: String): Boolean {
-        val value = JSONObject(payload)
-        return sources.saveJellyfin(value.getString("address"), value.getString("user"), value.getString("token"))
-    }
-
-    fun saveJellyfinResume(payload: String) {
-        val value = JSONObject(payload)
-        sources.saveResume(value.getString("address"), value.getString("user"), value.getString("resume"))
-    }
-
-    fun disconnectJellyfin(): Boolean = sources.disconnectJellyfin()
-
-    fun launchJellyfin(itemId: String) = runOnUiThread {
-        val packageId = "org.jellyfin.androidtv"
-        val target = Intent(Intent.ACTION_VIEW)
-            .setClassName(packageId, "org.jellyfin.androidtv.ui.startup.StartupActivity")
-            .putExtra("ItemId", itemId)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        if (!openActivity(target)) launchApp(packageId)
-    }
-
     fun catalogOptions(): String = JSONObject()
         .put("token", sources.secret("tmdbToken").ifBlank { BuildConfig.TMDB_ACCESS_TOKEN })
         .put("language", Locale.getDefault().toLanguageTag())

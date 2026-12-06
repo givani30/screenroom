@@ -1,9 +1,10 @@
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc, time::Instant};
 
 use gpui::{
-    Animation, AnimationExt, App, Context, Entity, FocusHandle, Focusable, Image, ImageFormat,
-    ImageSource, KeyDownEvent, KeyUpEvent, ObjectFit, Render, ScrollHandle, Subscription, Window,
-    WindowOptions, div, img, linear_color_stop, linear_gradient, prelude::*, px, rems, rgb, rgba,
+    Animation, AnimationExt, App, Context, ElementId, Entity, FocusHandle, Focusable, Image,
+    ImageFormat, ImageSource, KeyDownEvent, KeyUpEvent, ObjectFit, Pixels, Point, Render,
+    ScrollHandle, SpringAnimation, SpringConfig, Subscription, Window, WindowOptions, div, img,
+    linear_color_stop, linear_gradient, point, prelude::*, px, rems, rgb, rgba,
 };
 use gpui_kit::component::{
     Root, Theme, ThemeMode,
@@ -23,23 +24,56 @@ mod artwork;
 mod catalog;
 #[cfg(target_os = "linux")]
 mod demo;
-#[cfg(target_os = "android")]
-mod jellyfin;
 mod settings;
 #[cfg(target_os = "android")]
 mod tmdb_token;
 
-#[derive(PartialEq)]
-struct ResumeCard {
-    id: String,
-    title: String,
-    played_at_ms: i64,
-    progress: f32,
-}
+/// Shared async runtime for media artwork and catalog requests.
+#[cfg(target_os = "android")]
+pub(crate) static MEDIA_RUNTIME: std::sync::LazyLock<
+    Result<tokio::runtime::Runtime, std::io::Error>,
+> = std::sync::LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+});
 
 struct AppArtwork {
     image: Arc<Image>,
     banner: bool,
+}
+
+/// A scroll movement requested by focus, applied smoothly during the next render.
+struct ScrollPending {
+    handle: ScrollHandle,
+    to: Point<Pixels>,
+    token: u64,
+}
+
+/// An in-flight eased scroll toward `to`, driven frame by frame.
+struct ScrollActive {
+    handle: ScrollHandle,
+    from: Point<Pixels>,
+    to: Point<Pixels>,
+    started: Instant,
+    token: u64,
+}
+
+/// Duration of an eased shelf scroll, matching the reference focus feel.
+const SMOOTH_SCROLL_SECS: f32 = 0.22;
+
+fn ease_in_out(t: f32) -> f32 {
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
+/// Spring parameters approximating the reference 190 ms FastOutSlowIn focus tween.
+fn focus_spring(focused: bool) -> SpringAnimation<f32> {
+    SpringAnimation::new(SpringConfig::new(260.0, 32.0, 1.0)).to(if focused { 1.0 } else { 0.0 })
 }
 
 struct Home {
@@ -47,6 +81,9 @@ struct Home {
     navigation: HomeNavigation,
     shelves: Vec<Shelf>,
     scroll: ScrollHandle,
+    pending_scroll: BTreeMap<String, ScrollPending>,
+    active_scroll: BTreeMap<String, ScrollActive>,
+    scroll_token: u64,
     shelf_viewport: Option<gpui::Size<gpui::Pixels>>,
     artwork: Arc<Image>,
     #[cfg(target_os = "android")]
@@ -68,7 +105,6 @@ struct Home {
     horizontal_scroll: BTreeMap<String, ScrollHandle>,
     listings: BTreeMap<String, Listing>,
     listing_shelves: Vec<Shelf>,
-    jellyfin_items: Vec<ResumeCard>,
     #[cfg(target_os = "android")]
     loaded_preferences: bool,
     #[cfg(target_os = "android")]
@@ -79,10 +115,6 @@ struct Home {
     catalog: catalog::Catalog,
     #[cfg(target_os = "android")]
     token_panel: tmdb_token::TokenPanel,
-    #[cfg(target_os = "android")]
-    jellyfin: Entity<jellyfin::JellyfinPanel>,
-    #[cfg(target_os = "android")]
-    _jellyfin_updates: Subscription,
     #[cfg(target_os = "android")]
     home_status: Option<android::HomeStatus>,
     #[cfg(target_os = "android")]
@@ -129,32 +161,8 @@ impl Home {
                 {
                     home.refresh_apps(window, _cx);
                     home.refresh_listings(window, _cx);
-                    home.refresh_catalog(window, _cx);
-                    home.jellyfin
-                        .update(_cx, |panel, cx| panel.refresh(window, cx));
                 }
             }
-        });
-        #[cfg(target_os = "android")]
-        let jellyfin = cx.new(|cx| jellyfin::JellyfinPanel::new(window, cx));
-        #[cfg(target_os = "android")]
-        let jellyfin_updates = cx.observe(&jellyfin, |home, jellyfin, cx| {
-            let items = jellyfin
-                .read(cx)
-                .items
-                .iter()
-                .map(|item| ResumeCard {
-                    id: format!("jellyfin:{}", item.item_id),
-                    title: item.title.clone(),
-                    played_at_ms: item.played_at_ms,
-                    progress: item.progress,
-                })
-                .collect::<Vec<_>>();
-            if home.jellyfin_items != items {
-                home.jellyfin_items = items;
-                home.sync_shelves();
-            }
-            cx.notify();
         });
         #[cfg(target_os = "android")]
         let host_events = cx.spawn_in(window, async move |home, cx| {
@@ -164,7 +172,6 @@ impl Home {
                     .update(|window, cx| {
                         let _ = home.update(cx, |home, cx| match event {
                             android::HostEvent::Home => {
-                                home.jellyfin.update(cx, |panel, cx| panel.exit(cx));
                                 home.catalog.close();
                                 home.close_tmdb_token(window, cx);
                                 home.navigation.home();
@@ -201,6 +208,9 @@ impl Home {
             navigation: HomeNavigation::new(shelves.clone()),
             shelves,
             scroll: ScrollHandle::new(),
+            pending_scroll: BTreeMap::new(),
+            active_scroll: BTreeMap::new(),
+            scroll_token: 0,
             shelf_viewport: None,
             artwork: Arc::new(Image::from_bytes(
                 ImageFormat::Jpeg,
@@ -226,7 +236,6 @@ impl Home {
             horizontal_scroll: BTreeMap::new(),
             listings: BTreeMap::new(),
             listing_shelves: Vec::new(),
-            jellyfin_items: Vec::new(),
             #[cfg(target_os = "android")]
             loaded_preferences: false,
             #[cfg(target_os = "android")]
@@ -237,10 +246,6 @@ impl Home {
             catalog: catalog::Catalog::default(),
             #[cfg(target_os = "android")]
             token_panel: tmdb_token::TokenPanel::new(window, cx),
-            #[cfg(target_os = "android")]
-            jellyfin,
-            #[cfg(target_os = "android")]
-            _jellyfin_updates: jellyfin_updates,
             #[cfg(target_os = "android")]
             home_status: None,
             #[cfg(target_os = "android")]
@@ -254,9 +259,6 @@ impl Home {
         {
             home.refresh_apps(window, cx);
             home.refresh_listings(window, cx);
-            home.refresh_catalog(window, cx);
-            home.jellyfin
-                .update(cx, |panel, cx| panel.refresh(window, cx));
         }
         #[cfg(target_os = "linux")]
         {
@@ -386,11 +388,6 @@ impl Home {
                     .get(id)
                     .and_then(|item| item.played.map(|time| (id, time)))
             })
-            .chain(
-                self.jellyfin_items
-                    .iter()
-                    .map(|item| (&item.id, item.played_at_ms)),
-            )
             .collect::<Vec<_>>();
         watched.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
         let watched = (!watched.is_empty()).then(|| Shelf {
@@ -527,33 +524,6 @@ impl Home {
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
-        #[cfg(target_os = "android")]
-        if self.navigation.route() == &Route::Jellyfin {
-            if key == "escape" {
-                if self.jellyfin.read(cx).editing() {
-                    self.jellyfin.update(cx, |panel, cx| panel.close_input(cx));
-                } else {
-                    self.jellyfin.update(cx, |panel, cx| panel.exit(cx));
-                    self.navigation.back();
-                }
-                self.keyboard_focus.focus(window, cx);
-                cx.stop_propagation();
-                cx.notify();
-            } else if self
-                .jellyfin
-                .update(cx, |panel, cx| panel.move_focus(key, window, cx))
-            {
-                if !self.jellyfin.read(cx).editing() {
-                    self.keyboard_focus.focus(window, cx);
-                }
-                cx.stop_propagation();
-            } else if key == "enter" && !self.jellyfin.read(cx).editing() {
-                self.select_press
-                    .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
-                cx.stop_propagation();
-            }
-            return;
-        }
         #[cfg(target_os = "android")]
         if self.navigation.route() == &Route::TmdbToken {
             if self.token_key(key, window, cx) {
@@ -717,24 +687,141 @@ impl Home {
         cx.notify();
     }
 
-    fn scroll_to_focus(&self) {
+    fn scroll_to_focus(&mut self) {
         let index = match self.navigation.focus() {
             Focus::Toolbar | Focus::ToolbarSettings => Some(0),
             Focus::Shelf { row, .. } => self.shelves.iter().position(|shelf| shelf.id == *row),
         };
         if let Some(index) = index {
-            self.scroll.scroll_to_top_of_item(index);
+            let target = self
+                .scroll
+                .bounds_for_item(index)
+                .map(|child| point(px(0.0), self.scroll.bounds().top() - child.top()));
+            match target {
+                Some(to) => {
+                    self.queue_scroll("vertical", self.scroll.clone(), to);
+                }
+                // The row has not been laid out yet; fall back to the handle's
+                // immediate prepaint scroll.
+                None => self.scroll.scroll_to_top_of_item(index),
+            }
         }
-        if let Focus::Shelf {
-            row,
-            item: Some(item),
-        } = self.navigation.focus()
-            && let Some(shelf) = self.shelves.iter().find(|shelf| shelf.id == *row)
-            && let Some(index) = shelf.items.iter().position(|id| id == item)
-            && let Some(scroll) = self.horizontal_scroll.get(row)
+        let horizontal = match self.navigation.focus() {
+            Focus::Shelf {
+                row,
+                item: Some(item),
+            } => Some((row.clone(), item.clone())),
+            _ => None,
+        };
+        if let Some((row, item)) = horizontal
+            && let Some(shelf) = self.shelves.iter().find(|shelf| shelf.id == row)
+            && let Some(index) = shelf.items.iter().position(|id| *id == item)
+            && let Some(scroll) = self.horizontal_scroll.get(&row)
         {
-            scroll.scroll_to_item(index);
+            let handle = scroll.clone();
+            let bounds = handle.bounds();
+            let offset = handle.offset();
+            let to = handle.bounds_for_item(index).map(|child| {
+                let x = if child.size.width > bounds.size.width {
+                    bounds.left() - child.left()
+                } else if child.left() + offset.x < bounds.left() {
+                    bounds.left() - child.left()
+                } else if child.right() + offset.x > bounds.right() {
+                    bounds.right() - child.right()
+                } else {
+                    offset.x
+                };
+                point(x, offset.y)
+            });
+            match to {
+                Some(to) => self.queue_scroll(&row, handle, to),
+                None => handle.scroll_to_item(index),
+            }
         }
+    }
+
+    fn queue_scroll(&mut self, key: &str, handle: ScrollHandle, to: Point<Pixels>) {
+        let same_target = self.active_scroll.get(key).is_some_and(|active| {
+            (active.to.x - to.x).abs() < px(0.5) && (active.to.y - to.y).abs() < px(0.5)
+        });
+        if same_target {
+            return;
+        }
+        self.scroll_token += 1;
+        self.pending_scroll.insert(
+            key.to_owned(),
+            ScrollPending {
+                handle,
+                to,
+                token: self.scroll_token,
+            },
+        );
+    }
+
+    fn start_pending_scrolls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_scroll.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_scroll);
+        for (key, pending) in pending {
+            let from = pending.handle.offset();
+            let token = pending.token;
+            self.active_scroll.insert(
+                key.clone(),
+                ScrollActive {
+                    handle: pending.handle,
+                    from,
+                    to: pending.to,
+                    started: Instant::now(),
+                    token,
+                },
+            );
+            let home = cx.entity().downgrade();
+            window.on_next_frame(move |window, cx| {
+                Self::advance_scroll(home, key, token, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn advance_scroll(
+        home: gpui::WeakEntity<Self>,
+        key: String,
+        token: u64,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(home) = home.upgrade() else {
+            return;
+        };
+        let _ = home.update(cx, |home, cx| {
+            let Some(active) = home.active_scroll.get(&key) else {
+                return;
+            };
+            if active.token != token {
+                // A newer scroll superseded this animation.
+                return;
+            }
+            let handle = active.handle.clone();
+            let (from, to) = (active.from, active.to);
+            let elapsed = active.started.elapsed().as_secs_f32();
+            let phase = (elapsed / SMOOTH_SCROLL_SECS).min(1.0);
+            let eased = ease_in_out(phase);
+            handle.set_offset(point(
+                from.x + (to.x - from.x) * eased,
+                from.y + (to.y - from.y) * eased,
+            ));
+            cx.notify();
+            if phase < 1.0 {
+                let key = key.clone();
+                let home = cx.entity().downgrade();
+                window.on_next_frame(move |window, cx| {
+                    Self::advance_scroll(home, key, token, window, cx);
+                });
+            } else {
+                home.active_scroll.remove(&key);
+            }
+        });
     }
 
     fn key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -745,15 +832,6 @@ impl Home {
     }
 
     fn activate_pressed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(target_os = "android")]
-        if self.navigation.route() == &Route::Jellyfin {
-            if self.select_press.take().is_some() && !self.jellyfin.read(cx).editing() {
-                self.jellyfin
-                    .update(cx, |panel, cx| panel.select(window, cx));
-                cx.stop_propagation();
-            }
-            return;
-        }
         #[cfg(target_os = "android")]
         if self.navigation.route() == &Route::TmdbToken {
             if self.select_press.take().is_some() {
@@ -903,14 +981,6 @@ impl Home {
             return;
         };
         #[cfg(target_os = "android")]
-        if let Some(id) = item
-            .as_deref()
-            .and_then(|item| item.strip_prefix("jellyfin:"))
-        {
-            android::launch_jellyfin(id);
-            return;
-        }
-        #[cfg(target_os = "android")]
         if let Some((id, entry)) = item
             .as_ref()
             .and_then(|id| self.catalog.entry(id).map(|entry| (id, entry)))
@@ -977,16 +1047,21 @@ fn toolbar_button(label: &str, focused: bool) -> impl IntoElement {
         .child(label.to_owned())
 }
 
-fn focus_ring(radius: f32) -> gpui::Div {
+/// The focused-card illumination and ring, with intensity driven by the focus
+/// spring value (0 when unfocused, 1 when settled, with overshoot clamped).
+fn focus_ring(radius: f32, fraction: f32) -> gpui::Div {
+    let fraction = fraction.clamp(0.0, 1.0);
+    let ring_alpha = (0.84 * fraction * 255.0).round() as u32;
+    let glow_alpha = (0.08 * fraction * 255.0).round() as u32;
     div()
         .absolute()
         .inset_0()
         .rounded(rems(radius))
         .border_1()
-        .border_color(rgba(0xe6ebf4d6))
+        .border_color(rgba(0xe6ebf400 + ring_alpha))
         .bg(linear_gradient(
             180.0,
-            linear_color_stop(rgba(0xffffff14), 0.0),
+            linear_color_stop(rgba(0xffffff00 + glow_alpha), 0.0),
             linear_color_stop(rgba(0xffffff00), 1.0),
         ))
 }
@@ -1000,6 +1075,7 @@ enum CardKind {
 }
 
 fn card(
+    key: impl Into<ElementId>,
     label: &str,
     focused: bool,
     kind: CardKind,
@@ -1011,84 +1087,111 @@ fn card(
         CardKind::Media => (12.375, true),
     };
     let show_label = media || artwork.is_none() || matches!(kind, CardKind::Action);
-    div()
-        .relative()
-        .overflow_hidden()
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(!matches!(kind, CardKind::Action), |card| {
-            card.w(rems(width)).h(rems(width * 9.0 / 16.0))
-        })
-        .when(matches!(kind, CardKind::Action), |card| {
-            card.h(rems(2.5)).px_2()
-        })
-        .flex_none()
-        .rounded(rems(0.5625))
-        .bg(rgb(if focused { 0x262d38 } else { 0x181d26 }))
-        .when_some(artwork, |card, artwork| {
-            if media || matches!(kind, CardKind::AppBanner) {
-                let fit = if media {
-                    ObjectFit::Cover
-                } else {
-                    ObjectFit::Contain
-                };
-                card.child(
-                    img(artwork)
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .rounded(rems(0.5625))
-                        .object_fit(fit),
-                )
-            } else {
-                card.child(img(artwork).size(rems(2.5)))
-            }
-        })
-        .when(media, |card| {
-            card.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(rems(0.5625))
-                    .bg(linear_gradient(
-                        180.0,
-                        linear_color_stop(rgba(0x090c1200), 0.42),
-                        linear_color_stop(rgba(0x090c12d8), 1.0),
-                    )),
-            )
-        })
-        .when(show_label, |card| {
-            card.child(
-                div()
-                    .min_w_0()
-                    .when(!matches!(kind, CardKind::Action), |copy| copy.w_full())
-                    .px(rems(0.625))
-                    .text_size(rems(0.875))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .when(media, |copy| copy.absolute().bottom(rems(0.625)))
-                    .when(!media, |copy| copy.text_center())
-                    .child(div().truncate().child(label.to_owned()))
-                    .when_some(progress, |copy, fraction| {
-                        copy.child(
-                            div()
-                                .mt_1()
-                                .h(px(2.0))
-                                .w_full()
-                                .rounded_full()
-                                .bg(rgba(0xffffff36))
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(gpui::relative(fraction.clamp(0.0, 1.0)))
-                                        .rounded_full()
-                                        .bg(rgba(0xe6ebf4a8)),
-                                ),
+    let spring = focus_spring(focused);
+    let contents =
+        || {
+            div()
+                .relative()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(!matches!(kind, CardKind::Action), |card| {
+                    card.w(rems(width)).h(rems(width * 9.0 / 16.0))
+                })
+                .when(matches!(kind, CardKind::Action), |card| {
+                    card.h(rems(2.5)).px_2()
+                })
+                .flex_none()
+                .rounded(rems(0.5625))
+                .bg(rgb(if focused { 0x262d38 } else { 0x181d26 }))
+                .when_some(artwork.clone(), |card, artwork| {
+                    if media || matches!(kind, CardKind::AppBanner) {
+                        let fit = if media {
+                            ObjectFit::Cover
+                        } else {
+                            ObjectFit::Contain
+                        };
+                        card.child(
+                            img(artwork)
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .rounded(rems(0.5625))
+                                .object_fit(fit),
                         )
-                    }),
-            )
-        })
-        .when(focused, |card| card.child(focus_ring(0.5625)))
+                    } else {
+                        card.child(img(artwork).size(rems(2.5)))
+                    }
+                })
+                .when(media, |card| {
+                    card.child(div().absolute().inset_0().rounded(rems(0.5625)).bg(
+                        linear_gradient(
+                            180.0,
+                            linear_color_stop(rgba(0x090c1200), 0.42),
+                            linear_color_stop(rgba(0x090c12d8), 1.0),
+                        ),
+                    ))
+                })
+                .when(show_label, |card| {
+                    card.child(
+                        div()
+                            .min_w_0()
+                            .when(!matches!(kind, CardKind::Action), |copy| copy.w_full())
+                            .px(rems(0.625))
+                            .text_size(rems(0.875))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .when(media, |copy| copy.absolute().bottom(rems(0.625)))
+                            .when(!media, |copy| copy.text_center())
+                            .child(div().truncate().child(label.to_owned()))
+                            .when_some(progress, |copy, fraction| {
+                                copy.child(
+                                    div()
+                                        .mt_1()
+                                        .h(px(2.0))
+                                        .w_full()
+                                        .rounded_full()
+                                        .bg(rgba(0xffffff36))
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(gpui::relative(fraction.clamp(0.0, 1.0)))
+                                                .rounded_full()
+                                                .bg(rgba(0xe6ebf4a8)),
+                                        ),
+                                )
+                            }),
+                    )
+                })
+        };
+    if matches!(kind, CardKind::Action) {
+        // Action rows size themselves by their content, so animate the focus
+        // treatment in place instead of scaling the layout.
+        contents()
+            .with_spring(key, spring, |card, value| {
+                card.child(focus_ring(0.5625, value))
+            })
+            .into_any_element()
+    } else {
+        // Scale the card visually without disturbing the row layout: the
+        // wrapper keeps the resting footprint and the inner card grows.
+        div()
+            .flex_none()
+            .relative()
+            .w(rems(width))
+            .h(rems(width * 9.0 / 16.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(contents().with_spring(key, spring, move |card, value| {
+                let fraction = value.clamp(0.0, 1.0);
+                let scale = 1.0 + fraction * 0.026;
+                card.w(rems(width * scale))
+                    .h(rems(width * 9.0 / 16.0 * scale))
+                    .child(focus_ring(0.5625, value))
+            }))
+            .into_any_element()
+    }
 }
 
 fn drawer_neighbor(
@@ -1180,7 +1283,7 @@ fn drawer_tile(
                 "Available to pin"
             }))
         })
-        .when(focused, |tile| tile.child(focus_ring(0.5625)))
+        .when(focused, |tile| tile.child(focus_ring(0.5625, 1.0)))
 }
 
 impl Render for Home {
@@ -1190,6 +1293,7 @@ impl Render for Home {
         } else {
             16.0
         }));
+        self.start_pending_scrolls(window, cx);
         let clock = chrono::Local::now()
             .format(if self.preferences.clock24 {
                 "%H:%M"
@@ -1206,15 +1310,28 @@ impl Render for Home {
             self.prepare_artwork(window, cx)
         };
         #[cfg(target_os = "android")]
-        let hero = hero
+        let hero_previous = self.media_artwork.previous_hero();
+        #[cfg(target_os = "android")]
+        let hero = hero.map(ImageSource::Render);
+        #[cfg(not(target_os = "android"))]
+        let hero = Some(ImageSource::Image(self.artwork.clone()));
+        let animated_hero = match &hero {
+            Some(ImageSource::Render(image)) => Some(image.id.0),
+            _ => None,
+        };
+        #[cfg(target_os = "android")]
+        let animated_hero_image = match &hero {
+            Some(ImageSource::Render(image)) => Some(image.clone()),
+            _ => None,
+        };
+        // While no media hero is showing, the default Earth backdrop fills
+        // the hero area like the reference fallback layer.
+        #[cfg(target_os = "android")]
+        let hero_base = hero_previous
             .map(ImageSource::Render)
             .unwrap_or_else(|| ImageSource::Image(self.artwork.clone()));
         #[cfg(not(target_os = "android"))]
-        let hero = ImageSource::Image(self.artwork.clone());
-        let animated_hero = match &hero {
-            ImageSource::Render(image) => Some(image.id.0),
-            _ => None,
-        };
+        let hero_base = ImageSource::Image(self.artwork.clone());
         #[cfg(target_os = "android")]
         let details_artwork = matches!(self.navigation.route(), Route::Details(_))
             .then(|| self.details_artwork(window, cx));
@@ -1224,13 +1341,7 @@ impl Render for Home {
                 .launcher
                 .app(id)
                 .map(|app| app.label.as_str())
-                .or_else(|| self.listings.get(id).map(|item| item.title.as_str()))
-                .or_else(|| {
-                    self.jellyfin_items
-                        .iter()
-                        .find(|item| &item.id == id)
-                        .map(|item| item.title.as_str())
-                }),
+                .or_else(|| self.listings.get(id).map(|item| item.title.as_str())),
             _ => None,
         };
         #[cfg(target_os = "android")]
@@ -1282,25 +1393,41 @@ impl Render for Home {
                         .top_0()
                         .right_0()
                         .w(viewport.width)
-                        .h(viewport.height
-                            * if animated_hero.is_some() {
-                                backdrop_height
-                            } else {
-                                backdrop_height.min(0.47)
-                            })
+                        .h(viewport.height * backdrop_height)
                         .overflow_hidden()
-                        .child({
-                            let image = img(hero).size_full().object_fit(ObjectFit::Cover);
-                            if let Some(id) = animated_hero {
-                                image
-                                    .with_animation(
-                                        id,
-                                        Animation::new(std::time::Duration::from_millis(180)),
-                                        |image, progress| image.opacity(progress),
+                        // The base layer is the previous hero during a
+                        // crossfade, and the Earth fallback otherwise, so the
+                        // newly focused hero fades in over stable imagery.
+                        .child(
+                            img(hero_base)
+                                .size_full()
+                                .object_fit(ObjectFit::Cover)
+                                .into_any_element(),
+                        )
+                        .when_some(animated_hero, |backdrop, _id| {
+                            #[cfg(target_os = "android")]
+                            {
+                                let image =
+                                    animated_hero_image.map(ImageSource::Render).map(|image| {
+                                        img(image).size_full().object_fit(ObjectFit::Cover)
+                                    });
+                                backdrop.when_some(image, |backdrop, image| {
+                                    backdrop.child(
+                                        image
+                                            .with_animation(
+                                                _id,
+                                                Animation::new(std::time::Duration::from_millis(
+                                                    230,
+                                                )),
+                                                |image, progress| image.opacity(progress),
+                                            )
+                                            .into_any_element(),
                                     )
-                                    .into_any_element()
-                            } else {
-                                image.into_any_element()
+                                })
+                            }
+                            #[cfg(not(target_os = "android"))]
+                            {
+                                backdrop
                             }
                         })
                         .child(div().absolute().inset_0().bg(linear_gradient(
@@ -1397,7 +1524,14 @@ impl Render for Home {
                                     .line_height(rems(font * 1.12))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .line_clamp(if hero_height_rem < 9.375 { 1 } else { 2 })
-                                    .child(title.to_owned()),
+                                    .child(title.to_owned())
+                                    // Fade the preview title in as it changes,
+                                    // matching the reference hero copy crossfade.
+                                    .with_animation(
+                                        title.to_owned(),
+                                        Animation::new(std::time::Duration::from_millis(190)),
+                                        |title, progress| title.opacity(progress),
+                                    ),
                             )
                         }),
                 )
@@ -1476,6 +1610,7 @@ impl Render for Home {
                                                 },
                                                 row_focus == Some(None),
                                                 card(
+                                                    "choose-favorites",
                                                     "Choose favorites",
                                                     row_focus == Some(None),
                                                     CardKind::Action,
@@ -1494,12 +1629,6 @@ impl Render for Home {
                                                     self.listings
                                                         .get(item)
                                                         .map(|listing| listing.title.as_str())
-                                                })
-                                                .or_else(|| {
-                                                    self.jellyfin_items
-                                                        .iter()
-                                                        .find(|entry| &entry.id == item)
-                                                        .map(|item| item.title.as_str())
                                                 })
                                                 .unwrap_or(item);
                                             #[cfg(target_os = "android")]
@@ -1520,13 +1649,7 @@ impl Render for Home {
                                             let progress = self
                                                 .listings
                                                 .get(item)
-                                                .and_then(|listing| listing.progress)
-                                                .or_else(|| {
-                                                    self.jellyfin_items
-                                                        .iter()
-                                                        .find(|entry| &entry.id == item)
-                                                        .map(|entry| entry.progress)
-                                                });
+                                                .and_then(|listing| listing.progress);
                                             Self::home_button(
                                                 label,
                                                 Focus::Shelf {
@@ -1535,6 +1658,7 @@ impl Render for Home {
                                                 },
                                                 row_focus == Some(Some(item.as_str())),
                                                 card(
+                                                    item.clone(),
                                                     label,
                                                     row_focus == Some(Some(item.as_str())),
                                                     match shelf.id.as_str() {
@@ -1557,18 +1681,27 @@ impl Render for Home {
                                 )
                         })),
                 )
-                .child(
-                    div()
-                        .absolute()
-                        .top(hero_height)
-                        .left_0()
-                        .right_0()
-                        .h(rems(0.625))
-                        .bg(linear_gradient(
-                            180.0,
-                            linear_color_stop(rgb(0x0a0d13), 0.45),
-                            linear_color_stop(rgba(0x0a0d1300), 1.0),
-                        )),
+                .when(
+                    // Match the reference: in Reduced mode a scrolled shelf list
+                    // gets a soft top fade so content does not touch the hero
+                    // edge. In Ambient (glow) mode the list scrolls over the
+                    // live backdrop with no band, so nothing is drawn here.
+                    !self.preferences.glow && self.scroll.offset().y < px(0.0),
+                    |view| {
+                        view.child(
+                            div()
+                                .absolute()
+                                .top(hero_height)
+                                .left_0()
+                                .right_0()
+                                .h(rems(0.9375))
+                                .bg(linear_gradient(
+                                    180.0,
+                                    linear_color_stop(rgba(0x0a0d13b8), 0.0),
+                                    linear_color_stop(rgba(0x0a0d1300), 1.0),
+                                )),
+                        )
+                    },
                 )
             })
             .when(self.drawer_open(), |view| {
@@ -1654,20 +1787,6 @@ impl Render for Home {
                         ),
                 )
             });
-        #[cfg(target_os = "android")]
-        let view = view.when(self.navigation.route() == &Route::Jellyfin, |view| {
-            view.child(
-                div()
-                    .absolute()
-                    .top(px(110.0))
-                    .left(px(110.0))
-                    .right(px(110.0))
-                    .rounded_lg()
-                    .bg(rgb(0x232934))
-                    .p_6()
-                    .child(self.jellyfin.read(cx).element(cx)),
-            )
-        });
         let view = match self.navigation.route() {
             Route::AppActions(id) => {
                 let pinned = self.launcher.is_pinned(id);
@@ -1771,6 +1890,7 @@ impl Render for Home {
                                         .items_center()
                                         .gap_2()
                                         .child(card(
+                                            app.id.clone(),
                                             &app.label,
                                             highlighted,
                                             CardKind::App,
