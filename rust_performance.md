@@ -102,6 +102,39 @@ record the workload, build hashes, and measurement limits.
    and app/toolbar fallback. Check that the retained image clears to Earth
    once the replacement fails.
 
+## Next performance experiments
+
+The [device follow-up](screenroom/preview/README.md#frame-preparation-and-pacing-follow-up)
+measured a 25.1 ms median GPUI frame callback during paced hero navigation.
+The resting card cache saved 3.8 ms in frame preparation, while render and
+present time rose by the same amount. Choreographer, fixed-clock pacing, and
+Vulkan FIFO backpressure alone each produced a 33.4 ms median display
+interval. Keep the Choreographer build as the comparison point.
+
+1. **Reuse more of Home during hero and focus animation.** Measure how much
+   time is spent replaying the visible cards versus constructing and laying
+   out the vertically clipped rows. Try fixed-height placeholders for
+   vertically offscreen shelves while preserving scroll indices and
+   focus restoration. If hero-only frames still rebuild most of Home,
+   separate the animated backdrop and title from the cacheable foreground
+   and check that newly loaded artwork appears on the intended frame.
+   Iterate through rapid reversals, scrolling, and artwork arrival on Linux.
+2. **Measure queue and GPU work separately before changing presentation
+   again.** Extend the current frame trace with acquire, encode, and submit
+   spans and GPU timestamps where the adapter supports them. Correlate those
+   spans with buffer readiness and display timestamps on the Xiaomi. If GPU
+   time dominates, test doing the hero scrim and image blend in fewer passes
+   at the same resolution. If buffers are GPU-ready well before display,
+   compare the NativeActivity surface against a SurfaceView prototype and
+   check window recreation, input, and overlay behavior before changing
+   hosts.
+3. **Use a matched acceptance run.** With full artwork and the same output
+   mode, compare paced Favorites, paced hero, rapid hero, and idle against
+   the installed Kotlin reference. Use the one-refresh share, slow intervals,
+   and key-to-display tail together. Repeat measurements when a gain is
+   close to run-to-run variance. Confirm artwork framing, card edges, and
+   text in matched captures.
+
 ## Baseline findings
 
 Ordered by expected impact on the device. All references are to the tree at

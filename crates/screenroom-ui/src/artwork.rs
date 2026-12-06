@@ -343,7 +343,8 @@ impl Home {
             if index.abs_diff(row_index) > 2 {
                 continue;
             }
-            let (_, visible) = self.shelf_card_window(row, window);
+            let (_, visible) =
+                Self::shelf_card_window(row, self.horizontal_scroll.get(&row.id), window);
             let start = visible.start.min(row.items.len());
             let end = visible.end.min(row.items.len());
             tile_ids.extend(row.items[start..end].iter().map(|id| {

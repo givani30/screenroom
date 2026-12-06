@@ -112,6 +112,27 @@ fn load_libandroid_symbol(name: &[u8]) -> *mut c_void {
     unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr().cast()) }
 }
 
+struct FrameTrace;
+
+impl FrameTrace {
+    fn begin(name: &std::ffi::CStr) -> Option<Self> {
+        // The scope stays on the current thread until Drop closes the section.
+        unsafe {
+            if ndk_sys::ATrace_isEnabled() {
+                ndk_sys::ATrace_beginSection(name.as_ptr());
+                return Some(Self);
+            }
+        }
+        None
+    }
+}
+
+impl Drop for FrameTrace {
+    fn drop(&mut self) {
+        unsafe { ndk_sys::ATrace_endSection() };
+    }
+}
+
 fn load_set_frame_rate() -> Option<SetFrameRateFn> {
     static SYMBOL: OnceLock<Option<SetFrameRateFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| {
@@ -765,7 +786,10 @@ impl AndroidWindow {
             }
         };
 
-        renderer.draw(scene);
+        {
+            let _trace = FrameTrace::begin(c"GPUI render and present");
+            renderer.draw(scene);
+        }
 
         // Put the renderer back.
         let mut state = self.state.lock();
@@ -792,7 +816,10 @@ impl AndroidWindow {
         };
 
         if let Some(mut cb) = cb {
-            cb();
+            {
+                let _trace = FrameTrace::begin(c"GPUI frame");
+                cb();
+            }
 
             // Put the callback back so it fires again next frame.
             let mut state = self.state.lock();
