@@ -1330,6 +1330,8 @@ impl WgpuRenderer {
             }
         }
 
+        #[cfg(target_os = "android")]
+        FrameTrace::record_clock_offset();
         let _present = FrameTrace::begin(c"GPU present");
         core.resources.queue.present(frame);
         true

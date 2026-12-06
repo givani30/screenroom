@@ -331,6 +331,111 @@ The benchmark restarts the process and reports cache fills, hits, and GPU
 timestamps with `--trace`. Restore default caching with
 `adb shell 'setprop debug.screenroom.gpu_cache ""'`.
 
+### Presentation and frame scheduling (Pass 2)
+
+GPU completion is the main dependency delaying buffer readiness on the
+Xiaomi. Rapid hero GPU p95 is 19.5 ms against a 16.68 ms refresh budget.
+Paced hero and Favorites exceed 50 ms at GPU p95. The retained changes
+improve trace correlation and artwork selection. The display cadence
+target remains open. Pass 2 is paused at the
+[fixed-scene profiling checkpoint](../../rust_performance.md#pass-2--presentation-and-frame-scheduling).
+
+The Pass 1 build (`306652f`) reproduced the paced hero result on the Xiaomi
+Mali-G310 at 1920×1080 and 59.94 Hz. It displayed 82 of 117 active intervals
+in one refresh, missed 39 refreshes, and emitted zero frames in the
+three-second idle sample. GPU render time was 18.4 ms median and 49.0 ms p95.
+The host spent 8.6 ms median in present, including 8.0 ms in the nested
+`queueBuffer` fence wait. In 97 of 100 waits of at least 1 ms, that wait
+ended within 1 ms of the same process's GPU completion monitor.
+SurfaceFlinger recorded 55 latch attempts with an unsignaled fence. BLAST
+acquire to release took 64.7 ms median across 122 matched frame IDs. The
+timing correlation is consistent with the previous-buffer GPU fence throttle
+in Android's [BufferQueueProducer](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/android13-qpr3-s11-release/libs/gui/BufferQueueProducer.cpp).
+
+Mailbox was available on the Xiaomi. The signed test APK
+`4f8d624911c35715197375adcdeacb56419ca353eb9cb617cbf5eee80b42a575`
+used the same NativeActivity and cache for FIFO and Mailbox. Median acquire
+fell below 1 ms with Mailbox, while the paced workload missed 66 and 71
+refreshes in two Mailbox runs versus 58 on the same APK with FIFO. In rapid
+hero, Mailbox increased missed refreshes from 30 to 53 and reduced
+one-refresh intervals from 59/86 to 12/61. The paced input latency estimate's
+p90 increased from 90.0 ms to about 100.5 ms. Idle stayed at zero. The test
+override was removed.
+
+A second signed APK
+(`4988d85b938dd8496737ab0eba13b77fa409d030ea72b58cae08c65167608364`)
+tried FIFO presentation on a dedicated thread, with one present outstanding
+and a join before acquiring the next image. Paced hero missed 38 refreshes
+inline and 39 with the worker. Median acquire increased from 1.5 to 5.7 ms
+and its p90 from 8.1 to 17.8 ms, plus a separate worker wait. Favorites
+presentation p95 rose from 33.4 to 50.0 ms and estimated input p90 rose
+from 109.0 to 113.3 ms. An initial rapid-hero improvement did not
+reproduce: the repeat worker run missed 40 refreshes, the surrounding
+inline runs missed 28 and 29, and the worker's p90 input estimate was
+100.0 ms versus 89.8 and 93.1 ms. The GPU itself was slower in the repeat
+worker run, so the rapid differences cannot be attributed to threading.
+Both arms emitted zero idle frames in these samples. During paced hero,
+SurfaceFlinger reported 24,883,200 bytes in buffers at peak for all
+tested modes. The worker was removed.
+
+The installed Kotlin reference
+(`1043c532c8db2095f2d513249681c490277a07f77f130ff4083bd88bfe40152a`)
+had 16.7 ms active presentation p95 and zero missed refreshes in both
+hero workloads. It missed 13 in Favorites, with a 33.4 ms p95. The rapid
+and Favorites input p90 estimates were 57.6 and 63.7 ms. The paced-hero
+input estimate contained an outlier over 800 ms and is inconclusive.
+
+`scripts/benchmark-tv.sh --trace` reports producer waits and BLAST lifetimes
+by frame ID alongside displayed intervals. It uses the Android GPU monitor's
+fence number and aligned BOOTTIME and MONOTONIC clocks to match GPU submit
+and GPUI callback spans to SurfaceFlinger rows with uniquely matching buffer
+ready times. Mailbox can replace queued frames, so ordinal pairing would
+associate unrelated submissions with display timestamps. Input latency
+remains an estimate from the synthetic key timestamp to the first display
+row whose desired timestamp follows it. FrameTimeline provided display
+rows but no layer attribution for this NativeActivity capture.
+
+The final trace-only APK
+(`f85a47e90ef558baf9d8b05780ad11102a564b88be753153768a4b7e6686c2b8`)
+matched 114 of 115 displayed hero buffers. Submit start to buffer ready
+was 29.9 ms median and 55.4 ms p90. GPUI callback start to display was
+62.8 ms median and 84.9 ms p90. SurfaceFlinger measured a separate
+23.4 ms median from buffer ready to display. The app ran at 16.7 ms
+median and 33.4 ms p95 presented intervals, with 43 missed refreshes
+and zero frames in the three-second idle sample. ARMv7 release packaging
+and signature verification, the installed hash check, and Linux
+`cargo check --locked -p screenroom-ui` passed.
+
+Raw captures are in `/tmp/screenroom-pass2/`.
+
+The sprite clipping experiment trimmed geometry outside the image's content
+mask before fragment shading. On the signed
+`743e4ab7fdece2099a2a8b03e62f5ba969bc609b002f7228767bb443cf9e3e2e`
+build, paced hero missed 33 and 35 refreshes versus 43 on the paired
+control, with the same 18.4 ms median GPU time. Rapid hero GPU p95 stayed
+at 19.5 ms. Favorites presentation p95 rose from 33.4 to 50.0 ms on one
+run and returned to 33.4 ms on repeat. The shader change was removed
+because it did not consistently improve the three workloads.
+
+Continue Watching now hydrates saved TMDB matches for the row, uses TMDB
+tile art and backdrops when available, and retains the current backdrop
+while resolving the next selection. A bounded prefetch warms one adjacent
+matched backdrop in the existing decoded hero cache. On the signed
+`98193568ff29412d5b03d9a6ced76d61bd3969b3914677f1798806337784da62`
+build, captures on the Xiaomi showed the preferred artwork on multiple
+tiles and the preferred backdrop in the first screenshot after moving
+between two warmed entries. The publisher art remains the fallback when
+TMDB has no usable image. The installed hash matched, and the media and
+Linux UI tests passed.
+
+Paced hero had 75 and 70 active intervals versus 110 before the artwork
+change, with 22 and 30 missed refreshes versus 43. The longer tail
+persisted. GPU p95 was 53.4 and 57.8 ms, and presentation p95 was 33.4
+and 50.1 ms. Rapid hero GPU p95 held at 19.5 ms, and Favorites GPU p95
+held near 60 ms. All four samples returned zero idle frames. These runs
+used different artwork by design, so the frame count and GPU timings
+describe the visible artwork change together.
+
 ## Media preview
 
 The optimized compatibility APK (`03ac72c4edafade65347628dcb1866bfe4d4feb3f8392c6b3d62da5f542a4df5`) restored Continue Watching above Favorites and SmartTube Recommended on the Xiaomi. Both were absent on the preceding performance build despite TV listings permission already being granted. Restoring the provider's default projection and leaving Watch Next filtering in Rust recovered both rows on cold launch. Trending Movies and Trending TV remained visible. Android Settings opened from Rust Settings and Back returned to the Rust activity.

@@ -5,8 +5,11 @@ use gpui::{
     Context, ImageSource, ObjectFit, ScrollHandle, Task, Window, div, img, linear_color_stop,
     linear_gradient, prelude::*, px, rems, rgb, rgba,
 };
-use screenroom_core::navigation::{Route, Shelf};
-use screenroom_media::tmdb::{Details, Entry, Kind, MatchCache, Tmdb, TrendingCache};
+use screenroom_core::{
+    navigation::{Focus, Route, Shelf},
+    tv_listings::{CatalogKind, Listing, ShelfKind},
+};
+use screenroom_media::tmdb::{Details, Entry, Kind, MatchCache, Query, Tmdb, TrendingCache};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio_util::task::AbortOnDropHandle;
@@ -50,7 +53,9 @@ pub struct Catalog {
     pub play_focused: bool,
     details_scroll: ScrollHandle,
     match_target: Option<MatchTarget>,
-    matched: Option<Entry>,
+    artwork_matches: HashMap<String, Entry>,
+    cached_matches_loaded: bool,
+    cached_matches_task: Option<Task<()>>,
     match_task: Option<Task<()>>,
 }
 
@@ -66,10 +71,22 @@ impl Catalog {
     pub fn invalidate(&mut self) {
         self.refreshed = None;
     }
-    pub fn matched_hero(&self, id: &str) -> Option<String> {
-        (self.match_target.as_ref()?.id == id)
-            .then_some(self.matched.as_ref()?)?
-            .hero_artwork()
+    pub fn matched_artwork(&self, id: &str) -> Option<&Entry> {
+        self.artwork_matches.get(id)
+    }
+
+    pub fn awaiting_hero_match(&self, listing: &Listing) -> bool {
+        listing.shelf != ShelfKind::Recommended
+            && !self.artwork_matches.contains_key(&listing.id)
+            && (!self.cached_matches_loaded || self.match_task.is_some())
+    }
+
+    pub fn invalidate_artwork_matches(&mut self) {
+        self.artwork_matches.clear();
+        self.cached_matches_loaded = false;
+        self.cached_matches_task = None;
+        self.match_target = None;
+        self.match_task = None;
     }
 
     pub fn shelves(&self) -> impl Iterator<Item = Shelf> + '_ {
@@ -521,40 +538,124 @@ struct MatchTarget {
     imdb_id: Option<String>,
 }
 
+impl MatchTarget {
+    fn for_listing(listing: &Listing) -> Option<Self> {
+        (listing.shelf != ShelfKind::Recommended).then(|| Self {
+            id: listing.id.clone(),
+            title: listing.title.clone(),
+            kind: listing.catalog_kind.map(|kind| match kind {
+                CatalogKind::Movie => Kind::Movie,
+                CatalogKind::Tv => Kind::Tv,
+            }),
+            year: listing.release_year,
+            tmdb_id: None,
+            imdb_id: None,
+        })
+    }
+
+    fn query(&self) -> Query<'_> {
+        Query {
+            title: &self.title,
+            kind: self.kind,
+            year: self.year,
+            tmdb_id: self.tmdb_id,
+            imdb_id: self.imdb_id.as_deref(),
+        }
+    }
+}
+
+async fn match_options() -> Option<Options> {
+    tokio::task::spawn_blocking(|| {
+        serde_json::from_str::<Options>(&android::catalog_options().ok()?).ok()
+    })
+    .await
+    .ok()?
+}
+
+async fn match_cache() -> tokio::sync::MutexGuard<'static, Option<MatchCache>> {
+    let mut cache = MATCH_CACHE.lock().await;
+    if cache.is_none() {
+        let saved = tokio::task::spawn_blocking(|| {
+            android::read_catalog_matches()
+                .and_then(|value| serde_json::from_str::<MatchCache>(&value).ok())
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        *cache = Some(saved);
+    }
+    cache
+}
+
 impl Home {
-    pub fn match_focused_media(&mut self, window: &Window, cx: &mut Context<Self>) {
-        use screenroom_core::{
-            navigation::Focus,
-            tv_listings::{CatalogKind, ShelfKind},
+    fn load_cached_artwork_matches(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.catalog.cached_matches_task.is_some() {
+            return;
+        }
+        let targets: Vec<_> = self
+            .listings
+            .values()
+            .filter_map(MatchTarget::for_listing)
+            .collect();
+        let (false, Ok(runtime)) = (targets.is_empty(), &*MEDIA_RUNTIME) else {
+            self.catalog.cached_matches_loaded = true;
+            return;
         };
-        use screenroom_media::tmdb::Query;
+        let request = AbortOnDropHandle::new(runtime.spawn(async move {
+            let Some(options) = match_options().await else {
+                return HashMap::new();
+            };
+            if options.token.trim().is_empty() {
+                return HashMap::new();
+            }
+            let cache = match_cache().await;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            targets
+                .into_iter()
+                .filter_map(|target| {
+                    let entry =
+                        cache
+                            .as_ref()?
+                            .cached_entry(&target.query(), &options.language, now)?;
+                    Some((target.id, entry.clone()))
+                })
+                .collect()
+        }));
+        self.catalog.cached_matches_task = Some(cx.spawn_in(window, async move |home, cx| {
+            let matches = request.await.unwrap_or_default();
+            let _ = home.update(cx, |home, cx| {
+                home.media_artwork.invalidate_requests();
+                home.catalog.artwork_matches = matches;
+                home.catalog.cached_matches_loaded = true;
+                home.catalog.cached_matches_task = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn match_focused_media(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.catalog.cached_matches_loaded {
+            self.load_cached_artwork_matches(window, cx);
+            if !self.catalog.cached_matches_loaded {
+                return;
+            }
+        }
 
         let target = match self.navigation.focus() {
             Focus::Shelf { item: Some(id), .. } if self.navigation.route() == &Route::Home => self
                 .listings
                 .get(id)
-                .filter(|item| item.shelf != ShelfKind::Recommended)
-                .map(|item| MatchTarget {
-                    id: id.clone(),
-                    title: item.title.clone(),
-                    kind: item.catalog_kind.map(|kind| match kind {
-                        CatalogKind::Movie => Kind::Movie,
-                        CatalogKind::Tv => Kind::Tv,
-                    }),
-                    year: item.release_year,
-                    tmdb_id: None,
-                    imdb_id: None,
-                }),
+                .filter(|item| self.catalog.matched_artwork(&item.id).is_none())
+                .and_then(MatchTarget::for_listing),
             _ => None,
         };
         if target == self.catalog.match_target {
             return;
         }
-        if let Some(previous) = &self.catalog.match_target {
-            self.media_artwork.invalidate_hero_request(&previous.id);
-        }
         self.catalog.match_target = target.clone();
-        self.catalog.matched = None;
         self.catalog.match_task = None;
         let (Some(target), Ok(runtime)) = (target, &*MEDIA_RUNTIME) else {
             return;
@@ -562,33 +663,13 @@ impl Home {
         let request_target = target.clone();
         let request = AbortOnDropHandle::new(runtime.spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let options = tokio::task::spawn_blocking(|| {
-                serde_json::from_str::<Options>(&android::catalog_options().ok()?).ok()
-            })
-            .await
-            .ok()??;
-            let mut shared_cache = MATCH_CACHE.lock().await;
-            if shared_cache.is_none() {
-                let cache = tokio::task::spawn_blocking(|| {
-                    android::read_catalog_matches()
-                        .and_then(|value| serde_json::from_str::<MatchCache>(&value).ok())
-                        .unwrap_or_default()
-                })
-                .await
-                .ok()?;
-                *shared_cache = Some(cache);
-            }
+            let options = match_options().await?;
+            let mut shared_cache = match_cache().await;
             let cache = shared_cache.as_mut()?;
             let revision = cache.revision();
             let client = Tmdb::new(&options.token, &options.language).ok()??;
             let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-            let query = Query {
-                title: &request_target.title,
-                kind: request_target.kind,
-                year: request_target.year,
-                tmdb_id: request_target.tmdb_id,
-                imdb_id: request_target.imdb_id.as_deref(),
-            };
+            let query = request_target.query();
             let result = client.match_entry(&query, cache, now, true).await.ok()?;
             if cache.revision() != revision {
                 // Keep saves in mutation order even if focus cancels this request.
@@ -607,8 +688,10 @@ impl Home {
             let result = request.await.ok().flatten();
             let _ = home.update(cx, |home, cx| {
                 if home.catalog.match_target.as_ref() == Some(&target) {
-                    home.media_artwork.invalidate_hero_request(&target.id);
-                    home.catalog.matched = result;
+                    if let Some(entry) = result {
+                        home.media_artwork.invalidate_listing_requests(&target.id);
+                        home.catalog.artwork_matches.insert(target.id, entry);
+                    }
                     home.catalog.match_task = None;
                     cx.notify();
                 }
