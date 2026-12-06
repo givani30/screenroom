@@ -104,25 +104,33 @@ record the workload, build hashes, and measurement limits.
 
 ## Next performance experiments
 
-The [device follow-up](screenroom/preview/README.md#frame-preparation-and-pacing-follow-up)
-measured a 25.1 ms median GPUI frame callback during paced hero navigation.
-The resting card cache saved 3.8 ms in frame preparation, while render and
-present time rose by the same amount. Choreographer, fixed-clock pacing, and
-Vulkan FIFO backpressure alone each produced a 33.4 ms median display
-interval. Keep the Choreographer build as the comparison point.
+Use the [verified release trace](screenroom/preview/README.md#verified-release-trace)
+as the comparison point. At 59.94 Hz, the refresh budget is 16.68 ms. Rust
+landed 51/103 active hero intervals within one refresh, with a 33.4 ms median.
+Median GPUI preparation was 8.5 ms. The longest measured renderer call was
+present at 12.0 ms median, while command encoding and queue submission
+together had individual medians below 1 ms.
 
-1. **Reuse more of Home during hero and focus animation.** Measure how much
-   time is spent replaying the visible cards versus constructing and laying
-   out the vertically clipped rows. Try fixed-height placeholders for
-   vertically offscreen shelves while preserving scroll indices and
-   focus restoration. If hero-only frames still rebuild most of Home,
-   separate the animated backdrop and title from the cacheable foreground
-   and check that newly loaded artwork appears on the intended frame.
-   Iterate through rapid reversals, scrolling, and artwork arrival on Linux.
-2. **Measure queue and GPU work separately before changing presentation
-   again.** Extend the current frame trace with acquire, encode, and submit
-   spans and GPU timestamps where the adapter supports them. Correlate those
-   spans with buffer readiness and display timestamps on the Xiaomi. If GPU
+1. ~~**Cull vertically offscreen shelves.**~~ **Tried and rejected.** The
+   implementation preserved each row's measured footprint and scroll index,
+   kept focused and exiting rows live with 10 rem of overscan, and was
+   pixel-identical to the baseline across all Linux fixture states (heights
+   560 and 300, including rapid reversals, long scrolling, Compact scale, and
+   focus restoration). On the Xiaomi it engaged (the row below the viewport
+   was culled persistently) but median preparation did not fall — 8.4 and
+   11.3 ms against the 8.1–8.5 ms baseline over two traced hero runs — while
+   the one-refresh share dropped from 48–50% to 39–40%, key-to-display rose
+   from 102.6 to 111.7–114.0 ms, and the present-to-buffer-ready p90
+   worsened from 4.5–7.2 ms to 33–36 ms. Preparation is only about a third
+   of the 25.1 ms frame callback, so removing card construction for the
+   one cullable row does not pay for the added churn. The change is reverted;
+   the patch is preserved in the session notes.
+2. **Investigate the present call and compositor handoff next.** The phase
+   split shows acquire, instance encoding, command encoding, and submit each
+   have medians below 1.1 ms; the present call (12.0–13.1 ms median) and the
+   buffer-ready-to-display gap (20.9–23.0 ms median) dominate. Use GPU
+   timestamps only if they will distinguish GPU execution from queue
+   backpressure in the present call. If GPU
    time dominates, test doing the hero scrim and image blend in fewer passes
    at the same resolution. If buffers are GPU-ready well before display,
    compare the NativeActivity surface against a SurfaceView prototype and

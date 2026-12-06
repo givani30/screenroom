@@ -1,4 +1,5 @@
 // Modified for gpui-pre (snapshot of zed@d2a4fb6): adapt device queues and sRGB detection to wgpu 30.0.1.
+use crate::frame_trace::FrameTrace;
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
@@ -1266,24 +1267,27 @@ impl WgpuRenderer {
             self.failed_frame_count = 0;
         }
 
-        let frame = match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                // Textures must be destroyed before the surface can be reconfigured.
-                drop(frame);
-                surface.configure(&core.resources.device, &self.surface_config);
-                return false;
-            }
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                surface.configure(&core.resources.device, &self.surface_config);
-                return false;
-            }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return false;
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                self.last_surface_error = Some("Surface texture validation error".to_string());
-                return false;
+        let frame = {
+            let _trace = FrameTrace::begin(c"GPU acquire");
+            match surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(frame) => frame,
+                wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                    // Textures must be destroyed before the surface can be reconfigured.
+                    drop(frame);
+                    surface.configure(&core.resources.device, &self.surface_config);
+                    return false;
+                }
+                wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                    surface.configure(&core.resources.device, &self.surface_config);
+                    return false;
+                }
+                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                    return false;
+                }
+                wgpu::CurrentSurfaceTexture::Validation => {
+                    self.last_surface_error = Some("Surface texture validation error".to_string());
+                    return false;
+                }
             }
         };
 
@@ -1298,17 +1302,21 @@ impl WgpuRenderer {
             .create_view(&wgpu::TextureViewDescriptor::default());
         let premultiplied_alpha =
             self.surface_config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
-        if let Err(error) = core.render_frame(
-            scene,
-            &frame_view,
-            size,
-            premultiplied_alpha,
-            wgpu::Color::TRANSPARENT,
-        ) {
-            log::error!("{error:#}");
-            return false;
+        {
+            let _trace = FrameTrace::begin(c"GPU encode");
+            if let Err(error) = core.render_frame(
+                scene,
+                &frame_view,
+                size,
+                premultiplied_alpha,
+                wgpu::Color::TRANSPARENT,
+            ) {
+                log::error!("{error:#}");
+                return false;
+            }
         }
 
+        let _present = FrameTrace::begin(c"GPU present");
         core.resources.queue.present(frame);
         true
     }
@@ -1536,10 +1544,12 @@ impl WgpuRendererCore {
             self.max_texture_size
         );
 
+        let scene_prep = FrameTrace::begin(c"GPU scene prep");
         self.atlas.before_frame();
         if !scene.paths.is_empty() {
             self.ensure_intermediate_textures(size);
         }
+        drop(scene_prep);
 
         let globals_key = (size, premultiplied_alpha, self.is_bgr);
         if self.uploaded_globals != Some(globals_key) {
@@ -1627,6 +1637,7 @@ impl WgpuRendererCore {
             }
         }
         let mut instance_offset = 0;
+        let encode_instances = FrameTrace::begin(c"GPU encode instances");
         let instance_bindings = self
             .write_instances(scene, &mut instance_offset)
             .with_context(|| {
@@ -1642,7 +1653,9 @@ impl WgpuRendererCore {
                 )
             })?;
         self.prepare_texture_bind_groups(scene);
+        drop(encode_instances);
 
+        let encode_commands = FrameTrace::begin(c"GPU encode commands");
         let mut encoder =
             self.resources()
                 .device
@@ -1760,7 +1773,9 @@ impl WgpuRendererCore {
                 }
             }
         }
+        drop(encode_commands);
 
+        let _submit = FrameTrace::begin(c"GPU submit");
         let submission = self
             .resources()
             .queue
