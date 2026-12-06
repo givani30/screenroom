@@ -29,6 +29,9 @@
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
             </intent-filter>
+            <!-- The alias exposes no target meta-data, so name the library here:
+                 NativeActivity otherwise looks for a nonexistent libmain.so. -->
+            <meta-data android:name="android.app.lib_name" android:value="screenroom_ui"/>
         </activity-alias>
         <service android:name="local.screenroom.HomeOverride" android:exported="true"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
