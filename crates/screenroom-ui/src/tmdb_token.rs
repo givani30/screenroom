@@ -187,6 +187,8 @@ impl Home {
                 let _ = home.update(cx, |home, cx| {
                     home.token_panel.update = None;
                     if saved {
+                        home.catalog.invalidate_artwork_matches();
+                        home.media_artwork.invalidate_requests();
                         home.token_panel
                             .input
                             .update(cx, |input, cx| input.set_value("", window, cx));

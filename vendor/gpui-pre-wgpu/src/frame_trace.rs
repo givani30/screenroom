@@ -23,6 +23,30 @@ impl FrameTrace {
         unsafe { ndk_sys::ATrace_setCounter(name.as_ptr(), value) }
     }
 
+    /// Correlate BOOTTIME ATrace stamps with MONOTONIC SurfaceFlinger history.
+    pub fn record_clock_offset() {
+        fn nanos(clock: u32) -> Option<i64> {
+            let mut stamp = std::mem::MaybeUninit::uninit();
+            // SAFETY: clock_gettime initializes stamp on success.
+            if unsafe { ndk_sys::clock_gettime(clock as _, stamp.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            let stamp = unsafe { stamp.assume_init() };
+            Some(stamp.tv_sec as i64 * 1_000_000_000 + stamp.tv_nsec as i64)
+        }
+        if Self::enabled()
+            && let Some(before) = nanos(ndk_sys::CLOCK_BOOTTIME)
+            && let Some(monotonic) = nanos(ndk_sys::CLOCK_MONOTONIC)
+            && let Some(after) = nanos(ndk_sys::CLOCK_BOOTTIME)
+            && after - before <= 50_000
+        {
+            Self::counter(
+                c"GPU BOOTTIME minus MONOTONIC ns",
+                before + (after - before) / 2 - monotonic,
+            );
+        }
+    }
+
     /// Begin a named section, or return `None` when tracing is off.
     #[inline]
     pub fn begin(name: &CStr) -> Option<Self> {
