@@ -1,16 +1,24 @@
-# Screenroom Rust handoff for DeepSeek 4.1 Flash
+# Screenroom Rust continuation
 
 Continue the Rust and GPUI Mobile rewrite on `experiment/rust-gpui` in `~/Code/android-tv-rust-gpui`. The Kotlin reference is in `~/Code/android-tv`. Read [AGENTS.md](AGENTS.md) for the verification workflow and [rust_execution.md](rust_execution.md) for the full parity and cutover criteria.
 
 The TV last ran the optimized Rust preview under the separate package `local.screenroom.v2`, with Vulkan on the Xiaomi MiTV AFMU0 at 1920 × 1080. The visual pass at `4c6e1c9` was installed and Home, All Apps, and Settings were checked with ADB D-pad input. Its Home layout, weighted Manrope, and rounded app artwork are the baseline to preserve. The Kotlin package is `local.screenroom`. Both were installed during comparison. The launcher defaults were left alone. Recent screenshots, if still available on this machine, are `/tmp/screenroom-home-comparison.png` and `/tmp/screenroom-polish-panels.png`.
 
-## Work to land
+## Latest checkpoint
 
-1. **Verify automatic TMDB loading on the personal preview.** Startup and foreground refresh are wired again, and Trending TV can publish before movie availability checks finish. **Settings → Sources → Refresh media** retries and shows failures. Use `-PscreenroomPersonalTmdbTokenFile=$HOME/Code/android-tv/.env` for the local build. A saved token overrides the APK token. SmartTube Recommended uses TV listings. The preview README records which shelves were observed on the TV.
-2. **Verify the hero-to-shelf boundary.** The motion pass limited the shelf-top fade to scrolled Home in Reduced mode. Confirm that the black bar reported below titles such as Overgeared is gone and that the previous row does not peek through. Check both backdrop modes with a media hero and the Earth fallback.
-3. **Finish and verify motion and framing.** Focus scale and illumination, eased scrolling, and hero and title fades are implemented. Use the existing Linux fixture to iterate and the Kotlin `ui/Theme.kt`, `ui/HeroBackdrop.kt`, and `MainActivity.kt` as references. Keep input responsive during rapid repeats. The previous hero may remain temporarily while new artwork loads, then must fall back if loading fails. Verify Earth framing, both backdrop modes, and both UI scales on the TV.
-4. **Verify Jellyfin through Android Watch Next.** The owner intentionally removed direct server pairing and Quick Connect from the launcher. Keep Jellyfin account setup in the Jellyfin app. With TV listings permission granted, play and leave a title in progress, see whether the installed app publishes an eligible Watch Next entry, and verify its deep link and app return. If none appears, record what Jellyfin publishes and what Rust's Watch Next filter accepts.
-5. **Confirm playback return.** The latest preview launched SmartTube, but Back stayed within SmartTube's own activity stack in the smoke test. Use a known real playback path and the app's normal exit flow to establish where Android returns. Verify the Rust surface redraws, the originating tile regains focus, and one Select triggers one launch. Distinguish the external app's Back behavior from a launcher regression.
+The optimized Vulkan preview from `a542151` is the latest build verified on the TV. It restored **Continue Watching** above Favorites and **SmartTube Recommended** by reverting to the Android TV provider's default query. The preview already had listings permission. Both TMDB Trending rows appeared on cold launch. Android Settings opened from Rust, and Back returned to the Rust activity. Reuse this evidence unless those paths change. The APK hash and device observations are in the [preview README](screenroom/preview/README.md).
+
+Keep the performance pass's warm app inventory, indexed lookups, bounded artwork work, and single settled hero layer. Keep the compatible TV provider query. Jellyfin account setup stays in the Jellyfin app. Direct server pairing and Quick Connect were intentionally removed. The separate personal build can embed the approved TMDB token via `-PscreenroomPersonalTmdbTokenFile=$HOME/Code/android-tv/.env`. A saved token takes precedence.
+
+## Engineering work to take up next
+
+1. **Finish visual parity in the Linux fixture.** Refine the Earth backdrop framing and the long-title layout against Kotlin's `ui/HeroBackdrop.kt` and `MainActivity.kt`. Focus scale, eased scrolling, and hero and title fades already exist. Preserve those paths while fixing reproducible differences in the hero-to-shelf boundary, layout at Compact scale, or focus motion. Avoid restoring an opaque strip across live artwork. On TV, use an Overgeared-style hero only to settle differences the fixture cannot answer.
+2. **Resolve launcher-owned playback or resume gaps as they are reproduced.** Inspect the outgoing intent and route restoration when a deep link fails or Back returns to the wrong tile. Repair the launcher path if it drops a valid intent or loses the origin. If Jellyfin publishes an eligible Watch Next row that Rust drops, fix the provider mapping or classification and preserve publisher metadata. A missing provider entry or an app keeping Back inside its own task calls for documenting the dependency. Keep the user out of routine D-pad checks.
+3. **Prepare the actual cutover.** Refresh the same-package upgrade and forward-versioned recovery packages from the current source, and check the migration path for the real favorites, display and row preferences, and supported provider settings. Rehearse on separate test data before touching the installed Kotlin package or preferred Home. Fix reproducible migration, recovery, or routing defects as part of this work.
+
+## Evidence still needed for a release
+
+Batch the current-build drawer search and launch, a real media deep link and return to the originating tile, and Jellyfin Watch Next publication into an available TV session. Android Settings return is already established. Real playback return is still open because SmartTube's earlier Back stayed inside its own task. Compare input and presentation on the same content and focus sequence if motion changes materially. Physical Home, reboot, HDMI-CEC, and rollback belong to the cutover session.
 
 ## Linux fixture and verification
 
@@ -32,7 +40,7 @@ cargo ndk -t armeabi-v7a -P 29 -o screenroom/preview/build/rust/releaseJniLibs \
 (cd screenroom && ./gradlew --offline -PscreenroomGraphicsBackend=auto :preview:assembleRelease)
 ```
 
-Sign the separate preview with the existing local debug signing key for the device session. See the [preview build and device notes](screenroom/preview/README.md). ADB was previously authorized and reached the TV at `192.168.0.4:5555`. Use the separate preview and open `local.screenroom.v2/local.screenroom.HomeActivity` when the TV is available. Use ADB for ordinary D-pad input and navigation. Use physical input or the owner's assistance only where necessary, such as a real Home or HDMI-CEC test or signing into the Jellyfin app if necessary. In one session, check the TMDB rows, the boundary under both hero types, motion under D-pad navigation, Jellyfin when server access is available, and one app launch and return. Record the APK hash and what was actually observed. Compare matching TV captures by screen and focus state where useful, since live provider contents can differ.
+Sign the separate preview with the existing local debug signing key for the device session. See the [preview build and device notes](screenroom/preview/README.md). ADB was previously authorized and reached the TV at `192.168.0.4:5555`. Use the separate preview and open `local.screenroom.v2/local.screenroom.HomeActivity` when the TV is available. Use ADB for ordinary D-pad input and navigation. Use physical input or the owner's assistance where necessary, such as a real Home or HDMI-CEC test or signing into the Jellyfin app. Batch the remaining checks for changed paths. Record the APK hash and what was actually observed. Compare matching TV captures by screen and focus state where useful, since live provider contents can differ.
 
 ## Where to start and what to recheck
 
