@@ -182,9 +182,74 @@ Linux fixture matched the previous hero capture pixel for pixel in the
 compared crop excluding the clock. The shelf cache and the trace markers
 are enabled in the installed Vulkan preview.
 
+### Verified release trace
+
+The optimized ARMv7 release APK
+`4ce75bf2d8cb8ca1ebd065938f2ff2fd4dd64234e0df85b739012e413eecbf4a`
+was built from the shelf-cache checkpoint with the detailed renderer trace
+spans. The Cargo library matched Gradle's merged input, Gradle's stripped
+library matched the APK entry, and the installed APK had the same SHA-256
+as the signed local APK. Logcat confirmed Mali-G310 Vulkan. The final capture
+showed the populated Continue Watching row at 1920 × 1080.
+
+The paced hero workload on the 59.94 Hz display presented **51/103 active
+intervals in one refresh**, with a **33.4 ms median** and zero frames in the
+three-second idle sample. The earlier detailed capture's 50.0 ms median
+and 41.2 ms median preparation did not reproduce. The cause of that
+discrepancy is unverified.
+
+| Host-side trace span | Median | p90 |
+| --- | ---: | ---: |
+| GPUI frame callback | 25.1 ms | 26.4 ms |
+| GPUI frame preparation | 8.5 ms | 12.2 ms |
+| Render and present | 16.1 ms | 17.5 ms |
+| Swapchain acquire | 0.2 ms | 5.2 ms |
+| Instance encoding | 0.2 ms | 0.3 ms |
+| Command encoding | <0.1 ms | 0.1 ms |
+| Queue submit | 0.7 ms | 1.0 ms |
+| Present call | 12.0 ms | 16.0 ms |
+
+Render and present includes the renderer subphases. These are host-side
+durations, so the present span combines any waits inside the call. It does
+not isolate GPU execution. The benchmark estimated key-to-display latency
+at 102.6 ms median and 111.7 ms p90 from six presses. The local raw capture
+and summary use the prefix `/tmp/screenroom-phase-verified-hero`.
+
+### Vertical shelf culling (tried and reverted)
+
+Vertical shelf culling skipped card construction and layout for shelves fully
+outside the vertical viewport plus 10 rem of overscan, while keeping each
+row's layout footprint, scroll index, focused row, and exiting row intact by
+reusing the existing spacer path. In the Linux fixture it was pixel-identical
+to the baseline in every compared state at window heights 560 and 300 —
+including rapid Up/Down reversals, long scrolling, the Settings page, the
+Compact toggle, and the compact-scale sweep (AE = 0 in all 27 captures with
+the clock strip masked) — and a temporary probe proved culling engaged at the
+smaller height. `cargo test --locked --workspace` passed.
+
+On the Xiaomi the change engaged (the row below the viewport stayed culled)
+but did not help. Two matched traced hero runs against two baseline runs:
+
+| Metric | Baseline runs | Culling runs |
+| --- | --- | --- |
+| One-refresh share | 51/103, 33/69 (48–50%) | 24/61, 24/60 (39–40%) |
+| Median display spacing | 33.4 ms | 33.4 ms |
+| GPUI preparation median | 8.5 / 8.1 ms | 11.3 / 8.4 ms |
+| Present-to-buffer-ready p90 | 4.5 / 7.2 ms | 33.1 / 35.6 ms |
+| Input-to-display median | 102.6 ms both | 114.0 / 111.7 ms |
+| Frames per key period | 18–20 | 10–12 |
+
+Preparation is only about a third of the 25.1 ms frame callback, so skipping
+construction for the one row that was cullable at 1080p saved nothing
+measurable. The baseline's strict one-refresh/two-refresh alternation became
+irregular clusters, and the compositor handoff p90 degraded roughly fivefold.
+The culling code was reverted from the tree; the patch is preserved in the
+session notes and the experiment is recorded in
+[rust_performance.md](../../rust_performance.md#next-performance-experiments).
+
 The [next performance experiments](../../rust_performance.md#next-performance-experiments)
-target the remaining preparation cost and the time between GPU submission
-and display.
+target the present call and the compositor handoff, which the phase split now
+shows dominate the frame.
 
 ## Media preview
 

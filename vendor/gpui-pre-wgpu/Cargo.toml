@@ -141,6 +141,11 @@ default-features = false
 [dependencies.unicode-segmentation]
 version = "1.10"
 
+# ATrace spans for the per-frame phases. `ndk-sys` links libandroid, which is
+# present on every Android release the preview supports.
+[target.'cfg(target_os = "android")'.dependencies.ndk-sys]
+version = "0.6"
+
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.wgpu]
 version = "30.0.1"
 features = [
