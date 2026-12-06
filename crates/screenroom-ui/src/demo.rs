@@ -6,6 +6,8 @@ use screenroom_core::{
 };
 
 use crate::Home;
+use gpui::{Image, ImageFormat, ImageSource};
+use std::sync::Arc;
 
 fn listing(
     id: &str,
@@ -42,13 +44,26 @@ fn listing(
 
 /// Installs deterministic media rows so navigation, focus memory and shelf
 /// layout can be checked without an Android host.
-pub fn install(home: &mut Home) {
+pub fn install(home: &mut Home, fallback_artwork: ImageSource) {
     home.launcher
         .restore_favorites(vec!["music".into(), "videos".into()]);
     let stremio = [
         ("tv:stremio:preview:1", "Stremio fixture · The Devil's Plan"),
         ("tv:stremio:preview:2", "Stremio fixture · Overgeared"),
     ];
+    home.demo_heroes.extend([
+        (stremio[0].0.into(), fallback_artwork),
+        (
+            stremio[1].0.into(),
+            ImageSource::Image(Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!(
+                    "../../../screenroom/app/src/main/res/drawable-xhdpi/screenroom_tv_banner.png"
+                )
+                .to_vec(),
+            ))),
+        ),
+    ]);
     let watch = [
         (
             "tv:netflix:watch_next:1",

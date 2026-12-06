@@ -1341,7 +1341,16 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
         sprite.corner_radii.bottom_left == 0.0 &&
         sprite.corner_radii.top_right == 0.0 &&
         sprite.corner_radii.bottom_right == 0.0;
-    out.sprite_flags = select(0u, 1u, sprite.grayscale != 0u) | select(0u, 2u, unrounded);
+    // At pixel-aligned edges every covered sample already has full coverage.
+    // The usual clip and antialias calculations are redundant for this case.
+    let end = sprite.bounds.origin + sprite.bounds.size;
+    let pixel_aligned = all(sprite.bounds.origin == floor(sprite.bounds.origin)) &&
+        all(end == floor(end));
+    let unclipped = all(sprite.bounds.origin >= sprite.content_mask.origin) &&
+        all(end <= sprite.content_mask.origin + sprite.content_mask.size);
+    let plain = unrounded && pixel_aligned && unclipped && sprite.grayscale == 0u;
+    out.sprite_flags = select(0u, 1u, sprite.grayscale != 0u) |
+        select(0u, 2u, unrounded) | select(0u, 4u, plain);
     out.opacity = sprite.opacity;
     out.clip_distances = distance_from_clip_rect(unit_vertex, sprite.bounds, sprite.content_mask);
     return out;
@@ -1350,6 +1359,9 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     let sample = textureSample(t_sprite, s_sprite, input.tile_position);
+    if ((input.sprite_flags & 4u) != 0u) {
+        return blend_color(sample, input.opacity);
+    }
     // Alpha clip after using the derivatives.
     if (any(input.clip_distances < vec4<f32>(0.0))) {
         return vec4<f32>(0.0);

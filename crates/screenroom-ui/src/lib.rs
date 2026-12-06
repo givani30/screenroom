@@ -24,6 +24,7 @@ mod artwork;
 mod catalog;
 #[cfg(target_os = "linux")]
 mod demo;
+mod hero;
 mod settings;
 #[cfg(target_os = "android")]
 mod tmdb_token;
@@ -144,7 +145,11 @@ struct Home {
     shelf_viewport: Option<gpui::Size<gpui::Pixels>>,
     rendered_focus: Option<Focus>,
     exiting_focus: Option<(Focus, Instant)>,
+    #[cfg(target_os = "android")]
     artwork: Arc<Image>,
+    hero_backdrop: Entity<hero::HeroBackdrop>,
+    #[cfg(target_os = "linux")]
+    demo_heroes: BTreeMap<String, ImageSource>,
     #[cfg(target_os = "android")]
     media_artwork: artwork::MediaArtwork,
     preferences: settings::Preferences,
@@ -255,6 +260,13 @@ impl Home {
                 }
             }
         });
+        let artwork = Arc::new(Image::from_bytes(
+            ImageFormat::Jpeg,
+            include_bytes!("../../../screenroom/app/src/main/res/drawable-nodpi/backdrop.jpg")
+                .to_vec(),
+        ));
+        let fallback_artwork = ImageSource::Image(artwork.clone());
+        let hero_backdrop = cx.new(|_| hero::HeroBackdrop::new(fallback_artwork.clone()));
         let mut home = Self {
             keyboard_focus: cx.focus_handle(),
             navigation: HomeNavigation::new(shelves.clone()),
@@ -266,11 +278,11 @@ impl Home {
             shelf_viewport: None,
             rendered_focus: None,
             exiting_focus: None,
-            artwork: Arc::new(Image::from_bytes(
-                ImageFormat::Jpeg,
-                include_bytes!("../../../screenroom/app/src/main/res/drawable-nodpi/backdrop.jpg")
-                    .to_vec(),
-            )),
+            #[cfg(target_os = "android")]
+            artwork,
+            hero_backdrop,
+            #[cfg(target_os = "linux")]
+            demo_heroes: BTreeMap::new(),
             #[cfg(target_os = "android")]
             media_artwork: artwork::MediaArtwork::default(),
             preferences: settings::Preferences::default(),
@@ -333,7 +345,7 @@ impl Home {
                 })
                 .to_vec(),
             );
-            demo::install(&mut home);
+            demo::install(&mut home, fallback_artwork);
         }
         home.sync_shelves();
         home
@@ -1390,22 +1402,14 @@ impl Render for Home {
             (None, BTreeMap::new())
         };
         #[cfg(target_os = "android")]
-        let (previous_hero, hero_opacity) = self.media_artwork.hero_transition(cx.reduce_motion());
-        #[cfg(target_os = "android")]
-        if hero.is_some() && hero_opacity < 1.0 {
-            window.request_animation_frame();
-        }
-        #[cfg(target_os = "android")]
-        let has_media_hero = hero.is_some();
-        #[cfg(not(target_os = "android"))]
-        let has_media_hero = false;
-        let fallback = || ImageSource::Image(self.artwork.clone());
-        #[cfg(target_os = "android")]
-        let hero_base = previous_hero
-            .map(ImageSource::Render)
-            .or_else(|| (!has_media_hero || hero_opacity < 1.0).then(fallback));
-        #[cfg(not(target_os = "android"))]
-        let hero_base = Some(fallback());
+        let hero = hero.map(ImageSource::Render);
+        #[cfg(target_os = "linux")]
+        let hero = match (self.navigation.route(), self.navigation.focus()) {
+            (Route::Home, Focus::Shelf { item: Some(id), .. }) => self.demo_heroes.get(id).cloned(),
+            _ => None,
+        };
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        let hero = None;
         #[cfg(target_os = "android")]
         let details_artwork = matches!(self.navigation.route(), Route::Details(_))
             .then(|| self.details_artwork(window, cx));
@@ -1457,6 +1461,13 @@ impl Render for Home {
         } else {
             0.49
         };
+        self.hero_backdrop.update(cx, |backdrop, cx| {
+            backdrop.set_target(
+                hero,
+                gpui::size(viewport.width, viewport.height * backdrop_height),
+                cx,
+            );
+        });
         let view = div()
             .id("screenroom-home")
             .role(gpui::Role::Group)
@@ -1471,46 +1482,7 @@ impl Render for Home {
             .flex_col()
             .relative()
             .when(self.navigation.route() == &Route::Home, |view| {
-                view.child({
-                    div()
-                        .absolute()
-                        .top_0()
-                        .right_0()
-                        .w(viewport.width)
-                        .h(viewport.height * backdrop_height)
-                        .overflow_hidden()
-                        .when_some(hero_base, |backdrop, image| {
-                            backdrop.child(
-                                img(image).absolute().inset_0().size_full().object_fit(ObjectFit::Cover)
-                            )
-                        })
-                        .map(|backdrop| {
-                            #[cfg(target_os = "android")]
-                            let backdrop = backdrop.when_some(hero, |backdrop, image| {
-                                backdrop.child(
-                                    img(ImageSource::Render(image))
-                                        .absolute()
-                                        .inset_0()
-                                        .size_full()
-                                        .object_fit(ObjectFit::Cover)
-                                        .opacity(hero_opacity),
-                                )
-                            });
-                            backdrop
-                        })
-                        .child(div().absolute().inset_0().bg(linear_gradient(
-                            180.0,
-                            linear_color_stop(
-                                rgba(if has_media_hero {
-                                    0x0a0d1333
-                                } else {
-                                    0x0a0d13a6
-                                }),
-                                0.0,
-                            ),
-                            linear_color_stop(rgb(0x0a0d13), 1.0),
-                        )))
-                })
+                view.child(self.hero_backdrop.clone())
                 .child(
                     div()
                         .relative()
