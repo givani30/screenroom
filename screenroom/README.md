@@ -1,6 +1,6 @@
 # Screenroom TV setup
 
-Build and install the Rust preview using the [project build guide](preview/README.md). The side-by-side preview package is `local.screenroom.v2`; its Home activity is `local.screenroom.HomeActivity`.
+Build and install the Rust launcher using the [project build guide](preview/README.md). The default development package is `local.screenroom.v2`. The Rust build can also update the main `local.screenroom` package, as deployed on the tested Xiaomi TV. Its Home activity is `local.screenroom.HomeActivity`.
 
 ## Permissions and media
 
