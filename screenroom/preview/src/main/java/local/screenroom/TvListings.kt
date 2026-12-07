@@ -54,7 +54,8 @@ internal class TvListings(private val resolver: ContentResolver) {
             "_id", "package_name", "title", "channel_id", "last_engagement_time_utc_millis",
             "last_playback_position_millis", "duration_millis", "watch_next_type", "weight",
             "poster_art_uri", "thumbnail_uri", "poster_art_aspect_ratio", "thumbnail_aspect_ratio",
-            "short_description", "intent_uri", "type", "release_date"
+            "short_description", "intent_uri", "type", "release_date",
+            "season_display_number", "episode_display_number", "episode_title", "content_rating"
         )
 
         fun launchIntent(packageId: String, link: String): Intent? = runCatching {

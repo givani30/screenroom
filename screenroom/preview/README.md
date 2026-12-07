@@ -556,6 +556,80 @@ callback-to-display). Thus the Pass 4 GPU and cadence gains came from the
 shader, backdrop, Earth, tile-baking, NEON, and Frame-1 changes rather than
 ADPF.
 
+### Visual Pass — Sprints 1 & 2 (Motion, Elevation & Cinematic Home)
+
+Tagged Pass 4 (`54ac2e6`) as `perf-pass4-baseline`. The Sprint 1–2 ARMv7 release
+APK `114d38edae01276697d0a2e14dff4adf71788670e21bb3e2f5f76203a778909a`
+(benchmarked on `ee2241c3f61362ae06feff42a0bfc19cb6b0d53840b0662ed42c8549cbf4d32f`,
+`19,658,852` byte `libscreenroom_ui.so`, matched installed SHA-256 on the
+Xiaomi, Mali-G310 Vulkan, 1920 × 1080 at 59.94 Hz) adds:
+
+- Centralized, interruptible motion primitives in `screenroom-core::motion`
+  (`Spring1D`/`Spring2D` for focus elevation, horizontal/vertical shelf scrolls,
+  and subtle backdrop parallax; `ColorLerp` for 400 ms ambient transitions;
+  consistent 16 ms presentation lead; zero idle frames when settled).
+- Dynamic focus elevation (~5% symmetric expansion, subtle upward lift, and a
+  localized 8 px ambient-tinted `BoxShadow`) inside fixed card slots with
+  resting cards remaining on `CachedShelfCard`; focused media cards fade out
+  their duplicate bottom title while keeping the progress bar and a focused-only
+  source badge on Continue Watching.
+- Decode-time dominant ambient color extraction in `screenroom-core::color`
+  driving vertex-interpolated ambient edge glow and left-side editorial
+  readability scrim inside the single-pass fused `backdrop.wgsl` shader
+  (100% fused across all sampled frames), plus vertex-UV backdrop parallax.
+- Isolated `HeroStage` entity with quiet Earth/Apps mode (steady 44% hero stage
+  height eliminating vertical viewport jumps) and editorial Media mode
+  (`Instrument Serif` display titles, eyebrow, `year · genres · ★ rating`,
+  episode labels from `TvListings.kt`, word-boundary synopsis, no action-hint
+  clutter).
+- Separate `Continue Watching · Stremio` and `Continue Watching` (Android Watch
+  Next) shelves preserved; focused-only source pill on Watch Next cards; smooth
+  per-shelf top opacity dissolve when scrolling vertically, bottom floor
+  vignette, and flush right-edge shelf bleed.
+- Expanded Linux desktop fixture (`demo.rs`) with multi-palette cinema artwork
+  and sample Trending/Continue Watching rows.
+
+| Workload | One-refresh intervals | Active p95 | Misses | GPU median / p95 (ms) | Input median / p90 (ms) | PSS (KiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| Favorites | 126/137 | 33.4 ms | 11 | 7.6 / 25.2 | 63.0 / 80.6 | 123,138 |
+| Paced hero | 163/168 | 16.7 ms | 7 | 12.2 / 30.7 | 74.9 / 83.3 | 157,370 |
+| Rapid hero | 107/111 | 16.7 ms | 5 | 12.1 / 28.1 | 49.2 / 92.4 | 167,892 |
+
+All three runs presented zero frames in the three-second idle window. Both hero
+workloads held a `16.7 ms` active p95 at 59.94 Hz (97.0% Paced hero, 96.4% Rapid
+hero one-refresh intervals).
+
+### Visual Pass — Sprints 3 & 4 (Cinematic Details & Secondary Surfaces)
+
+The Sprint 3–4 ARMv7 release APK
+`4b9376193dcfe24617f723f74d710a5c50a855ffddd03a402d3060b02317a2b4`
+(`19,724,828` byte `libscreenroom_ui.so`, matched installed SHA-256 on the
+Xiaomi, Mali-G310 Vulkan, 1920 × 1080) adds:
+
+- **Cinematic Media Details (`details_view.rs`, `catalog.rs`, `tmdb.rs`):**
+  Shared Android/Linux editorial layout preserving the cached Home hero
+  backdrop and ambient palette, adding TMDB tagline, TV season count, and
+  `watch/providers` matched against installed Android TV apps
+  (`screenroom-core::details::match_installed_providers`). Primary playback CTA
+  (`▶ Open in Stremio` / `▶ Resume in <Publisher>`) receives default focus
+  right below the synopsis alongside secondary installed providers (`Open in
+  Prime Video`, etc.) and a quiet `‹ Back` pill; TMDB API attribution removed
+  from Details (retained in Settings → Credits).
+- **Secondary Surfaces (`settings.rs`, `tmdb_token.rs`, `lib.rs`):**
+  Layered dark-glass translucent surfaces over the live Home backdrop with
+  160 ms ease-out entrance transitions (zero idle frames when settled).
+  Redesigned two-column Settings with tracked uppercase headers, hairline
+  borders, and live status pills (`24-hour`, `Standard`, `On`, `Visible`),
+  subpage breadcrumbs and info cards, polished All Apps / Edit Favorites drawer
+  with elevated focus tiles and app count, centered dark-glass App Actions /
+  TMDB Token / Move Favorites sheets (with live app artwork in reorder strip),
+  and long-press media `Route::ContextActions` menus (Resume, View Details for
+  TMDB-matched listings, Open publisher app).
+- Workspace tests (`cargo test --locked --workspace`): 35 tests passing.
+  Remaining work for Sprint 5: full end-to-end benchmark & soak pass across all
+  new surfaces and pruning unused experimental paths (`retained.rs` foreground
+  cache / `adpf.rs` / `SurfaceHomeActivity`) if confirmed unnecessary.
+
 ## Media preview
 
 The optimized compatibility APK (`03ac72c4edafade65347628dcb1866bfe4d4feb3f8392c6b3d62da5f542a4df5`) restored Continue Watching above Favorites and SmartTube Recommended on the Xiaomi. Both were absent on the preceding performance build despite TV listings permission already being granted. Restoring the provider's default projection and leaving Watch Next filtering in Rust recovered both rows on cold launch. Trending Movies and Trending TV remained visible. Android Settings opened from Rust Settings and Back returned to the Rust activity.

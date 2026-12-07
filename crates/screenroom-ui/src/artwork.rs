@@ -9,6 +9,7 @@ use std::{
 
 use gpui::{Context, RenderImage, Task, Window};
 use image::{Frame, ImageReader, Limits};
+use screenroom_core::color::{AmbientPalette, extract_ambient_bgra};
 use screenroom_media::artwork::MAX_IMAGE_BYTES;
 use sha2::{Digest, Sha256};
 use tokio_util::task::AbortOnDropHandle;
@@ -38,6 +39,7 @@ impl Request {
 
 struct Cached {
     image: Option<Arc<RenderImage>>,
+    palette: Option<AmbientPalette>,
     updated: Instant,
 }
 
@@ -49,6 +51,7 @@ pub struct MediaArtwork {
     pending: Vec<(Request, Task<()>)>,
     selected_hero: Option<Request>,
     displayed_hero: Option<Arc<RenderImage>>,
+    displayed_hero_palette: Option<AmbientPalette>,
 }
 
 impl MediaArtwork {
@@ -68,6 +71,21 @@ impl MediaArtwork {
             entry.updated = Instant::now();
         }
         entry.image.clone()
+    }
+
+    pub fn image_with_palette(
+        &mut self,
+        request: &Request,
+    ) -> Option<(Arc<RenderImage>, Option<AmbientPalette>)> {
+        let entry = self.cached.get_mut(request)?;
+        if entry.image.is_some() {
+            entry.updated = Instant::now();
+        }
+        entry.image.clone().map(|image| (image, entry.palette))
+    }
+
+    pub fn displayed_hero_palette(&self) -> Option<AmbientPalette> {
+        self.displayed_hero_palette
     }
 }
 
@@ -117,7 +135,11 @@ impl Home {
             None
         }));
         let task = cx.spawn_in(window, async move |home, cx| {
-            let image = work.await.ok().flatten();
+            let decoded = work.await.ok().flatten();
+            let (image, palette) = match decoded {
+                Some((image, palette)) => (Some(image), palette),
+                None => (None, None),
+            };
             let _ = cx.update(|window, cx| {
                 let _ = home.update(cx, |home, cx| {
                     let artwork = &mut home.media_artwork;
@@ -141,6 +163,7 @@ impl Home {
                         request,
                         Cached {
                             image,
+                            palette,
                             updated: Instant::now(),
                         },
                     );
@@ -158,7 +181,7 @@ async fn load_artwork(
     uri: String,
     hero: bool,
     directory: Option<&Path>,
-) -> Option<Arc<RenderImage>> {
+) -> Option<(Arc<RenderImage>, Option<AmbientPalette>)> {
     let path = directory
         .map(|directory| directory.join(format!("{:x}.image", Sha256::digest(uri.as_bytes()))));
     if let Some(path) = path.clone()
@@ -269,7 +292,7 @@ fn store_artwork(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn decode(bytes: &[u8], hero: bool) -> Option<Arc<RenderImage>> {
+fn decode(bytes: &[u8], hero: bool) -> Option<(Arc<RenderImage>, Option<AmbientPalette>)> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -289,16 +312,21 @@ fn decode(bytes: &[u8], hero: bool) -> Option<Arc<RenderImage>> {
     for pixel in pixels.pixels_mut() {
         pixel.0.swap(0, 2);
     }
-    if !hero {
+    let palette = if hero {
+        let (width, height) = pixels.dimensions();
+        Some(extract_ambient_bgra(pixels.as_raw(), width, height))
+    } else {
         let (width, height) = pixels.dimensions();
         crate::tile_bake::bake_media_tile_bgra(pixels.as_mut(), width, height);
-    }
-    Some(Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(
-        pixels
-    )])))
+        None
+    };
+    Some((
+        Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(pixels)])),
+        palette,
+    ))
 }
 
-pub fn decode_earth(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+pub fn decode_earth(bytes: &[u8]) -> Option<(Arc<RenderImage>, AmbientPalette)> {
     let image = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?
@@ -308,9 +336,12 @@ pub fn decode_earth(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     for pixel in pixels.pixels_mut() {
         pixel.0.swap(0, 2);
     }
-    Some(Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(
-        pixels
-    )])))
+    let (width, height) = pixels.dimensions();
+    let palette = extract_ambient_bgra(pixels.as_raw(), width, height);
+    Some((
+        Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(pixels)])),
+        palette,
+    ))
 }
 
 impl Home {
@@ -436,16 +467,19 @@ impl Home {
             !request.hero || Some(request) == hero.as_ref() || Some(request) == next_hero.as_ref()
         });
         if let Some(request) = hero {
-            if let Some(image) = self.media_artwork.image(&request) {
+            if let Some((image, palette)) = self.media_artwork.image_with_palette(&request) {
                 self.media_artwork.displayed_hero = Some(image);
+                self.media_artwork.displayed_hero_palette = palette;
             } else {
                 if self.media_artwork.cached.contains_key(&request) {
                     self.media_artwork.displayed_hero = None;
+                    self.media_artwork.displayed_hero_palette = None;
                 }
                 self.request_artwork(request, window, cx);
             }
         } else if !awaiting_match {
             self.media_artwork.displayed_hero = None;
+            self.media_artwork.displayed_hero_palette = None;
         }
         let hero_image = self.media_artwork.displayed_hero.clone();
         let tile_images = tile_ids

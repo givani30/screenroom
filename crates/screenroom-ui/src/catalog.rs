@@ -1,11 +1,11 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{collections::HashMap, sync::LazyLock};
 
-use gpui::{
-    Context, ImageSource, ObjectFit, ScrollHandle, Task, Window, div, img, linear_color_stop,
-    linear_gradient, prelude::*, px, rems, rgb, rgba,
-};
+use gpui::{Context, ImageSource, ScrollHandle, Task, Window, px};
 use screenroom_core::{
+    color::AmbientPalette,
+    details::{editorial_metadata_line, match_installed_providers},
+    launcher::TvApp,
     navigation::{Focus, Route, Shelf},
     tv_listings::{CatalogKind, Listing, ShelfKind},
 };
@@ -14,7 +14,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::{Home, MEDIA_RUNTIME, android, artwork::Request};
+use crate::{
+    Home, MEDIA_RUNTIME, android,
+    artwork::Request,
+    details_view::{self, DetailsAction, DetailsModel},
+};
 
 static MATCH_CACHE: LazyLock<Mutex<Option<MatchCache>>> = LazyLock::new(|| Mutex::new(None));
 
@@ -50,7 +54,8 @@ pub struct Catalog {
     details_task: Option<Task<()>>,
     details: Option<Details>,
     details_entry: Option<Entry>,
-    pub play_focused: bool,
+    details_listing: Option<(String, &'static str)>,
+    pub selected_action: usize,
     details_scroll: ScrollHandle,
     match_target: Option<MatchTarget>,
     artwork_matches: HashMap<String, Entry>,
@@ -126,33 +131,67 @@ impl Catalog {
         self.details_task = None;
         self.details = None;
         self.details_entry = None;
-        self.play_focused = false;
+        self.details_listing = None;
+        self.selected_action = 0;
         self.details_scroll = ScrollHandle::new();
     }
 
-    pub fn playable(&self, stremio_installed: bool) -> bool {
-        stremio_installed
+    pub fn actions(&self, installed_apps: &[TvApp]) -> Vec<DetailsAction> {
+        let mut actions = Vec::new();
+        if let Some((id, publisher)) = &self.details_listing {
+            actions.push(DetailsAction::ResumeListing {
+                id: id.clone(),
+                publisher,
+            });
+        }
+        let stremio_installed = installed_apps.iter().any(|app| app.id == "com.stremio.one");
+        if stremio_installed
             && self
                 .details
                 .as_ref()
                 .is_some_and(|details| details.imdb_id.is_some())
+        {
+            actions.push(DetailsAction::PlayStremio);
+        }
+        if let Some(details) = &self.details {
+            for (label, package) in match_installed_providers(&details.watch_providers, installed_apps) {
+                // Skip duplicating the publisher if already offered as Resume.
+                if self
+                    .details_listing
+                    .as_ref()
+                    .is_some_and(|(_, pub_name)| pub_name.eq_ignore_ascii_case(&label))
+                {
+                    continue;
+                }
+                actions.push(DetailsAction::LaunchProvider { label, package });
+            }
+        }
+        actions.push(DetailsAction::Back);
+        actions
     }
 
-    pub fn move_details_focus(&mut self, key: &str, stremio_installed: bool) {
-        let playable = self.playable(stremio_installed);
+    pub fn move_details_focus(&mut self, key: &str, installed_apps: &[TvApp]) {
+        let count = self.actions(installed_apps).len();
         let mut offset = self.details_scroll.offset();
         let bottom = -self.details_scroll.max_offset().y;
         match key {
-            "down" if !self.play_focused && offset.y > bottom => {
+            "left" => {
+                self.selected_action = self.selected_action.saturating_sub(1);
+            }
+            "right" => {
+                if count > 0 {
+                    self.selected_action = (self.selected_action + 1).min(count - 1);
+                }
+            }
+            "down" if offset.y > bottom => {
                 offset.y = (offset.y - px(64.0)).max(bottom);
                 self.details_scroll.set_offset(offset);
             }
-            "up" if !self.play_focused && offset.y < px(0.0) => {
+            "up" if offset.y < px(0.0) => {
                 offset.y = (offset.y + px(64.0)).min(px(0.0));
                 self.details_scroll.set_offset(offset);
             }
-            "down" | "right" => self.play_focused = playable,
-            _ => self.play_focused = false,
+            _ => {}
         }
     }
 
@@ -166,171 +205,71 @@ impl Catalog {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn element(
         &self,
-        stremio_installed: bool,
+        installed_apps: &[TvApp],
         backdrop: ImageSource,
         poster: Option<ImageSource>,
+        palette: AmbientPalette,
+        glow_enabled: bool,
+        entrance: f32,
         window: &Window,
         cx: &Context<Home>,
-    ) -> impl IntoElement {
-        let playable = self.playable(stremio_installed);
-        let play_focused = playable && self.play_focused;
-        let viewport = window.viewport_size();
-        let poster_width = px((viewport.height.as_f32() * 0.42).clamp(145.0, 230.0));
-        div()
-            .absolute()
-            .inset_0()
-            .bg(rgb(0x0a0d13))
-            .overflow_hidden()
-            .child(
-                img(backdrop)
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .object_fit(ObjectFit::Cover),
+    ) -> impl gpui::IntoElement {
+        let actions = self.actions(installed_apps);
+        let selected_action = self.selected_action.min(actions.len().saturating_sub(1));
+        let (eyebrow, title, metadata, tagline, overview) = if let Some(entry) = self.details_entry.as_ref() {
+            let details = self.details.as_ref();
+            let eyebrow = if let Some((_, publisher)) = &self.details_listing {
+                format!("Continue Watching  ·  {publisher}")
+            } else {
+                match entry.kind {
+                    Kind::Movie => "Trending Movie".into(),
+                    Kind::Tv => "Trending Series".into(),
+                }
+            };
+            let genres = details
+                .map(|details| details.genres.as_slice())
+                .filter(|genres| !genres.is_empty())
+                .unwrap_or(entry.genres.as_slice());
+            let metadata = editorial_metadata_line(
+                entry.year,
+                details.and_then(|details| {
+                    details
+                        .runtime_minutes
+                        .map(|minutes| (minutes, details.last_episode_runtime))
+                }),
+                details.and_then(|details| details.seasons),
+                entry.kind == Kind::Tv,
+                genres,
+                entry.rating,
+            );
+            (
+                eyebrow,
+                entry.title.clone(),
+                metadata,
+                details.and_then(|details| details.tagline.clone()),
+                entry.overview.clone(),
             )
-            .child(div().absolute().inset_0().bg(linear_gradient(
-                90.0,
-                linear_color_stop(rgba(0x0a0d13fa), 0.15),
-                linear_color_stop(rgba(0x0a0d1347), 0.9),
-            )))
-            .child(div().absolute().inset_0().bg(linear_gradient(
-                180.0,
-                linear_color_stop(rgba(0x0a0d1300), 0.35),
-                linear_color_stop(rgb(0x0a0d13), 1.0),
-            )))
-            .child(
-                div()
-                    .relative()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .px(rems(2.25))
-                    .py(rems(1.25))
-                    .child(div().flex().flex_none().child(crate::modal_button(
-                        "Back",
-                        !play_focused,
-                        details_button("‹ Back", !play_focused),
-                        cx,
-                        |home, _, cx| {
-                            if matches!(home.navigation.route(), Route::Details(_)) {
-                                home.navigation.back();
-                                home.catalog.close();
-                                home.scroll_to_focus();
-                                cx.notify();
-                            }
-                        },
-                    )))
-                    .when_some(self.details_entry.as_ref(), |panel, entry| {
-                        let details = self.details.as_ref();
-                        let metadata = screenroom_core::details::metadata_line(
-                            entry.year,
-                            details.and_then(|details| {
-                                details
-                                    .runtime_minutes
-                                    .map(|minutes| (minutes, details.last_episode_runtime))
-                            }),
-                            entry.kind == Kind::Tv,
-                            details.map_or(&[][..], |details| details.genres.as_slice()),
-                            entry.rating,
-                        );
-                        panel.child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_h_0()
-                                .items_center()
-                                .gap(rems(2.0))
-                                .child(
-                                    div()
-                                        .id("catalog-copy")
-                                        .track_scroll(&self.details_scroll)
-                                        .flex_1()
-                                        .min_w_0()
-                                        .max_h_full()
-                                        .overflow_y_scroll()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_3()
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .font_family("Instrument Serif")
-                                                .text_size(rems(if viewport.height < px(450.0) {
-                                                    3.0
-                                                } else {
-                                                    3.875
-                                                }))
-                                                .child(entry.title.clone()),
-                                        )
-                                        .when(!metadata.is_empty(), |copy| {
-                                            copy.child(
-                                                div()
-                                                    .flex_none()
-                                                    .text_sm()
-                                                    .text_color(rgb(0xaeb5c0))
-                                                    .child(metadata),
-                                            )
-                                        })
-                                        .when_some(entry.overview.as_ref(), |copy, overview| {
-                                            copy.child(
-                                                div()
-                                                    .flex_none()
-                                                    .max_w(rems(32.0))
-                                                    .text_size(rems(1.0625))
-                                                    .line_height(rems(1.56))
-                                                    .child(overview.clone()),
-                                            )
-                                        }),
-                                )
-                                .when_some(poster, |row, poster| {
-                                    row.child(
-                                        img(poster)
-                                            .flex_none()
-                                            .w(poster_width)
-                                            .h(poster_width * 1.5)
-                                            .object_fit(ObjectFit::Cover)
-                                            .rounded_md(),
-                                    )
-                                }),
-                        )
-                    })
-                    .when(playable, |panel| {
-                        panel.child(div().flex().flex_none().child(crate::modal_button(
-                            "Open in Stremio",
-                            play_focused,
-                            details_button("Open in Stremio", play_focused),
-                            cx,
-                            |home, _, _| {
-                                if matches!(home.navigation.route(), Route::Details(_))
-                                    && home
-                                        .catalog
-                                        .playable(home.launcher.app("com.stremio.one").is_some())
-                                {
-                                    home.catalog.play();
-                                }
-                            },
-                        )))
-                    })
-                    .child(div().flex_none().text_xs().text_color(rgb(0xaeb5c0)).child(
-                        "This product uses the TMDB API but is not endorsed or certified by TMDB.",
-                    )),
-            )
+        } else {
+            (String::new(), String::new(), String::new(), None, None)
+        };
+        let model = DetailsModel {
+            eyebrow,
+            title,
+            metadata,
+            tagline,
+            overview,
+            loading: self.details_task.is_some(),
+            actions,
+            selected_action,
+            palette,
+            glow_enabled,
+            entrance,
+        };
+        details_view::render(model, backdrop, poster, &self.details_scroll, window, cx)
     }
-}
-
-fn details_button(label: &str, focused: bool) -> gpui::Div {
-    div()
-        .px_4()
-        .py_2()
-        .rounded_md()
-        .border_1()
-        .border_color(rgba(if focused { 0xe6ebf4ff } else { 0xaeb5c04d }))
-        .bg(rgb(if focused { 0xe6ebf4 } else { 0x181d26 }))
-        .text_color(rgb(if focused { 0x0a0d13 } else { 0xf1f0ee }))
-        .child(label.to_owned())
 }
 
 impl Home {
@@ -338,9 +277,9 @@ impl Home {
         &mut self,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> (ImageSource, Option<ImageSource>) {
+    ) -> (ImageSource, Option<ImageSource>, AmbientPalette) {
         let Some(entry) = self.catalog.details_entry.as_ref() else {
-            return (self.artwork.clone(), None);
+            return (self.artwork.clone(), None, self.earth_palette);
         };
         let backdrop = Request::new(entry.hero_artwork(), true);
         let viewport = window.viewport_size();
@@ -349,21 +288,32 @@ impl Home {
         } else {
             None
         };
-        let mut resolve = |request: Option<Request>| {
-            let request = request?;
+        let backdrop_resolved = backdrop.and_then(|request| {
+            if let Some((image, palette)) = self.media_artwork.image_with_palette(&request) {
+                Some((ImageSource::Render(image), palette))
+            } else {
+                self.request_artwork(request, window, cx);
+                None
+            }
+        });
+        let poster = poster.and_then(|request| {
             if let Some(image) = self.media_artwork.image(&request) {
                 Some(ImageSource::Render(image))
             } else {
                 self.request_artwork(request, window, cx);
                 None
             }
+        });
+        let (backdrop_img, palette) = match backdrop_resolved {
+            Some((image, palette)) => (image, palette.unwrap_or(self.earth_palette)),
+            None => (
+                self.artwork.clone(),
+                self.media_artwork
+                    .displayed_hero_palette()
+                    .unwrap_or(self.earth_palette),
+            ),
         };
-        let backdrop = resolve(backdrop);
-        let poster = resolve(poster);
-        (
-            backdrop.unwrap_or_else(|| self.artwork.clone()),
-            poster,
-        )
+        (backdrop_img, poster, palette)
     }
 
     pub fn refresh_catalog(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -498,12 +448,16 @@ impl Home {
         &mut self,
         id: String,
         entry: Entry,
+        listing: Option<(String, &'static str)>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
         self.navigation.open(Route::Details(id.clone()));
+        self.route_transition = Some(Instant::now());
         self.catalog.close();
         self.catalog.details_entry = Some(entry.clone());
+        self.catalog.details_listing = listing;
+        self.catalog.selected_action = 0;
         cx.notify();
         let Ok(runtime) = &*MEDIA_RUNTIME else { return };
         let request = AbortOnDropHandle::new(runtime.spawn(async move {

@@ -1,5 +1,5 @@
 use gpui::{
-    Context, Entity, Focusable, IntoElement, Subscription, Task, Window, div, prelude::*, px, rgb,
+    Context, Entity, Focusable, IntoElement, Subscription, Task, Window, div, prelude::*, rgb,
 };
 use gpui_kit::component::input::{Input, InputContentType, InputEvent, InputState};
 
@@ -47,51 +47,49 @@ impl TokenPanel {
         self.selection == 0
     }
 
-    pub fn element(&self, cx: &Context<Home>) -> impl IntoElement {
-        div()
-            .absolute()
-            .top(px(110.0))
-            .left(px(110.0))
-            .right(px(110.0))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .rounded_lg()
-            .bg(rgb(0x232934))
-            .p_6()
-            .child(div().text_xl().child("TMDB"))
-            .child(Input::new(&self.input).content_type(InputContentType::Password))
-            .children(
-                ["Save token", "Remove saved token"]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, label)| {
-                        let selected = self.selection == index + 1;
-                        let contents = div()
-                            .p_2()
-                            .rounded_md()
-                            .bg(rgb(if selected { 0x465b76 } else { 0x303743 }))
-                            .child(label);
-                        crate::modal_button(
-                            label,
-                            selected,
-                            contents,
-                            cx,
-                            move |home, window, cx| {
-                                if home.navigation.route()
-                                    == &screenroom_core::navigation::Route::TmdbToken
-                                {
-                                    home.token_panel.selection = index + 1;
-                                    home.keyboard_focus.focus(window, cx);
-                                    home.save_tmdb_token(window, cx);
-                                }
-                            },
-                        )
-                    }),
-            )
-            .when(!self.status.is_empty(), |panel| {
-                panel.child(self.status.clone())
-            })
+    pub fn element(&self, entrance: f32, cx: &Context<Home>) -> impl IntoElement {
+        crate::settings::modal_scrim(entrance).child(
+            crate::settings::modal_dialog_frame(30.0, entrance)
+                .child(crate::settings::panel_heading("TMDB access token"))
+                .child(
+                    div()
+                        .text_size(gpui::rems(0.8125))
+                        .text_color(rgb(0x9ca6b6))
+                        .child("Paste a TMDB v4 read access token to load Trending shelves and artwork."),
+                )
+                .child(Input::new(&self.input).content_type(InputContentType::Password))
+                .children(
+                    ["Save token", "Remove saved token"]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, label)| {
+                            let selected = self.selection == index + 1;
+                            crate::modal_button(
+                                label,
+                                selected,
+                                crate::settings::dialog_action_row(label, selected, None),
+                                cx,
+                                move |home, window, cx| {
+                                    if home.navigation.route()
+                                        == &screenroom_core::navigation::Route::TmdbToken
+                                    {
+                                        home.token_panel.selection = index + 1;
+                                        home.keyboard_focus.focus(window, cx);
+                                        home.save_tmdb_token(window, cx);
+                                    }
+                                },
+                            )
+                        }),
+                )
+                .when(!self.status.is_empty(), |panel| {
+                    panel.child(
+                        div()
+                            .text_size(gpui::rems(0.8125))
+                            .text_color(rgb(0xc8d2e0))
+                            .child(self.status.clone()),
+                    )
+                }),
+        )
     }
 }
 

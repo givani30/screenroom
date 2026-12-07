@@ -1,6 +1,10 @@
 use std::collections::BTreeSet;
 
-use gpui::{FontWeight, div, linear_color_stop, linear_gradient, prelude::*, rems, rgb};
+use gpui::{
+    BoxShadow, FontWeight, Hsla, div, linear_color_stop, linear_gradient, prelude::*, px, rems,
+    rgb, rgba,
+};
+use screenroom_core::color::AmbientPalette;
 
 pub const WATCH: &str = "Continue Watching";
 const DISCOVERY: [&str; 3] = ["Trending Movies", "Recommendations", "Trending TV"];
@@ -82,78 +86,122 @@ pub enum Control {
     Accessibility,
 }
 
+enum Trailing {
+    Chevron,
+    Pill { label: &'static str, active: bool },
+}
+
 impl Control {
-    fn summary(self, preferences: &Preferences) -> Option<(&'static str, &'static str)> {
-        Some(match self {
-            Self::Favorites => ("Edit favorites", "Pin, remove, or reorder apps"),
-            Self::Rows => ("Home rows", "Choose and reorder your shelves"),
-            Self::Sources => ("Sources", "TV channels and media providers"),
-            Self::Credits => ("Credits", "Artwork and data providers"),
-            Self::HomeButton => ("Home button", "Set up Screenroom for your remote"),
+    fn presentation(self, preferences: &Preferences) -> (&'static str, Option<&'static str>, Trailing) {
+        match self {
+            Self::Favorites => (
+                "Edit favorites",
+                Some("Pin, remove, or reorder Home apps"),
+                Trailing::Chevron,
+            ),
+            Self::Rows => (
+                "Home rows",
+                Some("Choose visibility and discovery order"),
+                Trailing::Chevron,
+            ),
+            Self::Sources => (
+                "Sources",
+                Some("TV listings, TMDB token, and refresh"),
+                Trailing::Chevron,
+            ),
+            Self::Credits => (
+                "Credits",
+                Some("Artwork, fonts, and data providers"),
+                Trailing::Chevron,
+            ),
+            Self::HomeButton => (
+                "Home button",
+                Some("Configure remote Home routing"),
+                Trailing::Chevron,
+            ),
             Self::Clock => (
                 "Clock format",
-                if preferences.clock24 {
-                    "24-hour"
-                } else {
-                    "12-hour"
+                Some("Displayed in the top-right bar"),
+                Trailing::Pill {
+                    label: if preferences.clock24 { "24-hour" } else { "12-hour" },
+                    active: preferences.clock24,
                 },
             ),
             Self::Scale => (
                 "UI scale",
-                if preferences.compact_ui {
-                    "Compact"
-                } else {
-                    "Standard"
+                Some("Adjust density across Home and shelves"),
+                Trailing::Pill {
+                    label: if preferences.compact_ui { "Compact" } else { "Standard" },
+                    active: preferences.compact_ui,
                 },
             ),
-            Self::Glow => ("Ambient glow", if preferences.glow { "On" } else { "Off" }),
-            Self::Android => ("Android Settings", "Network, accounts, and device settings"),
-            _ => return None,
-        })
+            Self::Glow => (
+                "Ambient glow",
+                Some("Artwork-adaptive lighting behind shelves"),
+                Trailing::Pill {
+                    label: if preferences.glow { "On" } else { "Off" },
+                    active: preferences.glow,
+                },
+            ),
+            Self::Android => (
+                "Android Settings",
+                Some("Network, display, and device preferences"),
+                Trailing::Chevron,
+            ),
+            Self::Row(name) => {
+                let visible = !preferences.hidden_rows.contains(name);
+                let hint = if name == WATCH {
+                    Some("Stremio & Android Watch Next")
+                } else {
+                    Some("Left / Right to reorder")
+                };
+                (
+                    name,
+                    hint,
+                    Trailing::Pill {
+                        label: if visible { "Visible" } else { "Hidden" },
+                        active: visible,
+                    },
+                )
+            }
+            Self::Listings => (
+                "Allow TV listings",
+                Some("Read Watch Next, Stremio, and SmartTube channels"),
+                Trailing::Chevron,
+            ),
+            Self::TmdbToken => (
+                "TMDB access token",
+                Some("Enable Trending Movies, TV, and artwork matching"),
+                Trailing::Chevron,
+            ),
+            Self::Refresh => (
+                "Refresh media",
+                Some("Reload TV listings and TMDB trending shelves"),
+                Trailing::Chevron,
+            ),
+            Self::ChooseHome => (
+                "Choose Android Home",
+                Some("Select the system default launcher"),
+                Trailing::Chevron,
+            ),
+            Self::Overlay => (
+                "Display over other apps",
+                Some("Required for optional Home button fallback"),
+                Trailing::Chevron,
+            ),
+            Self::Accessibility => (
+                "Screenroom accessibility",
+                Some("Optional Home button fallback service"),
+                Trailing::Chevron,
+            ),
+        }
     }
 
     pub fn label(self, preferences: &Preferences) -> String {
-        match self {
-            Self::Favorites => "Edit favorites".into(),
-            Self::Rows => "Home rows".into(),
-            Self::Sources => "Sources".into(),
-            Self::HomeButton => "Home button".into(),
-            Self::Clock => format!(
-                "Clock format · {}",
-                if preferences.clock24 {
-                    "24-hour"
-                } else {
-                    "12-hour"
-                }
-            ),
-            Self::Scale => format!(
-                "UI scale · {}",
-                if preferences.compact_ui {
-                    "Compact"
-                } else {
-                    "Standard"
-                }
-            ),
-            Self::Glow => format!(
-                "Ambient glow · {}",
-                if preferences.glow { "On" } else { "Off" }
-            ),
-            Self::Android => "Android Settings".into(),
-            Self::Credits => "Credits".into(),
-            Self::Row(name) => format!(
-                "{name} · {}",
-                if preferences.hidden_rows.contains(name) {
-                    "Hidden"
-                } else {
-                    "Visible"
-                }
-            ),
-            Self::Listings => "Allow TV listings".into(),
-            Self::Refresh => "Refresh media".into(),
-            Self::TmdbToken => "TMDB access token".into(),
-            Self::ChooseHome => "Choose Android Home".into(),
-            Self::Overlay => "Display over other apps".into(),
-            Self::Accessibility => "Screenroom accessibility".into(),
+        let (title, _, trailing) = self.presentation(preferences);
+        match trailing {
+            Trailing::Chevron => title.into(),
+            Trailing::Pill { label, .. } => format!("{title} · {label}"),
         }
     }
 }
@@ -179,80 +227,225 @@ pub const HOME_BUTTON: &[Control] = &[
     Control::Accessibility,
 ];
 
-pub fn panel_surface() -> gpui::Div {
+/// Layered dark-glass surface used by Settings, All Apps, and Edit Favorites,
+/// allowing the underlying Home backdrop to softly breathe through.
+pub fn panel_surface(glow_rgb: [f32; 3], glow_enabled: bool, entrance: f32) -> gpui::Div {
+    let t = entrance.clamp(0.0, 1.0);
+    let top_color = if glow_enabled {
+        rgba(AmbientPalette::to_rgba_u32(glow_rgb, 0.86))
+    } else {
+        rgba(0x10151ee8)
+    };
     div()
         .absolute()
         .inset_0()
-        .px(rems(2.25))
-        .py(rems(1.25))
         .bg(linear_gradient(
             180.0,
-            linear_color_stop(rgb(0x1a2030), 0.0),
-            linear_color_stop(rgb(0x0a0d13), 0.75),
+            linear_color_stop(top_color, 0.0),
+            linear_color_stop(rgba(0x090c12f4), 0.55),
         ))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x080b107a)),
+        )
+        .px(rems(2.75))
+        .pb(rems(1.75))
+        .opacity(0.20 + 0.80 * t)
+        .pt(rems(1.75 + 0.5 * (1.0 - t)))
 }
 
 pub fn panel_heading(title: &str) -> gpui::Div {
     div()
         .flex_none()
-        .text_size(rems(2.0))
+        .text_size(rems(2.375))
+        .line_height(rems(2.5))
         .font_family("Instrument Serif")
+        .text_color(rgb(0xf6f4f0))
         .child(title.to_owned())
+}
+
+/// Centered dark-glass modal sheet with specular border and elevation shadow.
+pub fn modal_dialog_frame(max_width_rem: f32, entrance: f32) -> gpui::Div {
+    let t = entrance.clamp(0.0, 1.0);
+    let slide_y = 10.0 * (1.0 - t);
+    let shadow: Hsla = rgba(0x00000090).into();
+    div()
+        .relative()
+        .w(rems(max_width_rem))
+        .max_w(gpui::relative(0.86))
+        .flex()
+        .flex_col()
+        .gap(rems(0.85))
+        .rounded(rems(0.875))
+        .bg(rgba(0x141a24f2))
+        .border_1()
+        .border_color(rgba(0xffffff22))
+        .p(rems(1.65))
+        .opacity(0.2 + 0.8 * t)
+        .mt(px(slide_y))
+        .shadow(vec![
+            BoxShadow::new(px(0.0), px(10.0), shadow).blur_radius(px(16.0)),
+        ])
+}
+
+/// Dimmed backdrop container that centers a floating modal sheet.
+pub fn modal_scrim(entrance: f32) -> gpui::Div {
+    let t = entrance.clamp(0.0, 1.0);
+    let alpha = (0.68 * t * 255.0).round() as u32;
+    div()
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x06080d00 + alpha))
+        .flex()
+        .items_center()
+        .justify_center()
+}
+
+/// Sleek focusable action row inside floating context menus & dialogs.
+pub fn dialog_action_row(label: &str, focused: bool, subtitle: Option<&str>) -> gpui::Div {
+    div()
+        .relative()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .px(rems(1.0))
+        .py(rems(0.75))
+        .rounded(rems(0.5625))
+        .border_1()
+        .border_color(rgba(if focused { 0xeef3fbe0 } else { 0xffffff12 }))
+        .bg(if focused {
+            rgba(0x263042ee)
+        } else {
+            rgba(0x1b2230aa)
+        })
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(rems(0.1))
+                .child(
+                    div()
+                        .text_size(rems(0.9375))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if focused { 0xf8f6f2 } else { 0xdde3ec }))
+                        .child(label.to_owned()),
+                )
+                .when_some(subtitle, |col, sub| {
+                    col.child(
+                        div()
+                            .text_size(rems(0.75))
+                            .text_color(rgb(0x9ca6b6))
+                            .child(sub.to_owned()),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .text_size(rems(1.1))
+                .text_color(rgb(if focused { 0xf4f2ee } else { 0x7e8a9c }))
+                .child("›"),
+        )
 }
 
 fn setting(
     control: Control,
     selected: Control,
     preferences: &Preferences,
+    accent_rgb: [f32; 3],
     cx: &gpui::Context<crate::Home>,
 ) -> impl gpui::IntoElement {
     let label = control.label(preferences);
     let focused = control == selected;
-    let (title, subtitle) = control
-        .summary(preferences)
-        .map_or((label.as_str(), None), |(title, subtitle)| {
-            (title, Some(subtitle))
-        });
+    let (title, subtitle, trailing) = control.presentation(preferences);
+    let accent = AmbientPalette::to_rgb_u32(accent_rgb);
+    let shadow: Hsla = rgba(0x00000066).into();
+
     let contents = div()
         .relative()
         .flex()
         .items_center()
-        .gap_2()
-        .px(rems(0.9375))
-        .py(rems(0.75))
-        .rounded(rems(0.5625))
-        .bg(rgb(if focused { 0x262d38 } else { 0x181d26 }))
+        .gap_3()
+        .px(rems(1.05))
+        .py(rems(0.8))
+        .rounded(rems(0.625))
+        .border_1()
+        .border_color(rgba(if focused { 0xeef3fbdd } else { 0xffffff12 }))
+        .bg(if focused {
+            rgba(0x222b3ae8)
+        } else {
+            rgba(0x141a24c4)
+        })
+        .when(focused, |tile| {
+            tile.shadow(vec![
+                BoxShadow::new(px(0.0), px(5.0), shadow).blur_radius(px(10.0)),
+            ])
+        })
         .child(
             div()
                 .min_w_0()
                 .flex_1()
                 .flex()
                 .flex_col()
-                .gap(rems(0.125))
+                .gap(rems(0.15))
                 .child(
                     div()
-                        .text_size(rems(1.0))
-                        .line_height(rems(1.25))
+                        .text_size(rems(0.96875))
+                        .line_height(rems(1.22))
                         .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if focused { 0xf8f6f2 } else { 0xe6ebf4 }))
                         .child(title.to_owned()),
                 )
                 .when_some(subtitle, |copy, subtitle| {
                     copy.child(
                         div()
                             .text_size(rems(0.75))
-                            .line_height(rems(1.0))
-                            .text_color(rgb(0xaeb5c0))
+                            .line_height(rems(1.02))
+                            .text_color(rgb(if focused { 0xbcc6d6 } else { 0x8f9aad }))
                             .child(subtitle),
                     )
                 }),
         )
-        .child(
-            div()
-                .text_size(rems(1.25))
-                .text_color(rgb(0xaeb5c0))
+        .child(match trailing {
+            Trailing::Chevron => div()
+                .text_size(rems(1.2))
+                .text_color(rgb(if focused { 0xf4f2ee } else { 0x7c889b }))
                 .child("›"),
-        )
-        .when(focused, |tile| tile.child(crate::focus_ring(0.5625, 1.0)));
+            Trailing::Pill { label, active } => div()
+                .flex()
+                .items_center()
+                .gap(rems(0.35))
+                .px(rems(0.65))
+                .py(rems(0.22))
+                .rounded_full()
+                .border_1()
+                .border_color(rgba(if active { 0xffffff28 } else { 0xffffff14 }))
+                .bg(if active {
+                    rgba(0xffffff1a)
+                } else {
+                    rgba(0x0b0f16aa)
+                })
+                .when(active, |pill| {
+                    pill.child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(rgb(accent)),
+                    )
+                })
+                .child(
+                    div()
+                        .text_size(rems(0.75))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if active { 0xf4f2ee } else { 0x9aa5b6 }))
+                        .child(label),
+                ),
+        })
+        .when(focused, |tile| tile.child(crate::focus_ring(0.625, 1.0)));
+
     crate::modal_button(label, focused, contents, cx, move |home, window, cx| {
         if home
             .settings_controls()
@@ -264,44 +457,101 @@ fn setting(
     })
 }
 
+fn info_card(lines: impl IntoIterator<Item = String>) -> gpui::Div {
+    div()
+        .mt(rems(0.5))
+        .max_w(rems(42.0))
+        .flex()
+        .flex_col()
+        .gap(rems(0.45))
+        .rounded(rems(0.625))
+        .border_1()
+        .border_color(rgba(0xffffff12))
+        .bg(rgba(0x131922b8))
+        .px(rems(1.1))
+        .py(rems(0.95))
+        .children(lines.into_iter().map(|line| {
+            div()
+                .text_size(rems(0.84375))
+                .line_height(rems(1.3))
+                .text_color(rgb(0xc4cddb))
+                .child(line)
+        }))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn element(
     title: &str,
     controls: &[Control],
     selected: Control,
     preferences: &Preferences,
     scroll: &gpui::ScrollHandle,
+    glow_rgb: [f32; 3],
+    accent_rgb: [f32; 3],
+    entrance: f32,
+    extra_lines: Vec<String>,
     cx: &gpui::Context<crate::Home>,
 ) -> gpui::Stateful<gpui::Div> {
-    panel_surface()
+    let accent = AmbientPalette::to_rgb_u32(accent_rgb);
+    let is_root = title == "Settings";
+
+    panel_surface(glow_rgb, preferences.glow, entrance)
         .id("settings-panel")
         .overflow_y_scroll()
         .track_scroll(scroll)
         .flex()
         .flex_col()
-        .gap_2()
-        .child(panel_heading(title))
-        .when(title == "Settings", |panel| {
+        .gap(rems(0.65))
+        .child(
+            div()
+                .flex_none()
+                .pb(rems(0.65))
+                .mb(rems(0.35))
+                .border_b_1()
+                .border_color(rgba(0xffffff12))
+                .flex()
+                .flex_col()
+                .gap(rems(0.2))
+                .when(!is_root, |header| {
+                    header.child(
+                        div()
+                            .text_size(rems(0.72))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(accent))
+                            .child("SETTINGS"),
+                    )
+                })
+                .child(panel_heading(title)),
+        )
+        .when(is_root, |panel| {
             panel
-                .child(div().mt_2().flex().flex_none().gap_5().children(
-                    ["Home", "System and appearance"].map(|heading| {
+                .child(div().flex().flex_none().gap(rems(1.75)).children(
+                    ["HOME", "SYSTEM & APPEARANCE"].map(|heading| {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .pl_1()
-                            .text_size(rems(1.0))
+                            .pl(rems(0.2))
+                            .pb(rems(0.15))
+                            .text_size(rems(0.72))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xaeb5c0))
+                            .text_color(rgb(0x96a2b5))
                             .child(heading)
                     }),
                 ))
                 .children(
                     (0..HOME_CONTROLS.len().max(SYSTEM_CONTROLS.len())).map(|row| {
-                        div().flex().flex_none().gap_5().children(
+                        div().flex().flex_none().gap(rems(1.75)).children(
                             [HOME_CONTROLS, SYSTEM_CONTROLS].map(|group| {
                                 div().flex_1().min_w_0().when_some(
                                     group.get(row),
                                     |column, control| {
-                                        column.child(setting(*control, selected, preferences, cx))
+                                        column.child(setting(
+                                            *control,
+                                            selected,
+                                            preferences,
+                                            accent_rgb,
+                                            cx,
+                                        ))
                                     },
                                 )
                             }),
@@ -309,23 +559,38 @@ pub fn element(
                     }),
                 )
         })
-        .when(title != "Settings", |panel| {
-            panel.children(
-                controls
-                    .iter()
-                    .map(|control| setting(*control, selected, preferences, cx)),
+        .when(!is_root && !controls.is_empty(), |panel| {
+            panel.child(
+                div()
+                    .max_w(rems(42.0))
+                    .flex()
+                    .flex_col()
+                    .gap(rems(0.6))
+                    .children(controls.iter().map(|control| {
+                        setting(*control, selected, preferences, accent_rgb, cx)
+                    })),
             )
         })
         .when(title == "Home rows", |panel| {
-            panel.child("Select to show or hide a shelf. Left and Right move discovery shelves.")
+            panel.child(
+                div()
+                    .mt(rems(0.35))
+                    .text_size(rems(0.8125))
+                    .text_color(rgb(0x98a3b4))
+                    .child("Select to show or hide a shelf. Left and Right reorder discovery shelves."),
+            )
         })
         .when(title == "Credits", |panel| {
-            panel
-                .child("This product uses the TMDB API but is not endorsed or certified by TMDB.")
-                .child("Digital availability data from JustWatch.")
-                .child("Artwork and titles belong to their respective providers.")
-                .child("Manrope and Instrument Serif are bundled under the SIL Open Font License.")
-                .child("The Earth backdrop is distributed under the Unsplash License.")
+            panel.child(info_card([
+                "This product uses the TMDB API but is not endorsed or certified by TMDB.".into(),
+                "Digital availability data from JustWatch.".into(),
+                "Artwork and titles belong to their respective providers.".into(),
+                "Manrope and Instrument Serif are bundled under the SIL Open Font License.".into(),
+                "The Earth backdrop is distributed under the Unsplash License.".into(),
+            ]))
+        })
+        .when(!extra_lines.is_empty(), |panel| {
+            panel.child(info_card(extra_lines))
         })
 }
 
@@ -363,6 +628,7 @@ impl crate::Home {
         #[cfg(target_os = "android")]
         let inspect_home = route == screenroom_core::navigation::Route::HomeButton;
         self.navigation.open(route);
+        self.route_transition = Some(std::time::Instant::now());
         self.settings_select = self
             .settings_controls()
             .and_then(|(_, controls)| controls.first().copied())
@@ -382,15 +648,15 @@ impl crate::Home {
             match &self.home_status {
                 Some(status) => {
                     lines.push(format!(
-                        "Android Home · {}",
+                        "Android Home  ·  {}",
                         status.home.as_deref().unwrap_or("Unavailable")
                     ));
                     lines.push(format!(
-                        "Display over other apps · {}",
+                        "Display over other apps  ·  {}",
                         if status.overlay { "Allowed" } else { "Off" }
                     ));
                     lines.push(format!(
-                        "Screenroom accessibility · {}",
+                        "Screenroom accessibility  ·  {}",
                         if status.accessibility {
                             "Enabled"
                         } else {
@@ -401,7 +667,7 @@ impl crate::Home {
                         lines.push("Projectivy's accessibility service is enabled.".into());
                     }
                 }
-                None => lines.push("Home status · checking".into()),
+                None => lines.push("Home status  ·  checking".into()),
             }
             lines
         }
@@ -442,6 +708,7 @@ impl crate::Home {
         if controls.is_empty() {
             if key == "escape" {
                 self.navigation.back();
+                self.route_transition = Some(std::time::Instant::now());
                 self.settings_select = Control::Credits;
                 self.settings_scroll.scroll_to_item(0);
                 cx.notify();
@@ -486,6 +753,7 @@ impl crate::Home {
                     _ => Control::Favorites,
                 };
                 self.navigation.back();
+                self.route_transition = Some(std::time::Instant::now());
                 self.settings_select = previous;
             }
             "enter" => match self.settings_select {
