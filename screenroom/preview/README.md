@@ -58,3 +58,7 @@ The release build was rebuilt and installed in place over `local.screenroom` as 
 Remaining gap: a build with an empty or missing `TMDB_ACCESS_TOKEN` still succeeds silently without TMDB rows. Making that build fail loudly is not done yet.
 
 Build notes: the 85 MB debug APK installed very slowly over ADB, so use the release APK for device installs. Gradle needs `ANDROID_SDK_ROOT=/home/givanib/Android/Sdk` here to resolve the conflicting SDK variables, and `apksigner` lives under `Android/Sdk/build-tools/36.0.0`.
+
+### Source verification (2026-12-07)
+
+The layout, artwork, and provider registry changes passed `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets`, and `cargo ndk -t armeabi-v7a -P 29 check --locked -p screenroom-ui --lib`. Clippy reported existing warnings in `screenroom-core/src/color.rs`, `screenroom-ui/src/demo.rs`, and `screenroom-ui/src/lib.rs`. The Android check also reported the existing `ANDROID_HOME`/`ANDROID_SDK_ROOT` mismatch and ARMv7 `neon` target-feature warning. No APK was built for these changes, so there is no build identifier or device observation; visual behavior and runtime performance remain unverified on the TV.
