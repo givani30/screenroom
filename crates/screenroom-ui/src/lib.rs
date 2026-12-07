@@ -192,6 +192,7 @@ struct Home {
     clock: Entity<Clock>,
     select_press: Option<(Instant, Focus)>,
     long_press_task: Option<gpui::Task<()>>,
+    suppress_enter_until_up: bool,
     search: Entity<InputState>,
     launcher: Launcher,
     app_artwork: BTreeMap<String, AppArtwork>,
@@ -262,6 +263,7 @@ impl Home {
         let activation = cx.observe_window_activation(window, |home, window, _cx| {
             if !window.is_window_active() {
                 home.cancel_long_press();
+                home.suppress_enter_until_up = false;
                 home.select_press = None;
                 home.drawer_press = None;
             } else {
@@ -287,6 +289,7 @@ impl Home {
                                 home.close_tmdb_token(window, cx);
                                 home.navigation.home();
                                 home.cancel_long_press();
+                                home.suppress_enter_until_up = false;
                                 home.select_press = None;
                                 home.drawer_press = None;
                                 home.keyboard_focus.focus(window, cx);
@@ -366,6 +369,7 @@ impl Home {
             clock: cx.new(Clock::new),
             select_press: None,
             long_press_task: None,
+            suppress_enter_until_up: false,
             search,
             launcher: Launcher::default(),
             app_artwork: BTreeMap::new(),
@@ -706,6 +710,7 @@ impl Home {
 
     fn toggle_all_apps(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_long_press();
+        self.suppress_enter_until_up = false;
         self.select_press = None;
         self.drawer_press = None;
         if self.navigation.route() == &Route::AppDrawer {
@@ -733,11 +738,15 @@ impl Home {
             cx.stop_propagation();
             return;
         }
+        if key == "enter" && self.suppress_enter_until_up {
+            cx.stop_propagation();
+            return;
+        }
         #[cfg(target_os = "android")]
         if self.navigation.route() == &Route::TmdbToken {
             if self.token_key(key, window, cx) {
                 cx.stop_propagation();
-            } else if key == "enter" && !self.token_panel.editing() {
+            } else if key == "enter" && !event.is_held && !self.token_panel.editing() {
                 self.select_press
                     .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
                 cx.stop_propagation();
@@ -766,8 +775,10 @@ impl Home {
                     self.select_press = None;
                 }
                 "enter" => {
-                    self.select_press
-                        .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
+                    if !event.is_held {
+                        self.select_press
+                            .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
+                    }
                 }
                 "escape" => {
                     self.select_press = None;
@@ -793,8 +804,10 @@ impl Home {
                     self.select_press = None;
                 }
                 "enter" => {
-                    self.select_press
-                        .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
+                    if !event.is_held {
+                        self.select_press
+                            .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
+                    }
                 }
                 "escape" => {
                     self.select_press = None;
@@ -844,6 +857,7 @@ impl Home {
                                 && home.drawer_selection.as_ref() == Some(&id)
                                 && home.launcher.matches(&home.search.read(cx).value(), &id)
                             {
+                                home.suppress_enter_until_up = true;
                                 home.navigation.open(Route::AppActions(id));
                                 home.route_transition = Some(Instant::now());
                                 home.app_action = 0;
@@ -882,8 +896,10 @@ impl Home {
                     self.select_press = None;
                 }
                 "enter" => {
-                    self.select_press
-                        .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
+                    if !event.is_held {
+                        self.select_press
+                            .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
+                    }
                 }
                 "escape" => {
                     self.select_press = None;
@@ -926,6 +942,7 @@ impl Home {
                             && home.navigation.route() == &Route::Home
                             && home.navigation.focus() == &origin
                         {
+                            home.suppress_enter_until_up = true;
                             home.activate_home_target(origin, true, window, cx);
                         }
                     });
@@ -959,7 +976,21 @@ impl Home {
         self.cancel_long_press();
         self.select_press = None;
         let previous = self.navigation.focus().clone();
-        self.navigation.move_focus(direction);
+        if matches!(direction, Direction::Up | Direction::Down) {
+            let rem = window.rem_size().as_f32().max(1.0);
+            self.navigation
+                .move_focus_vertical_spatial(direction, |row_id, index| {
+                    let card_w = if row_id == "favorites" { 7.875 } else { 12.375 };
+                    let stride = card_w + 0.875;
+                    let scroll_x = self
+                        .horizontal_scroll
+                        .get(row_id)
+                        .map_or(0.0, |handle| handle.offset().x.as_f32() / rem);
+                    index as f32 * stride + card_w * 0.5 + scroll_x
+                });
+        } else {
+            self.navigation.move_focus(direction);
+        }
         if self.navigation.focus() != &previous {
             self.scroll_to_focus();
             cx.notify();
@@ -1303,6 +1334,11 @@ impl Home {
 
     fn key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key != "enter" {
+            return;
+        }
+        if self.suppress_enter_until_up {
+            self.suppress_enter_until_up = false;
+            cx.stop_propagation();
             return;
         }
         self.cancel_long_press();
@@ -2101,9 +2137,6 @@ impl Render for Home {
         };
         #[cfg(target_os = "android")]
         let (hero, hero_palette) = {
-            // Hero transitions keep enough foreground pixels stable to pay
-            // for composition. The Earth backdrop uses the direct draw path.
-            gpui_wgpu::set_screenroom_hero_visible(hero.is_some());
             gpui_wgpu::set_screenroom_home(self.navigation.route() == &Route::Home);
             let palette = self
                 .media_artwork

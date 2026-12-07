@@ -16,10 +16,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Host-side methods the Rust launcher calls over JNI, shared by the
- * NativeActivity control ([HomeActivity]) and the opt-in SurfaceView preview
- * ([SurfaceHomeActivity]). One instance per Activity; the JNI call sites look
- * the methods up on the live Activity object, so both classes delegate.
+ * Host-side methods the Rust launcher calls over JNI for [HomeActivity].
  */
 class RustHost(private val activity: Activity) {
     private val preferences by lazy {

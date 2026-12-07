@@ -18,7 +18,6 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-mod retained;
 #[cfg(target_os = "android")]
 mod backdrop;
 #[cfg(target_os = "android")]
@@ -27,9 +26,6 @@ pub use backdrop::{
 };
 #[cfg(target_os = "android")]
 mod timing;
-
-#[cfg(target_os = "android")]
-pub use retained::set_screenroom_hero_visible;
 
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
@@ -210,7 +206,6 @@ struct WgpuResources {
     path_intermediate_view: Option<wgpu::TextureView>,
     path_msaa_texture: Option<wgpu::Texture>,
     path_msaa_view: Option<wgpu::TextureView>,
-    retention: retained::Retention,
     #[cfg(target_os = "android")]
     backdrop: Option<backdrop::Pipeline>,
     #[cfg(target_os = "android")]
@@ -230,7 +225,6 @@ impl WgpuResources {
         self.path_intermediate_view = None;
         self.path_msaa_texture = None;
         self.path_msaa_view = None;
-        self.retention = retained::Retention::default();
     }
 }
 
@@ -1178,7 +1172,6 @@ impl WgpuRenderer {
         self.is_bgr = is_bgr;
         if let Some(core) = self.core_mut() {
             core.is_bgr = is_bgr;
-            core.resources.retention = retained::Retention::default();
         }
     }
 
@@ -1198,7 +1191,6 @@ impl WgpuRenderer {
             return;
         };
         let resources = &mut core.resources;
-        resources.retention = retained::Retention::default();
         resources.pipelines = WgpuRendererCore::create_pipelines(
             &resources.device,
             &resources.bind_group_layouts,
@@ -1270,7 +1262,6 @@ impl WgpuRenderer {
             self.device_errors
                 .observe_error(&mut self.observed_error_generation)
         }) {
-            core.resources.retention = retained::Retention::default();
             self.failed_frame_count += 1;
             log::error!(
                 "GPU error during frame (failure {} of 10): {error}",
@@ -1491,7 +1482,6 @@ impl WgpuRendererCore {
                 path_intermediate_view: None,
                 path_msaa_texture: None,
                 path_msaa_view: None,
-                retention: retained::Retention::default(),
                 #[cfg(target_os = "android")]
                 backdrop: None,
             },
@@ -1620,7 +1610,6 @@ impl WgpuRendererCore {
 
         self.record_frame(scene, target_view, size, clear_color)
             .inspect_err(|_| {
-                self.resources.retention = retained::Retention::default();
                 // Queue writes are staged before encoding; flush them even if the frame fails.
                 self.resources.queue.submit(std::iter::empty());
             })
@@ -1719,41 +1708,6 @@ impl WgpuRendererCore {
         } else {
             None
         };
-        let mut cached_batches = Vec::new();
-        let reuse = if retained::enabled()
-            && self.adapter_info.backend == wgpu::Backend::Vulkan
-            && scene.paths.is_empty()
-        {
-            let mut retention = std::mem::take(&mut self.resources.retention);
-            cached_batches = batches.by_ref().collect::<Vec<_>>();
-            let reuse = retention.prepare(self, scene, &cached_batches, size, quads_to_skip);
-            self.resources.retention = retention;
-            if let Some(reuse) = &reuse {
-                if reuse.fill {
-                    let _trace = FrameTrace::begin(c"GPU cache fill");
-                    let mut pass = self.resources.retention.fill_pass(
-                        &mut encoder,
-                        #[cfg(target_os = "android")]
-                        timing.as_ref().map(|slot| slot.writes(true, false)),
-                    );
-                    for batch in &cached_batches[reuse.range.clone()] {
-                        self.draw_regular_batch(
-                            &instance_bindings,
-                            batch,
-                            quads_to_skip,
-                            &mut pass,
-                        )?;
-                    }
-                } else {
-                    let _trace = FrameTrace::begin(c"GPU cache hit");
-                }
-            }
-            reuse
-        } else {
-            self.resources.retention.clear_layer();
-            None
-        };
-
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
@@ -1767,9 +1721,7 @@ impl WgpuRendererCore {
                     depth_slice: None,
                 })],
                 #[cfg(target_os = "android")]
-                timestamp_writes: timing
-                    .as_ref()
-                    .map(|slot| slot.writes(!reuse.as_ref().is_some_and(|reuse| reuse.fill), true)),
+                timestamp_writes: timing.as_ref().map(|slot| slot.writes(true, true)),
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
@@ -1782,22 +1734,7 @@ impl WgpuRendererCore {
                     .unwrap()
                     .draw(frame, self, &mut pass);
             }
-            for (index, batch) in cached_batches.into_iter().chain(batches).enumerate() {
-                if let Some(reuse) = &reuse {
-                    if index == reuse.range.start {
-                        #[cfg(target_os = "android")]
-                        if FrameTrace::enabled() {
-                            FrameTrace::counter(
-                                c"GPU cached batches composed",
-                                reuse.range.len() as i64,
-                            );
-                        }
-                        self.resources.retention.composite(&mut pass);
-                    }
-                    if reuse.range.contains(&index) {
-                        continue;
-                    }
-                }
+            for batch in batches {
                 #[cfg(target_os = "android")]
                 if let (Some(frame), PrimitiveBatch::PolychromeSprites { texture_id, range }) =
                     (&composition, &batch)
@@ -3138,14 +3075,6 @@ mod tests {
     fn backdrop_shader_is_valid_wgsl() {
         validate_wgsl(
             include_str!("wgpu_renderer/backdrop.wgsl"),
-            naga::valid::Capabilities::empty(),
-        );
-    }
-
-    #[test]
-    fn retained_shader_is_valid_wgsl() {
-        validate_wgsl(
-            include_str!("wgpu_renderer/retained.wgsl"),
             naga::valid::Capabilities::empty(),
         );
     }

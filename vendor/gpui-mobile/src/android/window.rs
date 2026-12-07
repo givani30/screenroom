@@ -816,12 +816,10 @@ impl AndroidWindow {
         };
 
         if let Some(mut cb) = cb {
-            let started = std::time::Instant::now();
             {
                 let _trace = FrameTrace::begin(c"GPUI frame");
                 cb();
             }
-            super::adpf::report_frame(started.elapsed());
 
             // Put the callback back so it fires again next frame.
             let mut state = self.state.lock();
