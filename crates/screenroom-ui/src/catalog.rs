@@ -22,13 +22,6 @@ use crate::{
 
 static MATCH_CACHE: LazyLock<Mutex<Option<MatchCache>>> = LazyLock::new(|| Mutex::new(None));
 
-pub fn save_tmdb_token(token: &str) -> Result<(), String> {
-    let mut cache = MATCH_CACHE.blocking_lock();
-    android::save_tmdb_token(token)?;
-    *cache = None;
-    Ok(())
-}
-
 #[derive(Deserialize)]
 struct Options {
     token: String,
@@ -71,10 +64,6 @@ fn entry_id(entry: &Entry) -> String {
 }
 
 impl Catalog {
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
-
     pub fn invalidate(&mut self) {
         self.refreshed = None;
     }
@@ -319,8 +308,7 @@ impl Home {
     }
 
     pub fn refresh_catalog(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.token_panel.is_updating()
-            || self.catalog.refresh.is_some()
+        if self.catalog.refresh.is_some()
             || self
                 .catalog
                 .refreshed
@@ -362,7 +350,7 @@ impl Home {
             let Some(client) = Tmdb::new(&options.token, &options.language)
                 .map_err(|_| "Could not initialize TMDB")?
             else {
-                return Err("Add a TMDB access token to load trending titles");
+                return Err("Set TMDB_ACCESS_TOKEN in the repository .env and rebuild to load trending titles");
             };
             let mut shows_cache = TrendingCache::default();
             let (movies, shows) = futures_util::future::join(

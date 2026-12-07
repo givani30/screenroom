@@ -20,6 +20,8 @@ adb install -r screenroom/preview/build/outputs/apk/debug/preview-debug.apk
 adb shell am start -n local.screenroom.v2/local.screenroom.HomeActivity
 ```
 
+For TMDB shelves, put `TMDB_ACCESS_TOKEN` in the ignored repository-root `.env` before building. All APK variants embed that value.
+
 For Linux development, run the shared GPUI fixture with `cargo run --locked -p screenroom-ui`. Build and validation details, optimized packaging, and device evidence are in the [Rust preview guide](screenroom/preview/README.md).
 
 ## License and credits

@@ -31,8 +31,6 @@ mod hero;
 mod hero_stage;
 mod settings;
 mod tile_bake;
-#[cfg(target_os = "android")]
-mod tmdb_token;
 
 /// Shared async runtime for media artwork and catalog requests.
 #[cfg(target_os = "android")]
@@ -222,8 +220,6 @@ struct Home {
     #[cfg(target_os = "android")]
     catalog: catalog::Catalog,
     #[cfg(target_os = "android")]
-    token_panel: tmdb_token::TokenPanel,
-    #[cfg(target_os = "android")]
     home_status: Option<android::HomeStatus>,
     #[cfg(target_os = "android")]
     home_status_task: Option<gpui::Task<()>>,
@@ -286,7 +282,6 @@ impl Home {
                         let _ = home.update(cx, |home, cx| match event {
                             android::HostEvent::Home => {
                                 home.catalog.close();
-                                home.close_tmdb_token(window, cx);
                                 home.navigation.home();
                                 home.cancel_long_press();
                                 home.suppress_enter_until_up = false;
@@ -398,8 +393,6 @@ impl Home {
             listings_refresh: None,
             #[cfg(target_os = "android")]
             catalog: catalog::Catalog::default(),
-            #[cfg(target_os = "android")]
-            token_panel: tmdb_token::TokenPanel::new(window, cx),
             #[cfg(target_os = "android")]
             home_status: None,
             #[cfg(target_os = "android")]
@@ -723,7 +716,6 @@ impl Home {
         #[cfg(target_os = "android")]
         {
             self.catalog.close();
-            self.close_tmdb_token(window, cx);
         }
         self.navigation.home();
         self.open_drawer(Route::AppDrawer, window, cx);
@@ -740,17 +732,6 @@ impl Home {
         }
         if key == "enter" && self.suppress_enter_until_up {
             cx.stop_propagation();
-            return;
-        }
-        #[cfg(target_os = "android")]
-        if self.navigation.route() == &Route::TmdbToken {
-            if self.token_key(key, window, cx) {
-                cx.stop_propagation();
-            } else if key == "enter" && !event.is_held && !self.token_panel.editing() {
-                self.select_press
-                    .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
-                cx.stop_propagation();
-            }
             return;
         }
         if self.settings_controls().is_some() {
@@ -1346,14 +1327,6 @@ impl Home {
     }
 
     fn activate_pressed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(target_os = "android")]
-        if self.navigation.route() == &Route::TmdbToken {
-            if self.select_press.take().is_some() {
-                self.save_tmdb_token(window, cx);
-                cx.stop_propagation();
-            }
-            return;
-        }
         if self.settings_controls().is_some() {
             if self.select_press.take().is_some() {
                 self.settings_key("enter", window, cx);
@@ -3010,10 +2983,6 @@ impl Render for Home {
                 cx,
             );
             view.child(panel)
-        });
-        #[cfg(target_os = "android")]
-        let view = view.when(self.navigation.route() == &Route::TmdbToken, |view| {
-            view.child(self.token_panel.element(route_entrance, cx))
         });
         #[cfg(target_os = "android")]
         let view = view.when_some(details_artwork, |view, (backdrop, poster, palette)| {

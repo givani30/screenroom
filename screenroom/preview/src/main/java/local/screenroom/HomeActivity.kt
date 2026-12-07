@@ -91,8 +91,6 @@ class HomeActivity : GpuiInputActivity() {
 
     fun readTrending(): String = rustHost.readTrending()
 
-    fun saveTmdbToken(token: String): Boolean = rustHost.saveTmdbToken(token)
-
     fun saveTrending(payload: String) = rustHost.saveTrending(payload)
 
     fun readCatalogMatches(): String = rustHost.readCatalogMatches()

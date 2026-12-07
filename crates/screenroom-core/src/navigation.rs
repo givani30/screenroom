@@ -40,7 +40,6 @@ pub enum Route {
     Settings,
     HomeRows,
     Sources,
-    TmdbToken,
     HomeButton,
     Credits,
     Details(String),
