@@ -155,6 +155,7 @@ pub const AKEYCODE_VOLUME_UP: i32 = 24;
 pub const AKEYCODE_VOLUME_DOWN: i32 = 25;
 pub const AKEYCODE_VOLUME_MUTE: i32 = 164;
 pub const AKEYCODE_MENU: i32 = 82;
+pub const AKEYCODE_ALL_APPS: i32 = 284;
 
 // ── Android key actions ──────────────────────────────────────────────────────
 
@@ -297,6 +298,7 @@ pub fn android_keycode_to_key(key_code: i32) -> Option<String> {
 
         // Menu key (context menu on some keyboards)
         AKEYCODE_MENU => "menu",
+        AKEYCODE_ALL_APPS => "all_apps",
         AKEYCODE_BACK => "escape", // Map Android back button to escape
 
         // Ignore pure modifier keys, volume, etc.

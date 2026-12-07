@@ -419,34 +419,52 @@ pub fn install(home: &mut Home) {
         ),
     ];
 
-    // Assign scenic artwork & extracted palettes to listings too.
+    // Assign distinct card and hero artwork & extracted palettes to listings too.
     let listing_art = [
-        ("tv:jellyfin:watch_next:1", cinema_art([22, 82, 86], [56, 154, 148], [16, 30, 38])),
-        ("tv:netflix:watch_next:1", cinema_art([52, 74, 92], [118, 142, 160], [22, 28, 36])),
-        ("tv:netflix:watch_next:2", cinema_art([116, 54, 24], [192, 106, 44], [32, 20, 16])),
-        ("tv:stremio:preview:1", cinema_art([112, 28, 56], [184, 62, 92], [28, 16, 26])),
-        ("tv:stremio:preview:2", cinema_art([74, 68, 42], [148, 134, 78], [26, 24, 18])),
-        ("tv:smarttube:preview:1", cinema_art([126, 72, 24], [198, 134, 52], [32, 22, 14])),
-        ("tv:smarttube:preview:2", cinema_art([30, 56, 98], [76, 124, 186], [16, 24, 42])),
-        ("tv:smarttube:preview:3", cinema_art([28, 92, 64], [66, 166, 114], [16, 34, 26])),
+        ("tv:jellyfin:watch_next:1", cinema_art([22, 82, 86], [56, 154, 148], [16, 30, 38]), cinema_art([46, 118, 122], [94, 192, 184], [22, 42, 52]).0),
+        ("tv:netflix:watch_next:1", cinema_art([52, 74, 92], [118, 142, 160], [22, 28, 36]), cinema_art([88, 52, 74], [168, 92, 126], [30, 20, 32]).0),
+        ("tv:netflix:watch_next:2", cinema_art([116, 54, 24], [192, 106, 44], [32, 20, 16]), cinema_art([76, 88, 34], [156, 174, 62], [26, 30, 16]).0),
+        ("tv:stremio:preview:1", cinema_art([112, 28, 56], [184, 62, 92], [28, 16, 26]), cinema_art([56, 38, 108], [122, 88, 192], [20, 18, 42]).0),
+        ("tv:stremio:preview:2", cinema_art([74, 68, 42], [148, 134, 78], [26, 24, 18]), cinema_art([42, 74, 68], [86, 152, 138], [18, 30, 28]).0),
+        ("tv:smarttube:preview:1", cinema_art([126, 72, 24], [198, 134, 52], [32, 22, 14]), cinema_art([102, 42, 34], [184, 88, 66], [28, 18, 16]).0),
+        ("tv:smarttube:preview:2", cinema_art([30, 56, 98], [76, 124, 186], [16, 24, 42]), cinema_art([46, 42, 112], [104, 94, 198], [20, 18, 44]).0),
+        ("tv:smarttube:preview:3", cinema_art([28, 92, 64], [66, 166, 114], [16, 34, 26]), cinema_art([36, 78, 96], [82, 154, 182], [18, 30, 38]).0),
     ];
-    for (id, (source, palette)) in listing_art {
-        home.demo_tiles.insert(id.into(), source.clone());
+    for (id, (source, palette), card_source) in listing_art {
+        home.demo_tiles.insert(id.into(), card_source);
         home.demo_heroes.insert(id.into(), (source, palette));
     }
+
+    let card_art_from_palette = |palette: &AmbientPalette| {
+        let shift = |rgb: [f32; 3]| {
+            [
+                (rgb[2] * 255.0) as u8,
+                (rgb[0] * 255.0) as u8,
+                (rgb[1] * 255.0) as u8,
+            ]
+        };
+        cinema_art(
+            shift(palette.shadow),
+            shift(palette.accent),
+            shift(palette.glow_tint),
+        )
+        .0
+    };
 
     let mut movie_ids = Vec::new();
     for (id, item, (source, palette)) in movies {
         movie_ids.push(id.to_owned());
         home.demo_catalog.insert(id.to_owned(), item);
-        home.demo_tiles.insert(id.to_owned(), source.clone());
+        home.demo_tiles
+            .insert(id.to_owned(), card_art_from_palette(&palette));
         home.demo_heroes.insert(id.to_owned(), (source, palette));
     }
     let mut show_ids = Vec::new();
     for (id, item, (source, palette)) in shows {
         show_ids.push(id.to_owned());
         home.demo_catalog.insert(id.to_owned(), item);
-        home.demo_tiles.insert(id.to_owned(), source.clone());
+        home.demo_tiles
+            .insert(id.to_owned(), card_art_from_palette(&palette));
         home.demo_heroes.insert(id.to_owned(), (source, palette));
     }
 

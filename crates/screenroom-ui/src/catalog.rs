@@ -41,6 +41,8 @@ struct SavedTrending {
     language: String,
     shows_at: u64,
     shows: Vec<Entry>,
+    #[serde(default)]
+    card_art_v1: bool,
 }
 
 #[derive(Default)]
@@ -401,6 +403,7 @@ impl Home {
                     0
                 },
                 shows: shows.unwrap_or(cached_shows),
+                card_art_v1: true,
             };
             if let Ok(payload) = serde_json::to_string(&snapshot) {
                 let _ = tokio::task::spawn_blocking(move || android::save_trending(&payload)).await;

@@ -13,6 +13,7 @@ use serde::Deserialize;
 
 pub enum HostEvent {
     Home,
+    AllApps,
     PackagesChanged,
     ListingsChanged,
 }
@@ -32,6 +33,14 @@ extern "system" fn Java_local_screenroom_HomeActivity_nativeHomeRequested(
     _activity: *mut std::ffi::c_void,
 ) {
     let _ = HOST_EVENTS.0.try_send(HostEvent::Home);
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_local_screenroom_HomeActivity_nativeAllAppsRequested(
+    _env: *mut std::ffi::c_void,
+    _activity: *mut std::ffi::c_void,
+) {
+    let _ = HOST_EVENTS.0.try_send(HostEvent::AllApps);
 }
 
 #[unsafe(no_mangle)]
@@ -157,6 +166,21 @@ fn read_string(method: &jni::strings::JNIStr) -> Result<String, String> {
 
 pub fn open_settings() {
     send_action(jni_str!("openSystemSettings"));
+}
+
+pub fn consume_pending_all_apps() -> bool {
+    with_env(|env| {
+        let activity = activity(env)?;
+        env.call_method(
+            &activity,
+            jni_str!("consumePendingAllApps"),
+            jni_sig!("()Z"),
+            &[],
+        )
+        .and_then(|result| result.z())
+        .map_err(|error| error.to_string())
+    })
+    .unwrap_or(false)
 }
 
 pub fn request_listings_permission() {
