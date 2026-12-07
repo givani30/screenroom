@@ -1,0 +1,16 @@
+[workspace]
+members = ["crates/screenroom-core", "crates/screenroom-ui", "crates/screenroom-media"]
+resolver = "3"
+exclude = ["vendor/gpui-pre-wgpu", "vendor/gpui-mobile", "vendor/accesskit-android"]
+
+[workspace.package]
+edition = "2024"
+
+[patch.crates-io]
+gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
+accesskit_android = { path = "vendor/accesskit-android" }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+codegen-units = 1

@@ -1,26 +1,23 @@
 # Screenroom
 
-Screenroom is a remote-first Android TV launcher with a pinned artwork preview, reorderable app favorites, and Continue Watching. It can show one SmartTube Recommended shelf and optionally connect to Jellyfin over HTTPS with Quick Connect.
+Screenroom is a remote-first Android TV launcher built with Rust and GPUI. It includes a favorites shelf, app drawer, Android TV publisher listings, TMDB discovery, and artwork previews. Jellyfin resume items can appear when Jellyfin publishes them to Android TV Watch Next.
 
-![Screenroom home with the pinned artwork preview and favorite apps](docs/screenroom-home.jpg)
-
-*Screenshot from an earlier build. Current app tiles use icons supplied by the installed apps.*
-
-Tested on Xiaomi MiTV-AFMU0 running Android 14. The app requires Android TV with Android 10 or later. Available media rows and Home button behavior depend on the device and installed apps.
+The default preview installs alongside an existing launcher as `local.screenroom.v2`. It has been tested on a Xiaomi MiTV AFMU0 running Android 14 with an ARMv7 Vulkan build. See the [TV setup guide](screenroom/README.md) before changing Home behavior.
 
 ## Build and try it
 
-Install JDK 17, Android SDK Platform 36, and Android Platform Tools. Connect your TV with ADB, then run:
+Install Rust, JDK 17, Android SDK Platform 36, NDK 27.2.12479018, and cargo-ndk 4.1.2. From the repository root, build the Rust library and preview APK:
 
 ```sh
-cd screenroom
-./gradlew :app:assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-adb shell am start -n local.screenroom/.MainActivity
+rustup target add armv7-linux-androideabi
+cargo ndk -t armeabi-v7a -P 29 -o screenroom/preview/build/rust/jniLibs build --locked -p screenroom-ui --lib
+(cd screenroom && ./gradlew :preview:assembleDebug)
+adb install -r screenroom/preview/build/outputs/apk/debug/preview-debug.apk
+adb shell am start -n local.screenroom.v2/local.screenroom.HomeActivity
 ```
 
-Open Screenroom manually to try it. Long-press Select on an app to pin or move it. See the [TV setup guide](screenroom/README.md) for Home setup, permission details, and how to restore your original launcher.
+For Linux development, run the shared GPUI fixture with `cargo run --locked -p screenroom-ui`. Build and validation details, optimized packaging, and device evidence are in the [Rust preview guide](screenroom/preview/README.md).
 
 ## License and credits
 
-Screenroom source code is licensed under the [MIT License](LICENSE). Manrope and Instrument Serif use their bundled [SIL Open Font Licenses](screenroom/app/src/main/assets/licenses). The [Earth backdrop](https://images.unsplash.com/photo-1446776811953-b23d57bd21aa) is distributed under the [Unsplash License](https://unsplash.com/license). App icons and media artwork belong to their respective owners.
+Screenroom source code is licensed under the [MIT License](LICENSE). Manrope and Instrument Serif use their bundled SIL Open Font Licenses. The Earth backdrop is distributed under the [Unsplash License](https://unsplash.com/license). App icons and media artwork belong to their respective owners.
