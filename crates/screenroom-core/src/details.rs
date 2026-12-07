@@ -2,6 +2,7 @@
 //! shared by the desktop and TV views.
 
 use crate::launcher::TvApp;
+use crate::providers::matching_provider_apps;
 
 /// Formats a runtime for a movie or a series.
 pub fn runtime_label(minutes: u16, last_episode: bool, series: bool) -> String {
@@ -97,34 +98,12 @@ pub fn match_installed_providers(
     let mut seen_packages = std::collections::HashSet::new();
 
     for name in provider_names {
-        let lower = name.to_ascii_lowercase();
-        let candidates: &[(&str, &str)] = if lower.contains("netflix") {
-            &[("Netflix", "com.netflix.ninja")]
-        } else if lower.contains("crunchyroll") {
-            &[("Crunchyroll", "com.crunchyroll.crunchyroid")]
-        } else if lower.contains("disney") {
-            &[("Disney+", "com.disney.disneyplus")]
-        } else if lower.contains("apple tv") {
-            &[("Apple TV", "com.apple.atve.androidtv.appletv")]
-        } else if lower.contains("max") || lower.contains("hbo") {
-            &[("Max", "com.wbd.stream"), ("Max", "com.hbo.hbonow")]
-        } else if lower.contains("prime video") || lower.contains("amazon") {
-            &[("Prime Video", "com.amazon.amazonvideo.livingroom")]
-        } else if lower.contains("youtube") {
-            &[
-                ("SmartTube", "org.smarttube.stable"),
-                ("YouTube", "com.google.android.youtube.tv"),
-            ]
-        } else if lower.contains("plex") {
-            &[("Plex", "com.plexapp.android")]
-        } else {
+        let Some(candidates) = matching_provider_apps(name) else {
             continue;
         };
-
-        for &(label, package) in candidates {
-            if installed_apps.iter().any(|app| app.id == package)
-                && seen_packages.insert(package)
-            {
+        for candidate in candidates {
+            let (label, package) = (candidate.label, candidate.package);
+            if installed_apps.iter().any(|app| app.id == package) && seen_packages.insert(package) {
                 matched.push((label.to_owned(), package.to_owned()));
                 break;
             }
@@ -191,18 +170,47 @@ mod tests {
                 id: "com.crunchyroll.crunchyroid".into(),
                 label: "Crunchyroll".into(),
             },
+            TvApp {
+                id: "com.disney.disneyplus".into(),
+                label: "Disney+".into(),
+            },
+            TvApp {
+                id: "com.apple.atve.androidtv.appletv".into(),
+                label: "Apple TV".into(),
+            },
+            TvApp {
+                id: "com.wbd.stream".into(),
+                label: "Max".into(),
+            },
+            TvApp {
+                id: "com.plexapp.android".into(),
+                label: "Plex".into(),
+            },
         ];
         let providers = vec![
             "Netflix".into(),
             "Netflix Standard with Ads".into(),
             "Disney Plus".into(),
+            "Apple TV".into(),
+            "HBO Max".into(),
+            "Plex".into(),
             "Crunchyroll Amazon Channel".into(),
         ];
         assert_eq!(
             match_installed_providers(&providers, &apps),
             vec![
                 ("Netflix".to_owned(), "com.netflix.ninja".to_owned()),
-                ("Crunchyroll".to_owned(), "com.crunchyroll.crunchyroid".to_owned()),
+                ("Disney+".to_owned(), "com.disney.disneyplus".to_owned()),
+                (
+                    "Apple TV".to_owned(),
+                    "com.apple.atve.androidtv.appletv".to_owned(),
+                ),
+                ("Max".to_owned(), "com.wbd.stream".to_owned()),
+                ("Plex".to_owned(), "com.plexapp.android".to_owned()),
+                (
+                    "Crunchyroll".to_owned(),
+                    "com.crunchyroll.crunchyroid".to_owned(),
+                ),
             ]
         );
     }

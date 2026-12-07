@@ -105,6 +105,7 @@ impl Query<'_> {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct Details {
     pub runtime_minutes: Option<u16>,
     pub last_episode_runtime: bool,

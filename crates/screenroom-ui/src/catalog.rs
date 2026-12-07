@@ -1,40 +1,52 @@
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::{collections::HashMap, sync::LazyLock};
+use std::collections::HashMap;
+use std::time::Instant;
+#[cfg(target_os = "android")]
+use std::sync::LazyLock;
+#[cfg(target_os = "android")]
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gpui::{Context, ImageSource, ScrollHandle, Task, Window, px};
+#[cfg(target_os = "android")]
+use gpui::Task;
+use gpui::{Context, ImageSource, ScrollHandle, Window, px};
 use screenroom_core::{
     color::AmbientPalette,
     details::{editorial_metadata_line, match_installed_providers},
     launcher::TvApp,
-    navigation::{Focus, Route, Shelf},
+    navigation::{Route, Shelf},
+};
+#[cfg(target_os = "android")]
+use screenroom_core::{
+    navigation::Focus,
     tv_listings::{CatalogKind, Listing, ShelfKind},
 };
-use screenroom_media::tmdb::{Details, Entry, Kind, MatchCache, Query, Tmdb, TrendingCache};
+use screenroom_media::tmdb::{Details, Entry, Kind};
+#[cfg(target_os = "android")]
+use screenroom_media::tmdb::{MatchCache, Query, Tmdb, TrendingCache};
+#[cfg(target_os = "android")]
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "android")]
 use tokio::sync::Mutex;
+#[cfg(target_os = "android")]
 use tokio_util::task::AbortOnDropHandle;
 
+#[cfg(target_os = "android")]
+use crate::{MEDIA_RUNTIME, android, artwork::Request};
 use crate::{
-    Home, MEDIA_RUNTIME, android,
-    artwork::Request,
+    Home,
     details_view::{self, DetailsAction, DetailsModel},
 };
 
+#[cfg(target_os = "android")]
 static MATCH_CACHE: LazyLock<Mutex<Option<MatchCache>>> = LazyLock::new(|| Mutex::new(None));
 
-pub fn save_tmdb_token(token: &str) -> Result<(), String> {
-    let mut cache = MATCH_CACHE.blocking_lock();
-    android::save_tmdb_token(token)?;
-    *cache = None;
-    Ok(())
-}
-
+#[cfg(target_os = "android")]
 #[derive(Deserialize)]
 struct Options {
     token: String,
     language: String,
 }
 
+#[cfg(target_os = "android")]
 #[derive(Default, Deserialize, Serialize)]
 struct SavedTrending {
     movies: TrendingCache,
@@ -50,19 +62,30 @@ pub struct Catalog {
     index: HashMap<String, (bool, usize)>,
     movies: Vec<Entry>,
     shows: Vec<Entry>,
+    #[cfg(target_os = "android")]
     refreshed: Option<Instant>,
+    #[cfg(target_os = "android")]
     refresh: Option<Task<()>>,
+    #[cfg(target_os = "android")]
     pub refresh_message: Option<&'static str>,
+    #[cfg(target_os = "android")]
     details_task: Option<Task<()>>,
     details: Option<Details>,
     details_entry: Option<Entry>,
     details_listing: Option<(String, &'static str)>,
     pub selected_action: usize,
     details_scroll: ScrollHandle,
+    #[cfg(target_os = "linux")]
+    demo_details: HashMap<String, Details>,
+    #[cfg(target_os = "android")]
     match_target: Option<MatchTarget>,
+    #[cfg(target_os = "android")]
     artwork_matches: HashMap<String, Entry>,
+    #[cfg(target_os = "android")]
     cached_matches_loaded: bool,
+    #[cfg(target_os = "android")]
     cached_matches_task: Option<Task<()>>,
+    #[cfg(target_os = "android")]
     match_task: Option<Task<()>>,
 }
 
@@ -71,23 +94,37 @@ fn entry_id(entry: &Entry) -> String {
 }
 
 impl Catalog {
-    pub fn reset(&mut self) {
-        *self = Self::default();
+    #[cfg(target_os = "linux")]
+    pub fn install_demo(
+        &mut self,
+        movies: Vec<Entry>,
+        shows: Vec<Entry>,
+        details: HashMap<String, Details>,
+    ) {
+        self.movies = movies;
+        self.shows = shows;
+        self.demo_details = details;
+        self.rebuild_index();
     }
 
+    #[cfg(target_os = "android")]
     pub fn invalidate(&mut self) {
         self.refreshed = None;
     }
+
+    #[cfg(target_os = "android")]
     pub fn matched_artwork(&self, id: &str) -> Option<&Entry> {
         self.artwork_matches.get(id)
     }
 
+    #[cfg(target_os = "android")]
     pub fn awaiting_hero_match(&self, listing: &Listing) -> bool {
         listing.shelf != ShelfKind::Recommended
             && !self.artwork_matches.contains_key(&listing.id)
             && (!self.cached_matches_loaded || self.match_task.is_some())
     }
 
+    #[cfg(target_os = "android")]
     pub fn invalidate_artwork_matches(&mut self) {
         self.artwork_matches.clear();
         self.cached_matches_loaded = false;
@@ -130,7 +167,10 @@ impl Catalog {
     }
 
     pub fn close(&mut self) {
-        self.details_task = None;
+        #[cfg(target_os = "android")]
+        {
+            self.details_task = None;
+        }
         self.details = None;
         self.details_entry = None;
         self.details_listing = None;
@@ -203,7 +243,10 @@ impl Catalog {
                 .as_ref()
                 .and_then(|details| details.imdb_id.as_deref()),
         ) {
+            #[cfg(target_os = "android")]
             android::open_stremio(entry.kind.path(), imdb);
+            #[cfg(target_os = "linux")]
+            log::info!("Open Stremio for {}/{imdb}", entry.kind.path());
         }
     }
 
@@ -257,13 +300,17 @@ impl Catalog {
         } else {
             (String::new(), String::new(), String::new(), None, None)
         };
+        #[cfg(target_os = "android")]
+        let loading = self.details_task.is_some();
+        #[cfg(not(target_os = "android"))]
+        let loading = false;
         let model = DetailsModel {
             eyebrow,
             title,
             metadata,
             tagline,
             overview,
-            loading: self.details_task.is_some(),
+            loading,
             actions,
             selected_action,
             palette,
@@ -280,47 +327,74 @@ impl Home {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> (ImageSource, Option<ImageSource>, AmbientPalette) {
-        let Some(entry) = self.catalog.details_entry.as_ref() else {
-            return (self.artwork.clone(), None, self.earth_palette);
-        };
-        let backdrop = Request::new(entry.hero_artwork(), true);
-        let viewport = window.viewport_size();
-        let poster = if viewport.width >= px(740.0) && viewport.height >= px(390.0) {
-            Request::new(entry.poster_artwork(), true)
-        } else {
-            None
-        };
-        let backdrop_resolved = backdrop.and_then(|request| {
-            if let Some((image, palette)) = self.media_artwork.image_with_palette(&request) {
-                Some((ImageSource::Render(image), palette))
+        #[cfg(target_os = "android")]
+        {
+            let _ = cx;
+            let Some(entry) = self.catalog.details_entry.as_ref() else {
+                return (self.artwork.clone(), None, self.earth_palette);
+            };
+            let backdrop = Request::new(entry.hero_artwork(), true);
+            let viewport = window.viewport_size();
+            let poster = if viewport.width >= px(740.0) && viewport.height >= px(390.0) {
+                Request::new(entry.poster_artwork(), true)
             } else {
-                self.request_artwork(request, window, cx);
                 None
-            }
-        });
-        let poster = poster.and_then(|request| {
-            if let Some(image) = self.media_artwork.image(&request) {
-                Some(ImageSource::Render(image))
-            } else {
-                self.request_artwork(request, window, cx);
-                None
-            }
-        });
-        let (backdrop_img, palette) = match backdrop_resolved {
-            Some((image, palette)) => (image, palette.unwrap_or(self.earth_palette)),
-            None => (
-                self.artwork.clone(),
-                self.media_artwork
-                    .displayed_hero_palette()
-                    .unwrap_or(self.earth_palette),
-            ),
-        };
-        (backdrop_img, poster, palette)
+            };
+            let backdrop_resolved = backdrop.and_then(|request| {
+                if let Some((image, palette)) = self.media_artwork.image_with_palette(&request) {
+                    Some((ImageSource::Render(image), palette))
+                } else {
+                    self.request_artwork(request, window, cx);
+                    None
+                }
+            });
+            let poster = poster.and_then(|request| {
+                if let Some(image) = self.media_artwork.image(&request) {
+                    Some(ImageSource::Render(image))
+                } else {
+                    self.request_artwork(request, window, cx);
+                    None
+                }
+            });
+            let (backdrop_img, palette) = match backdrop_resolved {
+                Some((image, palette)) => (image, palette.unwrap_or(self.earth_palette)),
+                None => (
+                    self.artwork.clone(),
+                    self.media_artwork
+                        .displayed_hero_palette()
+                        .unwrap_or(self.earth_palette),
+                ),
+            };
+            (backdrop_img, poster, palette)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = cx;
+            let Some(entry) = self.catalog.details_entry.as_ref() else {
+                return (self.artwork.clone(), None, self.earth_palette);
+            };
+            let id = entry_id(entry);
+            let (backdrop_img, palette) = self
+                .demo_heroes
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| (self.artwork.clone(), self.earth_palette));
+            let viewport = window.viewport_size();
+            let poster = (viewport.width >= px(740.0) && viewport.height >= px(390.0))
+                .then(|| self.demo_tiles.get(&id).cloned())
+                .flatten();
+            (backdrop_img, poster, palette)
+        }
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        {
+            let _ = (window, cx);
+            (self.artwork.clone(), None, self.earth_palette)
+        }
     }
 
+    #[cfg(target_os = "android")]
     pub fn refresh_catalog(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.token_panel.is_updating()
-            || self.catalog.refresh.is_some()
+        if self.catalog.refresh.is_some()
             || self
                 .catalog
                 .refreshed
@@ -362,7 +436,7 @@ impl Home {
             let Some(client) = Tmdb::new(&options.token, &options.language)
                 .map_err(|_| "Could not initialize TMDB")?
             else {
-                return Err("Add a TMDB access token to load trending titles");
+                return Err("Set TMDB_ACCESS_TOKEN in the repository .env and rebuild to load trending titles");
             };
             let mut shows_cache = TrendingCache::default();
             let (movies, shows) = futures_util::future::join(
@@ -384,6 +458,12 @@ impl Home {
                 },
             )
             .await;
+            if let Err(error) = &movies {
+                log::error!("TMDB trending movies failed: {error}");
+            }
+            if let Err(error) = &shows {
+                log::error!("TMDB trending shows failed: {error}");
+            }
             if movies.is_err() && shows.is_err() {
                 return Err("Could not refresh TMDB trending titles");
             }
@@ -413,23 +493,26 @@ impl Home {
         self.catalog.refresh_message = Some("Refreshing TMDB");
         self.catalog.refresh = Some(cx.spawn_in(window, async move |home, cx| {
             while let Ok(update) = receiver.recv().await {
-                let _ = home.update(cx, |home, cx| {
-                    let catalog = &mut home.catalog;
-                    match update {
-                        Update::Cached(movies, shows) => {
-                            if catalog.movies.is_empty() {
-                                catalog.movies = movies;
+                let _ = cx.update(|window, cx| {
+                    let _ = home.update(cx, |home, cx| {
+                        let catalog = &mut home.catalog;
+                        match update {
+                            Update::Cached(movies, shows) => {
+                                if catalog.movies.is_empty() {
+                                    catalog.movies = movies;
+                                }
+                                if catalog.shows.is_empty() {
+                                    catalog.shows = shows;
+                                }
                             }
-                            if catalog.shows.is_empty() {
-                                catalog.shows = shows;
-                            }
+                            Update::Live(Kind::Movie, movies) => catalog.movies = movies,
+                            Update::Live(Kind::Tv, shows) => catalog.shows = shows,
                         }
-                        Update::Live(Kind::Movie, movies) => catalog.movies = movies,
-                        Update::Live(Kind::Tv, shows) => catalog.shows = shows,
-                    }
-                    catalog.rebuild_index();
-                    home.sync_shelves();
-                    cx.notify();
+                        catalog.rebuild_index();
+                        home.sync_shelves();
+                        home.maybe_match_focused_media(window, cx);
+                        cx.notify();
+                    });
                 });
             }
             let outcome = request.await.unwrap_or(Err("TMDB refresh interrupted"));
@@ -461,30 +544,40 @@ impl Home {
         self.catalog.details_entry = Some(entry.clone());
         self.catalog.details_listing = listing;
         self.catalog.selected_action = 0;
-        cx.notify();
-        let Ok(runtime) = &*MEDIA_RUNTIME else { return };
-        let request = AbortOnDropHandle::new(runtime.spawn(async move {
-            let options = tokio::task::spawn_blocking(|| {
-                serde_json::from_str::<Options>(&android::catalog_options().ok()?).ok()
-            })
-            .await
-            .ok()??;
-            let client = Tmdb::new(&options.token, &options.language).ok()??;
-            client.details(&entry).await.ok()
-        }));
-        self.catalog.details_task = Some(cx.spawn_in(window, async move |home, cx| {
-            let details = request.await.ok().flatten();
-            let _ = home.update(cx, |home, cx| {
-                if home.navigation.route() == &Route::Details(id) {
-                    home.catalog.details = details;
-                    home.catalog.details_task = None;
-                    cx.notify();
-                }
-            });
-        }));
+        #[cfg(target_os = "linux")]
+        {
+            let _ = window;
+            self.catalog.details = self.catalog.demo_details.get(&id).cloned();
+            cx.notify();
+        }
+        #[cfg(target_os = "android")]
+        {
+            cx.notify();
+            let Ok(runtime) = &*MEDIA_RUNTIME else { return };
+            let request = AbortOnDropHandle::new(runtime.spawn(async move {
+                let options = tokio::task::spawn_blocking(|| {
+                    serde_json::from_str::<Options>(&android::catalog_options().ok()?).ok()
+                })
+                .await
+                .ok()??;
+                let client = Tmdb::new(&options.token, &options.language).ok()??;
+                client.details(&entry).await.ok()
+            }));
+            self.catalog.details_task = Some(cx.spawn_in(window, async move |home, cx| {
+                let details = request.await.ok().flatten();
+                let _ = home.update(cx, |home, cx| {
+                    if home.navigation.route() == &Route::Details(id) {
+                        home.catalog.details = details;
+                        home.catalog.details_task = None;
+                        cx.notify();
+                    }
+                });
+            }));
+        }
     }
 }
 
+#[cfg(target_os = "android")]
 #[derive(Clone, PartialEq, Eq)]
 struct MatchTarget {
     id: String,
@@ -495,6 +588,7 @@ struct MatchTarget {
     imdb_id: Option<String>,
 }
 
+#[cfg(target_os = "android")]
 impl MatchTarget {
     fn for_listing(listing: &Listing) -> Option<Self> {
         (listing.shelf != ShelfKind::Recommended).then(|| Self {
@@ -521,6 +615,7 @@ impl MatchTarget {
     }
 }
 
+#[cfg(target_os = "android")]
 async fn match_options() -> Option<Options> {
     tokio::task::spawn_blocking(|| {
         serde_json::from_str::<Options>(&android::catalog_options().ok()?).ok()
@@ -529,6 +624,7 @@ async fn match_options() -> Option<Options> {
     .ok()?
 }
 
+#[cfg(target_os = "android")]
 async fn match_cache() -> tokio::sync::MutexGuard<'static, Option<MatchCache>> {
     let mut cache = MATCH_CACHE.lock().await;
     if cache.is_none() {
@@ -544,6 +640,7 @@ async fn match_cache() -> tokio::sync::MutexGuard<'static, Option<MatchCache>> {
     cache
 }
 
+#[cfg(target_os = "android")]
 impl Home {
     fn load_cached_artwork_matches(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.catalog.cached_matches_task.is_some() {
@@ -583,12 +680,15 @@ impl Home {
         }));
         self.catalog.cached_matches_task = Some(cx.spawn_in(window, async move |home, cx| {
             let matches = request.await.unwrap_or_default();
-            let _ = home.update(cx, |home, cx| {
-                home.media_artwork.invalidate_requests();
-                home.catalog.artwork_matches = matches;
-                home.catalog.cached_matches_loaded = true;
-                home.catalog.cached_matches_task = None;
-                cx.notify();
+            let _ = cx.update(|window, cx| {
+                let _ = home.update(cx, |home, cx| {
+                    home.media_artwork.invalidate_requests();
+                    home.catalog.artwork_matches = matches;
+                    home.catalog.cached_matches_loaded = true;
+                    home.catalog.cached_matches_task = None;
+                    home.maybe_match_focused_media(window, cx);
+                    cx.notify();
+                });
             });
         }));
     }
