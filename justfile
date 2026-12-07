@@ -15,10 +15,10 @@ fmt:
 
 android-debug:
     rustup target add {{android_target}}
-    cargo ndk -t {{android_abi}} -P {{android_api}} -o screenroom/preview/build/rust/jniLibs build --locked -p screenroom-ui --lib
-    cd screenroom && ./gradlew :preview:assembleDebug
+    cargo ndk -t {{android_abi}} -P {{android_api}} -o screenroom/app/build/rust/jniLibs build --locked -p screenroom-ui --lib
+    cd screenroom && ./gradlew :app:assembleDebug
 
 android-release:
     rustup target add {{android_target}}
-    cargo ndk -t {{android_abi}} -P {{android_api}} -o screenroom/preview/build/rust/releaseJniLibs build --release --locked -p screenroom-ui --lib
-    cd screenroom && ./gradlew :preview:assembleRelease
+    cargo ndk -t {{android_abi}} -P {{android_api}} -o screenroom/app/build/rust/releaseJniLibs build --release --locked -p screenroom-ui --lib
+    cd screenroom && ./gradlew :app:assembleRelease

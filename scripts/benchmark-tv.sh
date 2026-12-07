@@ -13,7 +13,7 @@ EOF
 }
 
 serial=
-component=local.screenroom.v2/local.screenroom.HomeActivity
+component=local.screenroom/local.screenroom.HomeActivity
 workload=favorites
 trace=false
 while (($#)); do
