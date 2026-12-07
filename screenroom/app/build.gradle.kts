@@ -13,8 +13,7 @@ val rehearsalVersion = providers.gradleProperty("screenroomLegacyVersionCode").m
     value.toIntOrNull()?.takeIf { it in 1..2_100_000_000 }
         ?: error("screenroomLegacyVersionCode must be a positive Android version code.")
 }.orNull
-val tmdbToken = if (rehearsalVersion != null) ""
-    else (envValues["TMDB_ACCESS_TOKEN"] ?: envValues["TVDB_LOCAL_ACCESS_TOKEN"]).orEmpty()
+val tmdbToken = envValues["TMDB_ACCESS_TOKEN"].orEmpty()
 require(tmdbToken.isEmpty() || tmdbToken.matches(Regex("[A-Za-z0-9._-]+"))) {
     "The TMDB token in .env has an invalid format."
 }

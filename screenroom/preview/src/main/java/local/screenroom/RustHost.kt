@@ -22,7 +22,6 @@ class RustHost(private val activity: Activity) {
     private val preferences by lazy {
         activity.getSharedPreferences("screenroom", Activity.MODE_PRIVATE)
     }
-    private val sources by lazy { SourceStore(activity) }
 
     private data class AppArtwork(val encoded: String, val banner: Boolean)
 
@@ -185,21 +184,12 @@ class RustHost(private val activity: Activity) {
     }
 
     fun catalogOptions(): String = JSONObject()
-        .put("token", sources.secret("tmdbToken").ifBlank { BuildConfig.TMDB_ACCESS_TOKEN })
+        .put("token", BuildConfig.TMDB_ACCESS_TOKEN)
         .put("language", Locale.getDefault().toLanguageTag())
         .toString()
 
     fun readTrending(): String =
         activity.getSharedPreferences("tmdb-rust-v1", Activity.MODE_PRIVATE).getString("trending", null).orEmpty()
-
-    fun saveTmdbToken(token: String): Boolean = runCatching {
-        if (token.isNotEmpty() && !token.matches(Regex("[A-Za-z0-9._-]{1,2048}"))) {
-            return false
-        }
-        if (!sources.saveSecret("tmdbToken", token)) return false
-        activity.getSharedPreferences("tmdb-rust-v1", Activity.MODE_PRIVATE).edit().clear().apply()
-        true
-    }.getOrDefault(false)
 
     fun saveTrending(payload: String) {
         activity.getSharedPreferences("tmdb-rust-v1", Activity.MODE_PRIVATE).edit()

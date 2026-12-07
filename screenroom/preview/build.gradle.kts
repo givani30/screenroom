@@ -13,30 +13,14 @@ val upgradeVersion = providers.gradleProperty("screenroomUpgradeVersionCode").ma
     value.toIntOrNull()?.takeIf { it in 2..2_100_000_000 }
         ?: error("screenroomUpgradeVersionCode must be an Android version code greater than 1.")
 }.orNull
-val localTmdbToken = providers.environmentVariable("SCREENROOM_PREVIEW_TMDB_TOKEN").orElse("").get()
-require(localTmdbToken.isEmpty() || localTmdbToken.matches(Regex("[A-Za-z0-9._-]+"))) {
-    "SCREENROOM_PREVIEW_TMDB_TOKEN has an invalid format."
-}
-// Explicit opt-in for embedding the owner's personal TMDB token in the separate
-// optimized preview. The file path is provided; the token value itself is read at
-// build time and never recorded in this repository.
-val personalTmdbTokenFile = providers.gradleProperty("screenroomPersonalTmdbTokenFile")
-    .orElse(providers.environmentVariable("SCREENROOM_PERSONAL_TMDB_TOKEN_FILE"))
-    .orElse("")
-    .get()
-val personalTmdbToken = if (personalTmdbTokenFile.isEmpty()) "" else run {
-    val file = file(personalTmdbTokenFile)
-    check(file.isFile) { "screenroomPersonalTmdbTokenFile does not point to a readable file." }
-    val lines = file.readLines().mapNotNull { line ->
-        val separator = line.indexOf('=')
-        if (separator <= 0) return@mapNotNull null
-        line.substring(0, separator).trim() to line.substring(separator + 1).trim()
-    }.toMap()
-    val token = lines["TMDB_ACCESS_TOKEN"] ?: lines["TVDB_LOCAL_ACCESS_TOKEN"] ?: ""
-    check(token.matches(Regex("[A-Za-z0-9._-]+"))) {
-        "The TMDB token file has no valid TMDB_ACCESS_TOKEN (or TVDB_LOCAL_ACCESS_TOKEN) entry."
-    }
-    token
+val env = rootProject.layout.projectDirectory.file("../.env")
+val envValues = providers.fileContents(env).asText.orNull.orEmpty().lineSequence().mapNotNull { line ->
+    val parts = line.trim().removePrefix("export ").split('=', limit = 2)
+    if (parts.size == 2) parts[0].trim() to parts[1].trim().trim('"', '\'') else null
+}.toMap()
+val tmdbToken = envValues["TMDB_ACCESS_TOKEN"].orEmpty()
+require(tmdbToken.isEmpty() || tmdbToken.matches(Regex("[A-Za-z0-9._-]+"))) {
+    "TMDB_ACCESS_TOKEN in the repository .env has an invalid format."
 }
 
 android {
@@ -52,23 +36,12 @@ android {
         versionCode = upgradeVersion ?: 1
         versionName = "0.1-preview"
         buildConfigField("String", "GRAPHICS_BACKEND", "\"$graphicsBackend\"")
-        buildConfigField("String", "TMDB_ACCESS_TOKEN", "\"\"")
+        buildConfigField("String", "TMDB_ACCESS_TOKEN", "\"$tmdbToken\"")
     }
 
     buildFeatures { buildConfig = true }
     // Cargo emits this dependency's standalone cdylib too. Screenroom links its Rust code statically.
     packaging.jniLibs.excludes += "**/libgpui_mobile.so"
-    buildTypes.named("debug") {
-        if (upgradeVersion == null) {
-            buildConfigField("String", "TMDB_ACCESS_TOKEN", "\"$localTmdbToken\"")
-        }
-    }
-    buildTypes.named("release") {
-        if (upgradeVersion == null && personalTmdbToken.isNotEmpty()) {
-            buildConfigField("String", "TMDB_ACCESS_TOKEN", "\"$personalTmdbToken\"")
-        }
-    }
-
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

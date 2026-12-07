@@ -4,7 +4,7 @@ Build and install the Rust launcher using the [project build guide](preview/READ
 
 ## Permissions and media
 
-Open Settings → Sources to allow TV listings, set an optional TMDB token, or refresh media. TV listings provide recommendations and Watch Next entries published by installed Android TV apps. Jellyfin account setup remains in the Jellyfin app. Eligible Jellyfin resume items can appear through Watch Next. Direct server pairing and playback are not provided by the Rust launcher.
+Open Settings → Sources to allow TV listings or refresh media. TV listings provide recommendations and Watch Next entries published by installed Android TV apps. Jellyfin account setup remains in the Jellyfin app. Eligible Jellyfin resume items can appear through Watch Next. Direct server pairing and playback are not provided by the Rust launcher. TMDB shelves use the build-time `TMDB_ACCESS_TOKEN` from the repository-root `.env` file.
 
 The optional Home button fallback needs Display over other apps and the Screenroom Home button accessibility service. The fallback can open Screenroom when Google TV Home comes to the foreground. It does not retrieve window contents or intercept remote keys. Internet access loads artwork and TMDB discovery.
 
@@ -28,4 +28,4 @@ The Xiaomi MiTV-AFMU0 on Android 14 continued opening Google TV Home after a pre
 
 ## Artwork credentials
 
-A TMDB Read Access Token can be entered in Settings → Sources. A token can also be embedded in a personal build, which places it in the APK. Do not distribute token-bearing APKs. Ordinary release and upgrade builds omit a build-time token unless the documented personal-build option is explicitly used.
+The build reads `TMDB_ACCESS_TOKEN` from the repository-root `.env` file for every variant. The value is embedded in the APK. Rebuild and reinstall after changing it.

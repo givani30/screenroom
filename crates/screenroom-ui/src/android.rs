@@ -345,22 +345,3 @@ pub fn artwork_cache_dir() -> Option<std::path::PathBuf> {
         .ok()
         .map(Into::into)
 }
-
-pub fn save_tmdb_token(value: &str) -> Result<(), String> {
-    with_env(|env| {
-        let activity = activity(env)?;
-        let value = env.new_string(value).map_err(|error| error.to_string())?;
-        let saved = env
-            .call_method(
-                &activity,
-                jni_str!("saveTmdbToken"),
-                jni_sig!("(Ljava/lang/String;)Z"),
-                &[JValue::Object(&value)],
-            )
-            .and_then(|result| result.z())
-            .map_err(|error| error.to_string())?;
-        saved
-            .then_some(())
-            .ok_or_else(|| "Could not save TMDB token".into())
-    })
-}

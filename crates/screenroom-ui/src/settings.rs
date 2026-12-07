@@ -97,7 +97,6 @@ pub enum Control {
     RestoreHidden,
     Listings,
     Refresh,
-    TmdbToken,
     ChooseHome,
     Overlay,
     Accessibility,
@@ -123,7 +122,7 @@ impl Control {
             ),
             Self::Sources => (
                 "Sources",
-                Some("TV listings, TMDB token, and refresh"),
+                Some("TV listings and media refresh"),
                 Trailing::Chevron,
             ),
             Self::Credits => (
@@ -201,11 +200,6 @@ impl Control {
                 Some("Read Watch Next, Stremio, and SmartTube channels"),
                 Trailing::Chevron,
             ),
-            Self::TmdbToken => (
-                "TMDB access token",
-                Some("Enable Trending Movies, TV, and artwork matching"),
-                Trailing::Chevron,
-            ),
             Self::Refresh => (
                 "Refresh media",
                 Some("Reload TV listings and TMDB trending shelves"),
@@ -252,7 +246,7 @@ const SYSTEM_CONTROLS: &[Control] = &[
     Control::Android,
 ];
 
-pub const SOURCES: &[Control] = &[Control::Listings, Control::TmdbToken, Control::Refresh];
+pub const SOURCES: &[Control] = &[Control::Listings, Control::Refresh];
 pub const HOME_BUTTON: &[Control] = &[
     Control::ChooseHome,
     Control::Overlay,
@@ -821,8 +815,6 @@ impl crate::Home {
                 Control::Android => crate::android::open_settings(),
                 #[cfg(target_os = "android")]
                 Control::Listings => crate::android::request_listings_permission(),
-                #[cfg(target_os = "android")]
-                Control::TmdbToken => self.open_tmdb_token(window, cx),
                 #[cfg(target_os = "android")]
                 Control::Refresh => {
                     self.refresh_listings(window, cx);

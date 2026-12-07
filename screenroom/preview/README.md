@@ -26,7 +26,7 @@ The preview accepts `screenroomGraphicsBackend=auto`, `vulkan`, or `gles`. Vulka
 
 ## Credentials and assets
 
-A local token can be provided to the debug preview with `SCREENROOM_PREVIEW_TMDB_TOKEN`. An optimized personal preview can read a token file through `-PscreenroomPersonalTmdbTokenFile=/path/to/env`. Files may define `TMDB_ACCESS_TOKEN` or the legacy `TVDB_LOCAL_ACCESS_TOKEN` name. Token-bearing APKs contain the credential. The normal optimized preview omits a build-time token.
+Place `TMDB_ACCESS_TOKEN` in the ignored repository-root `.env` file. Every debug, release, side-by-side, and same-package APK build reads that value and embeds it. If `.env` or the key is absent, the APK builds without TMDB shelves. The token can be changed only by rebuilding and installing the APK. Never commit `.env`.
 
 The preview uses shared resources from `screenroom/app`, including launcher artwork, font assets, and license notices. The GPUI UI also embeds the app backdrop and Instrument Serif by source path. Keep these Kotlin resources and their attribution when maintaining the Rust build.
 
