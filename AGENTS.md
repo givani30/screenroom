@@ -14,5 +14,5 @@
 - Keep platform-independent behavior in `crates/screenroom-core`; it must not depend on GPUI, JNI or Android APIs.
 - Keep Android glue in the Kotlin host (`screenroom/preview` and `screenroom/shared`) and behind coarse JNI calls.
 - Shared GPUI views live in `crates/screenroom-ui`; keep the Linux entry point usable for navigation and layout checks.
-- Record build identifiers, checks, device observations and remaining gaps in `screenroom/preview/README.md` as milestones land.
-- Update `rust_execution.md` checkboxes only when the stated acceptance evidence exists.
+- Record build identifiers, checks, device observations and remaining gaps in `screenroom/preview/README.md`.
+- Treat `screenroom/preview/legacy-data.md` as the upgrade and recovery runbook. Do not claim cutover acceptance until its device checks have been completed.
