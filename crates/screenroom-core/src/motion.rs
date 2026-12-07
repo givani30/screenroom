@@ -187,10 +187,7 @@ impl Spring1D {
         };
         let sample_time = now + lead;
         if sample_time > last {
-            let total_dt = sample_time
-                .duration_since(last)
-                .as_secs_f32()
-                .min(0.1);
+            let total_dt = sample_time.duration_since(last).as_secs_f32().min(0.1);
             self.integrate(total_dt);
             self.last_sample = Some(sample_time);
         }
@@ -304,7 +301,13 @@ impl ColorLerp {
         self.started = None;
     }
 
-    pub fn retarget(&mut self, target: [f32; 3], now: Instant, lead: Duration, reduce_motion: bool) {
+    pub fn retarget(
+        &mut self,
+        target: [f32; 3],
+        now: Instant,
+        lead: Duration,
+        reduce_motion: bool,
+    ) {
         if color_close(self.target, target) {
             return;
         }
@@ -428,13 +431,21 @@ mod tests {
         assert!(at_mid[0] > 0.5 && at_mid[0] < 0.99);
 
         color.retarget([0.0, 0.0, 1.0], mid, MotionTokens::FRAME_LEAD, false);
-        let next = color.sample(mid + Duration::from_millis(16), MotionTokens::FRAME_LEAD, false);
+        let next = color.sample(
+            mid + Duration::from_millis(16),
+            MotionTokens::FRAME_LEAD,
+            false,
+        );
         assert!(
             (next[0] - at_mid[0]).abs() < 0.25 && next[2] > 0.0,
             "Retargeted color should transition smoothly from live value: mid={at_mid:?}, next={next:?}"
         );
 
-        let done = color.sample(mid + Duration::from_millis(450), MotionTokens::FRAME_LEAD, false);
+        let done = color.sample(
+            mid + Duration::from_millis(450),
+            MotionTokens::FRAME_LEAD,
+            false,
+        );
         assert_eq!(done, [0.0, 0.0, 1.0]);
         assert!(color.is_settled());
     }

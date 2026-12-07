@@ -297,9 +297,7 @@ fn is_non_character_keycode(key_code: i32) -> bool {
             | AKEYCODE_MOVE_HOME
             | AKEYCODE_MOVE_END
             | AKEYCODE_INSERT
-            | AKEYCODE_F1..=AKEYCODE_F12
-            | AKEYCODE_NUM_LOCK
-            | AKEYCODE_NUMPAD_ENTER
+            | AKEYCODE_F1..=AKEYCODE_F12 | AKEYCODE_NUM_LOCK | AKEYCODE_NUMPAD_ENTER
     )
 }
 

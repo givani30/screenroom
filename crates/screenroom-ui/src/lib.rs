@@ -1,9 +1,9 @@
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc, time::Instant};
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Image, ImageFormat, ImageSource, KeyDownEvent, KeyUpEvent,
-    Pixels, Point, Render, ScrollHandle, Subscription, Window, WindowOptions, div,
-    linear_color_stop, linear_gradient, point, prelude::*, px, rems, rgb, rgba,
+    App, Context, Entity, FocusHandle, Image, ImageSource, KeyDownEvent, KeyUpEvent, Pixels, Point,
+    Render, ScrollHandle, Subscription, Window, WindowOptions, div, linear_color_stop,
+    linear_gradient, point, prelude::*, px, rems, rgb, rgba,
 };
 use gpui_kit::component::{
     Root, Theme, ThemeMode,
@@ -33,6 +33,7 @@ mod modals;
 mod settings;
 mod shelves;
 mod tile_bake;
+mod wallpapers;
 
 pub(crate) use modals::modal_button;
 pub(crate) use shelves::{focus_ring, same_image};
@@ -134,6 +135,7 @@ pub(crate) struct Home {
     ambient_accent: ColorLerp,
     ambient_shadow: ColorLerp,
     artwork: ImageSource,
+    active_wallpaper: String,
     hero_backdrop: Entity<hero::HeroBackdrop>,
     hero_stage: Entity<hero_stage::HeroStage>,
     #[cfg(target_os = "linux")]
@@ -254,32 +256,8 @@ impl Home {
                 }
             }
         });
-        let earth_bytes =
-            include_bytes!("../../../screenroom/app/src/main/res/drawable-nodpi/backdrop.jpg");
-        #[cfg(target_os = "android")]
-        let (fallback_artwork, earth_palette) = artwork::decode_earth(earth_bytes)
-            .map(|(image, palette)| (ImageSource::Render(image), palette))
-            .unwrap_or_else(|| {
-                (
-                    ImageSource::Image(Arc::new(Image::from_bytes(
-                        ImageFormat::Jpeg,
-                        earth_bytes.to_vec(),
-                    ))),
-                    AmbientPalette::neutral(),
-                )
-            });
-        #[cfg(not(target_os = "android"))]
-        let (fallback_artwork, earth_palette) = (
-            ImageSource::Image(Arc::new(Image::from_bytes(
-                ImageFormat::Jpeg,
-                earth_bytes.to_vec(),
-            ))),
-            AmbientPalette {
-                accent: [0.48, 0.66, 0.86],
-                glow_tint: [0.07, 0.12, 0.21],
-                shadow: [0.02, 0.04, 0.08],
-            },
-        );
+        let default_wallpaper = wallpapers::default_preset();
+        let (fallback_artwork, earth_palette) = Self::decode_wallpaper(default_wallpaper);
         let hero_backdrop =
             cx.new(|_| hero::HeroBackdrop::new(fallback_artwork.clone(), earth_palette));
         let hero_stage = cx.new(|_| hero_stage::HeroStage::new());
@@ -295,6 +273,7 @@ impl Home {
             ambient_accent: ColorLerp::new(earth_palette.accent, MotionTokens::AMBIENT_COLOR),
             ambient_shadow: ColorLerp::new(earth_palette.shadow, MotionTokens::HERO_FADE),
             artwork: fallback_artwork,
+            active_wallpaper: default_wallpaper.id.to_owned(),
             hero_backdrop,
             hero_stage,
             #[cfg(target_os = "linux")]
@@ -422,6 +401,7 @@ impl Home {
                                 home.launcher.restore_favorites(favorites);
                                 home.preferences = snapshot.settings;
                                 home.sync_clock(cx);
+                                home.sync_wallpaper(cx);
                                 home.loaded_preferences = true;
                             }
                             home.sync_shelves();
@@ -589,6 +569,43 @@ impl Home {
         }
         self.navigation.replace_shelves(self.shelves.clone());
         self.scroll_to_focus();
+    }
+
+    fn decode_wallpaper(preset: &wallpapers::WallpaperPreset) -> (ImageSource, AmbientPalette) {
+        #[cfg(target_os = "android")]
+        return artwork::decode_earth(preset.bytes)
+            .map(|(image, palette)| (ImageSource::Render(image), palette))
+            .unwrap_or_else(|| {
+                (
+                    ImageSource::Image(Arc::new(Image::from_bytes(
+                        preset.format,
+                        preset.bytes.to_vec(),
+                    ))),
+                    preset.palette,
+                )
+            });
+        #[cfg(not(target_os = "android"))]
+        (
+            ImageSource::Image(Arc::new(Image::from_bytes(
+                preset.format,
+                preset.bytes.to_vec(),
+            ))),
+            preset.palette,
+        )
+    }
+
+    pub(crate) fn sync_wallpaper(&mut self, cx: &mut Context<Self>) {
+        let preset = wallpapers::preset(&self.preferences.wallpaper);
+        if self.active_wallpaper == preset.id {
+            return;
+        }
+        let (artwork, palette) = Self::decode_wallpaper(preset);
+        self.artwork = artwork.clone();
+        self.earth_palette = palette;
+        self.active_wallpaper = preset.id.to_owned();
+        self.hero_backdrop.update(cx, |backdrop, cx| {
+            backdrop.set_fallback(artwork, palette, cx);
+        });
     }
 
     pub(crate) fn save_favorites(&mut self, cx: &mut Context<Self>) {

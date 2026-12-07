@@ -1,7 +1,7 @@
 use std::collections::HashMap;
-use std::time::Instant;
 #[cfg(target_os = "android")]
 use std::sync::LazyLock;
+use std::time::Instant;
 #[cfg(target_os = "android")]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -29,12 +29,12 @@ use tokio::sync::Mutex;
 #[cfg(target_os = "android")]
 use tokio_util::task::AbortOnDropHandle;
 
-#[cfg(target_os = "android")]
-use crate::{MEDIA_RUNTIME, android, artwork::Request};
 use crate::{
     Home,
     details_view::{self, DetailsAction, DetailsModel},
 };
+#[cfg(target_os = "android")]
+use crate::{MEDIA_RUNTIME, android, artwork::Request};
 
 #[cfg(target_os = "android")]
 static MATCH_CACHE: LazyLock<Mutex<Option<MatchCache>>> = LazyLock::new(|| Mutex::new(None));
@@ -196,7 +196,9 @@ impl Catalog {
             actions.push(DetailsAction::PlayStremio);
         }
         if let Some(details) = &self.details {
-            for (label, package) in match_installed_providers(&details.watch_providers, installed_apps) {
+            for (label, package) in
+                match_installed_providers(&details.watch_providers, installed_apps)
+            {
                 // Skip duplicating the publisher if already offered as Resume.
                 if self
                     .details_listing
@@ -264,42 +266,43 @@ impl Catalog {
     ) -> impl gpui::IntoElement {
         let actions = self.actions(installed_apps);
         let selected_action = self.selected_action.min(actions.len().saturating_sub(1));
-        let (eyebrow, title, metadata, tagline, overview) = if let Some(entry) = self.details_entry.as_ref() {
-            let details = self.details.as_ref();
-            let eyebrow = if let Some((_, publisher)) = &self.details_listing {
-                format!("Continue Watching  ·  {publisher}")
+        let (eyebrow, title, metadata, tagline, overview) =
+            if let Some(entry) = self.details_entry.as_ref() {
+                let details = self.details.as_ref();
+                let eyebrow = if let Some((_, publisher)) = &self.details_listing {
+                    format!("Continue Watching  ·  {publisher}")
+                } else {
+                    match entry.kind {
+                        Kind::Movie => "Trending Movie".into(),
+                        Kind::Tv => "Trending Series".into(),
+                    }
+                };
+                let genres = details
+                    .map(|details| details.genres.as_slice())
+                    .filter(|genres| !genres.is_empty())
+                    .unwrap_or(entry.genres.as_slice());
+                let metadata = editorial_metadata_line(
+                    entry.year,
+                    details.and_then(|details| {
+                        details
+                            .runtime_minutes
+                            .map(|minutes| (minutes, details.last_episode_runtime))
+                    }),
+                    details.and_then(|details| details.seasons),
+                    entry.kind == Kind::Tv,
+                    genres,
+                    entry.rating,
+                );
+                (
+                    eyebrow,
+                    entry.title.clone(),
+                    metadata,
+                    details.and_then(|details| details.tagline.clone()),
+                    entry.overview.clone(),
+                )
             } else {
-                match entry.kind {
-                    Kind::Movie => "Trending Movie".into(),
-                    Kind::Tv => "Trending Series".into(),
-                }
+                (String::new(), String::new(), String::new(), None, None)
             };
-            let genres = details
-                .map(|details| details.genres.as_slice())
-                .filter(|genres| !genres.is_empty())
-                .unwrap_or(entry.genres.as_slice());
-            let metadata = editorial_metadata_line(
-                entry.year,
-                details.and_then(|details| {
-                    details
-                        .runtime_minutes
-                        .map(|minutes| (minutes, details.last_episode_runtime))
-                }),
-                details.and_then(|details| details.seasons),
-                entry.kind == Kind::Tv,
-                genres,
-                entry.rating,
-            );
-            (
-                eyebrow,
-                entry.title.clone(),
-                metadata,
-                details.and_then(|details| details.tagline.clone()),
-                entry.overview.clone(),
-            )
-        } else {
-            (String::new(), String::new(), String::new(), None, None)
-        };
         #[cfg(target_os = "android")]
         let loading = self.details_task.is_some();
         #[cfg(not(target_os = "android"))]

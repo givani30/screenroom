@@ -80,6 +80,30 @@ impl HeroBackdrop {
         }
     }
 
+    pub fn set_fallback(
+        &mut self,
+        fallback: ImageSource,
+        palette: AmbientPalette,
+        cx: &mut Context<Self>,
+    ) {
+        if same_image(&Some(self.fallback.clone()), &Some(fallback.clone())) {
+            return;
+        }
+        self.fallback = fallback;
+        if self.target.is_none() {
+            let now = Instant::now();
+            let reduce_motion = cx.reduce_motion();
+            let glow_target = if self.glow_enabled {
+                palette.glow_tint
+            } else {
+                AmbientPalette::neutral().glow_tint
+            };
+            self.ambient_glow
+                .retarget(glow_target, now, FIRST_FRAME_LEAD, reduce_motion);
+        }
+        cx.notify();
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn set_state(
         &mut self,

@@ -291,9 +291,7 @@ fn youtube_id(uri: &str) -> Option<&str> {
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
-    value
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
 fn push_unique(items: &mut Vec<String>, item: String) {

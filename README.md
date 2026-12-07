@@ -26,4 +26,4 @@ For Linux development, run the shared GPUI fixture with `cargo run --locked -p s
 
 ## License and credits
 
-Screenroom source code is licensed under the [GNU General Public License, version 3 only](LICENSE) (GPL-3.0-only). Copyright © 2026 Givani Boekestijn. Third-party components retain their respective licenses and notices. Manrope and Instrument Serif use their bundled SIL Open Font Licenses. The Earth backdrop is distributed under the [Unsplash License](https://unsplash.com/license). App icons and media artwork belong to their respective owners.
+Screenroom's own source code is licensed under the [GNU General Public License, version 3 only](LICENSE) (GPL-3.0-only). Copyright © 2026 Givani Boekestijn. Third-party components retain their respective licenses and notices. Manrope and Instrument Serif use their bundled SIL Open Font Licenses. The Earth backdrop is distributed under the [Unsplash License](https://unsplash.com/license). App icons and media artwork belong to their respective owners.

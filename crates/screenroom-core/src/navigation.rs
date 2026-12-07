@@ -41,6 +41,7 @@ pub enum Route {
     HomeRows,
     Sources,
     HomeButton,
+    Wallpaper,
     Credits,
     Details(String),
     ContextActions(Focus),

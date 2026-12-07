@@ -16,6 +16,7 @@ pub struct Preferences {
     pub compact_ui: bool,
     pub clock24: bool,
     pub glow: bool,
+    pub wallpaper: String,
     pub hidden_rows: BTreeSet<String>,
     pub discovery_row_order: Vec<String>,
     pub hidden_listings: BTreeMap<String, i64>,
@@ -27,6 +28,7 @@ impl Default for Preferences {
             compact_ui: false,
             clock24: true,
             glow: true,
+            wallpaper: crate::wallpapers::DEFAULT_WALLPAPER_ID.to_owned(),
             hidden_rows: BTreeSet::new(),
             discovery_row_order: DISCOVERY.map(str::to_owned).to_vec(),
             hidden_listings: BTreeMap::new(),
@@ -91,9 +93,11 @@ pub enum Control {
     Clock,
     Scale,
     Glow,
+    Wallpaper,
     Android,
     Credits,
     Row(&'static str),
+    WallpaperPreset(&'static str),
     RestoreHidden,
     Listings,
     Refresh,
@@ -170,6 +174,29 @@ impl Control {
                     active: preferences.glow,
                 },
             ),
+            Self::Wallpaper => {
+                let preset = crate::wallpapers::preset(&preferences.wallpaper);
+                (
+                    "Wallpaper",
+                    Some("Choose Home backdrop preset"),
+                    Trailing::Pill {
+                        label: preset.name,
+                        active: true,
+                    },
+                )
+            }
+            Self::WallpaperPreset(id) => {
+                let preset = crate::wallpapers::preset(id);
+                let active = crate::wallpapers::preset(&preferences.wallpaper).id == preset.id;
+                (
+                    preset.name,
+                    Some(preset.set),
+                    Trailing::Pill {
+                        label: if active { "Active" } else { "Select" },
+                        active,
+                    },
+                )
+            }
             Self::Android => (
                 "Android Settings",
                 Some("Network, display, and device preferences"),
@@ -254,6 +281,7 @@ const SYSTEM_CONTROLS: &[Control] = &[
     Control::Clock,
     Control::Scale,
     Control::Glow,
+    Control::Wallpaper,
     Control::Android,
 ];
 
@@ -651,13 +679,19 @@ pub fn element(
             )
         })
         .when(title == "Credits", |panel| {
-            panel.child(info_card([
+            let mut lines = vec![
                 "This product uses the TMDB API but is not endorsed or certified by TMDB.".into(),
                 "Digital availability data from JustWatch.".into(),
                 "Artwork and titles belong to their respective providers.".into(),
                 "Manrope and Instrument Serif are bundled under the SIL Open Font License.".into(),
-                "The Earth backdrop is distributed under the Unsplash License.".into(),
-            ]))
+                "Bundled wallpapers are distributed under the Unsplash License (https://unsplash.com/license).".into(),
+            ];
+            lines.extend(
+                crate::wallpapers::PRESETS
+                    .iter()
+                    .map(|preset| preset.credit.to_owned()),
+            );
+            panel.child(info_card(lines))
         })
         .when(!extra_lines.is_empty(), |panel| {
             panel.child(info_card(extra_lines))
@@ -686,6 +720,13 @@ impl crate::Home {
             ),
             Route::Sources => ("Sources", SOURCES.to_vec()),
             Route::HomeButton => ("Home button", HOME_BUTTON.to_vec()),
+            Route::Wallpaper => (
+                "Wallpaper",
+                crate::wallpapers::PRESETS
+                    .iter()
+                    .map(|preset| Control::WallpaperPreset(preset.id))
+                    .collect(),
+            ),
             Route::Credits => ("Credits", Vec::new()),
             _ => return None,
         })
@@ -698,12 +739,16 @@ impl crate::Home {
     ) {
         #[cfg(target_os = "android")]
         let inspect_home = route == screenroom_core::navigation::Route::HomeButton;
+        let is_wallpaper = route == screenroom_core::navigation::Route::Wallpaper;
         self.navigation.open(route);
         self.route_transition = Some(std::time::Instant::now());
-        self.settings_select = self
-            .settings_controls()
-            .and_then(|(_, controls)| controls.first().copied())
-            .unwrap_or(Control::Favorites);
+        self.settings_select = if is_wallpaper {
+            Control::WallpaperPreset(crate::wallpapers::preset(&self.preferences.wallpaper).id)
+        } else {
+            self.settings_controls()
+                .and_then(|(_, controls)| controls.first().copied())
+                .unwrap_or(Control::Favorites)
+        };
         #[cfg(target_os = "android")]
         if inspect_home {
             self.refresh_home_status(cx);
@@ -820,6 +865,7 @@ impl crate::Home {
                     Route::HomeRows => Control::Rows,
                     Route::Sources => Control::Sources,
                     Route::HomeButton => Control::HomeButton,
+                    Route::Wallpaper => Control::Wallpaper,
                     Route::Credits => Control::Credits,
                     _ => Control::Favorites,
                 };
@@ -835,7 +881,12 @@ impl crate::Home {
                 Control::Rows => self.open_settings(Route::HomeRows, cx),
                 Control::Sources => self.open_settings(Route::Sources, cx),
                 Control::HomeButton => self.open_settings(Route::HomeButton, cx),
+                Control::Wallpaper => self.open_settings(Route::Wallpaper, cx),
                 Control::Credits => self.open_settings(Route::Credits, cx),
+                Control::WallpaperPreset(id) => {
+                    self.preferences.wallpaper = id.to_owned();
+                    self.apply_settings(cx);
+                }
                 Control::Clock => {
                     self.preferences.clock24 = !self.preferences.clock24;
                     self.apply_settings(cx);
@@ -895,6 +946,7 @@ impl crate::Home {
         #[cfg(target_os = "android")]
         crate::android::save_settings(&self.preferences);
         self.sync_clock(cx);
+        self.sync_wallpaper(cx);
         self.sync_shelves();
         cx.notify();
     }

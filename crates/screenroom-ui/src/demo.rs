@@ -58,7 +58,11 @@ fn listing(
 
 /// Builds a lightweight 160x90 scenic gradient BMP and extracts its real
 /// `AmbientPalette` through `screenroom_core::color::extract_ambient_bgra`.
-fn cinema_art(top_left: [u8; 3], mid: [u8; 3], bottom_right: [u8; 3]) -> (ImageSource, AmbientPalette) {
+fn cinema_art(
+    top_left: [u8; 3],
+    mid: [u8; 3],
+    bottom_right: [u8; 3],
+) -> (ImageSource, AmbientPalette) {
     const W: u32 = 160;
     const H: u32 = 90;
     let mut bgra = vec![0u8; (W * H * 4) as usize];
@@ -163,7 +167,9 @@ pub fn install(home: &mut Home) {
             Some("2"),
             Some("4"),
             Some("Woe's Hollow"),
-            Some("Mark leads an office team whose memories have been surgically divided between their work and personal lives."),
+            Some(
+                "Mark leads an office team whose memories have been surgically divided between their work and personal lives.",
+            ),
         ),
         listing(
             "tv:netflix:watch_next:1",
@@ -177,7 +183,9 @@ pub fn install(home: &mut Home) {
             None,
             None,
             None,
-            Some("A linguist works with the military to communicate with mysterious alien spacecraft after twelve vessels touch down across the globe."),
+            Some(
+                "A linguist works with the military to communicate with mysterious alien spacecraft after twelve vessels touch down across the globe.",
+            ),
         ),
         listing(
             "tv:netflix:watch_next:2",
@@ -191,7 +199,9 @@ pub fn install(home: &mut Home) {
             Some("1"),
             Some("10"),
             Some("One Way Out"),
-            Some("In an era filled with danger, deception and intrigue, Cassian Andor embarks on a path destined to turn him into a rebel hero."),
+            Some(
+                "In an era filled with danger, deception and intrigue, Cassian Andor embarks on a path destined to turn him into a rebel hero.",
+            ),
         ),
         // Duplicate normalized title with Watch Next above to verify deduplication.
         listing(
@@ -220,7 +230,9 @@ pub fn install(home: &mut Home) {
             Some("1"),
             Some("7"),
             Some("Secret Number"),
-            Some("Twelve contestants face off in a week-long battle of wits, strategy, and shifting alliances for the ultimate prize."),
+            Some(
+                "Twelve contestants face off in a week-long battle of wits, strategy, and shifting alliances for the ultimate prize.",
+            ),
         ),
         listing(
             "tv:stremio:preview:2",
@@ -234,7 +246,9 @@ pub fn install(home: &mut Home) {
             Some("2"),
             Some("3"),
             Some("Solo"),
-            Some("In a ruined and toxic future, thousands live in a giant silo deep underground with strict rules meant to protect them."),
+            Some(
+                "In a ruined and toxic future, thousands live in a giant silo deep underground with strict rules meant to protect them.",
+            ),
         ),
         listing(
             "tv:smarttube:preview:1",
@@ -248,7 +262,9 @@ pub fn install(home: &mut Home) {
             None,
             None,
             None,
-            Some("An engineering deep dive into large-format celluloid optics, dynamic range, and theater calibration."),
+            Some(
+                "An engineering deep dive into large-format celluloid optics, dynamic range, and theater calibration.",
+            ),
         ),
         listing(
             "tv:smarttube:preview:2",
@@ -262,7 +278,9 @@ pub fn install(home: &mut Home) {
             None,
             None,
             None,
-            Some("Why ten-foot typography, restrained motion, and dark atmospheric palettes age better than loud tiles."),
+            Some(
+                "Why ten-foot typography, restrained motion, and dark atmospheric palettes age better than loud tiles.",
+            ),
         ),
         listing(
             "tv:smarttube:preview:3",
@@ -276,7 +294,9 @@ pub fn install(home: &mut Home) {
             None,
             None,
             None,
-            Some("How tile memory, overdraw, and shader complexity govern 60 Hz frame pacing on embedded TV hardware."),
+            Some(
+                "How tile memory, overdraw, and shader complexity govern 60 Hz frame pacing on embedded TV hardware.",
+            ),
         ),
     ];
 
@@ -496,14 +516,46 @@ pub fn install(home: &mut Home) {
 
     // Assign distinct card and hero artwork & extracted palettes to listings too.
     let listing_art = [
-        ("tv:jellyfin:watch_next:1", cinema_art([22, 82, 86], [56, 154, 148], [16, 30, 38]), cinema_art([46, 118, 122], [94, 192, 184], [22, 42, 52]).0),
-        ("tv:netflix:watch_next:1", cinema_art([52, 74, 92], [118, 142, 160], [22, 28, 36]), cinema_art([88, 52, 74], [168, 92, 126], [30, 20, 32]).0),
-        ("tv:netflix:watch_next:2", cinema_art([116, 54, 24], [192, 106, 44], [32, 20, 16]), cinema_art([76, 88, 34], [156, 174, 62], [26, 30, 16]).0),
-        ("tv:stremio:preview:1", cinema_art([112, 28, 56], [184, 62, 92], [28, 16, 26]), cinema_art([56, 38, 108], [122, 88, 192], [20, 18, 42]).0),
-        ("tv:stremio:preview:2", cinema_art([74, 68, 42], [148, 134, 78], [26, 24, 18]), cinema_art([42, 74, 68], [86, 152, 138], [18, 30, 28]).0),
-        ("tv:smarttube:preview:1", cinema_art([126, 72, 24], [198, 134, 52], [32, 22, 14]), cinema_art([102, 42, 34], [184, 88, 66], [28, 18, 16]).0),
-        ("tv:smarttube:preview:2", cinema_art([30, 56, 98], [76, 124, 186], [16, 24, 42]), cinema_art([46, 42, 112], [104, 94, 198], [20, 18, 44]).0),
-        ("tv:smarttube:preview:3", cinema_art([28, 92, 64], [66, 166, 114], [16, 34, 26]), cinema_art([36, 78, 96], [82, 154, 182], [18, 30, 38]).0),
+        (
+            "tv:jellyfin:watch_next:1",
+            cinema_art([22, 82, 86], [56, 154, 148], [16, 30, 38]),
+            cinema_art([46, 118, 122], [94, 192, 184], [22, 42, 52]).0,
+        ),
+        (
+            "tv:netflix:watch_next:1",
+            cinema_art([52, 74, 92], [118, 142, 160], [22, 28, 36]),
+            cinema_art([88, 52, 74], [168, 92, 126], [30, 20, 32]).0,
+        ),
+        (
+            "tv:netflix:watch_next:2",
+            cinema_art([116, 54, 24], [192, 106, 44], [32, 20, 16]),
+            cinema_art([76, 88, 34], [156, 174, 62], [26, 30, 16]).0,
+        ),
+        (
+            "tv:stremio:preview:1",
+            cinema_art([112, 28, 56], [184, 62, 92], [28, 16, 26]),
+            cinema_art([56, 38, 108], [122, 88, 192], [20, 18, 42]).0,
+        ),
+        (
+            "tv:stremio:preview:2",
+            cinema_art([74, 68, 42], [148, 134, 78], [26, 24, 18]),
+            cinema_art([42, 74, 68], [86, 152, 138], [18, 30, 28]).0,
+        ),
+        (
+            "tv:smarttube:preview:1",
+            cinema_art([126, 72, 24], [198, 134, 52], [32, 22, 14]),
+            cinema_art([102, 42, 34], [184, 88, 66], [28, 18, 16]).0,
+        ),
+        (
+            "tv:smarttube:preview:2",
+            cinema_art([30, 56, 98], [76, 124, 186], [16, 24, 42]),
+            cinema_art([46, 42, 112], [104, 94, 198], [20, 18, 44]).0,
+        ),
+        (
+            "tv:smarttube:preview:3",
+            cinema_art([28, 92, 64], [66, 166, 114], [16, 34, 26]),
+            cinema_art([36, 78, 96], [82, 154, 182], [18, 30, 38]).0,
+        ),
     ];
     for (id, (source, palette), card_source) in listing_art {
         home.demo_tiles.insert(id.into(), card_source);

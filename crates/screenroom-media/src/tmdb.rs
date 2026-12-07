@@ -879,7 +879,12 @@ mod tests {
             {"id":42,"media_type":"movie","title":"Dune","release_date":"2021-10-22","genre_ids":[878,12,18,28]}
         ]}"#;
         let titles = serde_json::from_str::<Titles>(response).unwrap().results;
-        let entry = titles.into_iter().next().unwrap().entry(Kind::Movie).unwrap();
+        let entry = titles
+            .into_iter()
+            .next()
+            .unwrap()
+            .entry(Kind::Movie)
+            .unwrap();
         assert_eq!(entry.genres, vec!["Sci-Fi", "Adventure", "Drama"]);
 
         // Legacy cached entries without a `genres` field must still deserialize.

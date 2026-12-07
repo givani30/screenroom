@@ -188,7 +188,12 @@ impl Home {
         )
     }
 
-    pub(crate) fn open_drawer(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_drawer(
+        &mut self,
+        route: Route,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.drawer.press = None;
         self.drawer.scroll.scroll_to_item(0);
         self.search

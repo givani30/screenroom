@@ -216,9 +216,15 @@ mod tests {
     #[test]
     fn monochrome_and_black_images_fall_back_to_neutral() {
         let gray = solid_bgra(120, 120, 120, 64, 36);
-        assert_eq!(extract_ambient_bgra(&gray, 64, 36), AmbientPalette::neutral());
+        assert_eq!(
+            extract_ambient_bgra(&gray, 64, 36),
+            AmbientPalette::neutral()
+        );
 
         let black = solid_bgra(4, 4, 4, 64, 36);
-        assert_eq!(extract_ambient_bgra(&black, 64, 36), AmbientPalette::neutral());
+        assert_eq!(
+            extract_ambient_bgra(&black, 64, 36),
+            AmbientPalette::neutral()
+        );
     }
 }

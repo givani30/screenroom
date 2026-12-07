@@ -154,7 +154,14 @@ mod tests {
     fn editorial_metadata_formats_seasons_and_star_rating() {
         let genres = ["Sci-Fi".to_owned(), "Drama".to_owned()];
         assert_eq!(
-            editorial_metadata_line(Some(2024), Some((52, false)), Some(2), true, &genres, Some(8.4)),
+            editorial_metadata_line(
+                Some(2024),
+                Some((52, false)),
+                Some(2),
+                true,
+                &genres,
+                Some(8.4)
+            ),
             "2024   ·   2 Seasons   ·   52 min per episode   ·   Sci-Fi, Drama   ·   ★ 8.4"
         );
     }
