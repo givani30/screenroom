@@ -2,6 +2,10 @@
 
 Screenroom is a remote-first Android TV launcher built with Rust and GPUI. It includes a favorites shelf, app drawer, Android TV publisher listings, TMDB discovery, and artwork previews. Jellyfin resume items can appear when Jellyfin publishes them to Android TV Watch Next.
 
+![Screenroom Rust launcher showing Favorites and Trending Movies](docs/rust-home.png)
+
+*Rust preview screenshot with Continue Watching rows hidden.*
+
 The default preview installs alongside an existing launcher as `local.screenroom.v2`. It has been tested on a Xiaomi MiTV AFMU0 running Android 14 with an ARMv7 Vulkan build. See the [TV setup guide](screenroom/README.md) before changing Home behavior.
 
 ## Build and try it
