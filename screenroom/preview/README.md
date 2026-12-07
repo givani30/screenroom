@@ -47,3 +47,14 @@ Sprint 5 release evidence recorded APK SHA-256 `98072ccee25825ee2a6838ba04693fec
 Favorites and paced hero active-frame p95 were 33.4 ms, and rapid hero was 16.7 ms. The GPU p95 target of 12 ms remains open. Forced GLES rendered black on the test device. TalkBack traversal and focus restoration still need device acceptance.
 
 Current-build drawer search and launch, live Watch Next and Jellyfin publication, real media launch and return focus, Stremio handoff, physical Home behavior, reboot, and HDMI-CEC still need confirmation on an available device. The earlier Kotlin recovery rehearsal in [legacy-data.md](legacy-data.md) remains historical guidance. The current personal installation has no Kotlin recovery app installed.
+
+
+### TMDB rows diagnosis (2026-12-07)
+
+The installed version 3 showed no TMDB rows, and Settings reported "Could not refresh TMDB trending titles" (both movie and TV fetches failed). The `.env` token was already compiled into that APK and into the release build, and it returned HTTP 200 from TMDB. The Rust host has no manual token page; the token comes only from `TMDB_ACCESS_TOKEN` in `.env` at build time. The fetch error had been swallowed, so `catalog.rs` now logs movie and TV trending failures with `log::error!`.
+
+The release build was rebuilt and installed in place over `local.screenroom` as version 4 (`-PscreenroomUpgradeVersionCode=4`, release, ARMv7, API 29). It was signed with the Android Debug keystore (certificate SHA-256 `a82ce86f186d07f233d7baf75bd244c3b46fc7519d78e52afa403a91afec5ad9`). The APK SHA-256 was `da51c694051f693cde4abac0363ac33651f0b34f298a12d12e43e410719e316a`. After launch, the TMDB rows displayed again, and logcat showed no TMDB errors. The root cause of the earlier failure was not identified. A transient network or DNS fault, or the 2.5 s request timeout, remain possible. If it recurs, the new logging will show the error.
+
+Remaining gap: a build with an empty or missing `TMDB_ACCESS_TOKEN` still succeeds silently without TMDB rows. Making that build fail loudly is not done yet.
+
+Build notes: the 85 MB debug APK installed very slowly over ADB, so use the release APK for device installs. Gradle needs `ANDROID_SDK_ROOT=/home/givanib/Android/Sdk` here to resolve the conflicting SDK variables, and `apksigner` lives under `Android/Sdk/build-tools/36.0.0`.

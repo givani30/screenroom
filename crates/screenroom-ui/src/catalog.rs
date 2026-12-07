@@ -372,6 +372,12 @@ impl Home {
                 },
             )
             .await;
+            if let Err(error) = &movies {
+                log::error!("TMDB trending movies failed: {error}");
+            }
+            if let Err(error) = &shows {
+                log::error!("TMDB trending shows failed: {error}");
+            }
             if movies.is_err() && shows.is_err() {
                 return Err("Could not refresh TMDB trending titles");
             }
