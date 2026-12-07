@@ -29,6 +29,7 @@ mod demo;
 mod details_view;
 mod hero;
 mod hero_stage;
+mod layout;
 mod settings;
 mod tile_bake;
 
@@ -651,9 +652,10 @@ impl Home {
         if self.navigation.route() == &Route::EditFavorites {
             return 1;
         }
-        let rem = window.rem_size().as_f32();
-        let available = window.viewport_size().width.as_f32() - rem * 5.5;
-        ((available + rem * 0.95) / (rem * 9.8)).floor().max(1.0) as usize
+        layout::drawer_columns(
+            window.viewport_size().width.as_f32(),
+            window.rem_size().as_f32(),
+        )
     }
 
     fn move_drawer_focus(
@@ -961,8 +963,12 @@ impl Home {
             let rem = window.rem_size().as_f32().max(1.0);
             self.navigation
                 .move_focus_vertical_spatial(direction, |row_id, index| {
-                    let card_w = if row_id == "favorites" { 7.875 } else { 12.375 };
-                    let stride = card_w + 0.875;
+                    let card_w = if row_id == "favorites" {
+                        layout::APP_CARD_WIDTH_REM
+                    } else {
+                        layout::MEDIA_CARD_WIDTH_REM
+                    };
+                    let stride = card_w + layout::SHELF_CARD_GAP_REM;
                     let scroll_x = self
                         .horizontal_scroll
                         .get(row_id)
@@ -985,13 +991,13 @@ impl Home {
         window: &Window,
     ) -> (f32, std::ops::Range<usize>) {
         let card_width = if shelf.id == "favorites" {
-            7.875
+            layout::APP_CARD_WIDTH_REM
         } else {
-            12.375
+            layout::MEDIA_CARD_WIDTH_REM
         };
         let row_width = (window.viewport_size().width - window.rem_size() * 4.5).max(px(0.0));
         let offset = scroll.map_or(px(0.0), |scroll| -scroll.offset().x);
-        let stride = window.rem_size() * (card_width + 0.875);
+        let stride = window.rem_size() * (card_width + layout::SHELF_CARD_GAP_REM);
         let first = ((offset / stride).floor() as usize).saturating_sub(2);
         let end = (((offset + row_width) / stride).ceil() as usize).saturating_add(2);
         (card_width, first..end)
@@ -1763,10 +1769,12 @@ fn card(
     shadow_rgb: [f32; 3],
 ) -> impl IntoElement {
     let (width, media) = match kind {
-        CardKind::App | CardKind::AppBanner | CardKind::Action => (7.875, false),
-        CardKind::Media => (12.375, true),
+        CardKind::App | CardKind::AppBanner | CardKind::Action => {
+            (layout::APP_CARD_WIDTH_REM, false)
+        }
+        CardKind::Media => (layout::MEDIA_CARD_WIDTH_REM, true),
     };
-    let height = width * 9.0 / 16.0;
+    let height = layout::card_height_rem(width);
     let t = elevation.clamp(0.0, 1.05);
     let has_artwork = artwork.is_some();
     let show_label = media || !has_artwork || matches!(kind, CardKind::Action);
@@ -1789,7 +1797,7 @@ fn card(
             card.h(rems(2.5)).px_3().flex_none()
         })
         .when(!baked_media, |card| {
-            card.rounded(rems(0.5625))
+            card.rounded(rems(layout::CARD_CORNER_RADIUS_REM))
                 .bg(rgb(if focused { 0x262d38 } else { 0x181d26 }))
         })
         .when_some(artwork, |card, artwork| {
@@ -1804,7 +1812,9 @@ fn card(
                         .absolute()
                         .inset_0()
                         .size_full()
-                        .when(!baked_media, |img| img.rounded(rems(0.5625)))
+                        .when(!baked_media, |img| {
+                            img.rounded(rems(layout::CARD_CORNER_RADIUS_REM))
+                        })
                         .object_fit(fit),
                 )
             } else {
@@ -1812,13 +1822,20 @@ fn card(
             }
         })
         .when(media && !baked_media, |card| {
-            card.child(div().absolute().inset_0().rounded(rems(0.5625)).bg(
-                linear_gradient(
-                    180.0,
-                    linear_color_stop(rgba(0x090c1200), 0.40),
-                    linear_color_stop(rgba(0x090c12dc), 1.0),
-                ),
-            ))
+            card.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(rems(layout::CARD_CORNER_RADIUS_REM))
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(rgba(0x090c1200), layout::MEDIA_SCRIM_START_FRACTION),
+                        linear_color_stop(
+                            rgba(u32::from(layout::MEDIA_SCRIM_MAX_ALPHA) | 0x090c1200),
+                            1.0,
+                        ),
+                    )),
+            )
         })
         .when(t > 0.05, |card| {
             card.when_some(source_badge, |card, badge| {
@@ -1879,7 +1896,9 @@ fn card(
                     }),
             )
         })
-        .when(t > 0.002, |card| card.child(focus_ring(0.5625, t)));
+        .when(t > 0.002, |card| {
+            card.child(focus_ring(layout::CARD_CORNER_RADIUS_REM, t))
+        });
 
     if matches!(kind, CardKind::Action) {
         return face.into_any_element();
@@ -1913,7 +1932,7 @@ fn card(
                 .right(rems(-expand_x))
                 .top(rems(-expand_y - lift_y))
                 .bottom(rems(-expand_y + lift_y))
-                .rounded(rems(0.5625))
+                .rounded(rems(layout::CARD_CORNER_RADIUS_REM))
                 .when(shadow_alpha > 0.01, |el| {
                     el.shadow(vec![
                         BoxShadow::new(px(0.0), px(5.0 * t), card_shadow)
@@ -2205,13 +2224,15 @@ impl Render for Home {
                 cx,
             );
         });
-        self.shelf_card_frame += 1;
-        let shelf_card_frame = self.shelf_card_frame;
         let show_backdrop = !matches!(self.navigation.route(), Route::Details(_));
         let show_home = matches!(
             self.navigation.route(),
             Route::Home | Route::AppActions(_) | Route::ContextActions(_) | Route::MoveFavorite(_)
         );
+        if show_home {
+            self.shelf_card_frame += 1;
+        }
+        let shelf_card_frame = self.shelf_card_frame;
         let view = div()
             .id("screenroom-home")
             .role(gpui::Role::Group)
@@ -2403,7 +2424,7 @@ impl Render for Home {
                                     div()
                                         .id(shelf.id.clone())
                                         .flex()
-                                        .gap(rems(0.875))
+                                        .gap(rems(layout::SHELF_CARD_GAP_REM))
                                         // Internal vertical & edge padding gives elevated cards
                                         // and soft drop shadows breathing room inside the scroll clip.
                                         .pt(rems(0.55))
@@ -2457,7 +2478,7 @@ impl Render for Home {
                                                 // ScrollHandle addresses row children by index.
                                                 return div().flex_none()
                                                     .w(rems(card_width))
-                                                    .h(rems(card_width * 9.0 / 16.0))
+                                                    .h(rems(layout::card_height_rem(card_width)))
                                                     .into_any_element();
                                             }
                                             let label = self
@@ -2510,6 +2531,9 @@ impl Render for Home {
                                                 _ => CardKind::Media,
                                             };
                                             let contents = if animating_card {
+                                                if let Some(cached) = cached_cards.get_mut(item) {
+                                                    cached.frame = shelf_card_frame;
+                                                }
                                                 card(
                                                     label,
                                                     focused,
@@ -2549,7 +2573,7 @@ impl Render for Home {
                                                     gpui::StyleRefinement::default()
                                                         .flex_none()
                                                         .w(rems(card_width))
-                                                        .h(rems(card_width * 9.0 / 16.0)),
+                                                        .h(rems(layout::card_height_rem(card_width))),
                                                 ).into_any_element()
                                             };
                                             Self::home_button(
@@ -2660,7 +2684,7 @@ impl Render for Home {
                                 .flex_col()
                                 .flex_1()
                                 .min_h_0()
-                                .gap(rems(0.95))
+                                .gap(rems(layout::DRAWER_COLUMN_GAP_REM))
                                 .pt(rems(0.4))
                                 .pb(rems(1.5))
                                 .px(rems(0.35))
@@ -2676,7 +2700,11 @@ impl Render for Home {
                                     )
                                 })
                                 .children(matches.chunks(columns).map(|row| {
-                                    div().flex().flex_none().gap(rems(0.95)).children(
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .gap(rems(layout::DRAWER_COLUMN_GAP_REM))
+                                        .children(
                                         row.iter().map(|app| {
                                             let focused =
                                                 self.drawer_selection.as_deref() == Some(&app.id);
@@ -2703,11 +2731,11 @@ impl Render for Home {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .when(!editing, |tile| {
-                                                    tile.max_w(px((viewport.width.as_f32()
-                                                        - window.rem_size().as_f32()
-                                                            * (6.2
-                                                                + 0.95 * (columns - 1) as f32))
-                                                        / columns as f32))
+                                                    tile.max_w(px(layout::drawer_tile_max_width_px(
+                                                        viewport.width.as_f32(),
+                                                        window.rem_size().as_f32(),
+                                                        columns,
+                                                    )))
                                                 })
                                                 .when(editing, |tile| tile.max_w(rems(36.0)))
                                                 .child(drawer_tile(
@@ -2895,7 +2923,7 @@ impl Render for Home {
                                 div()
                                     .id("move-favorites")
                                     .flex()
-                                    .gap(rems(0.875))
+                                    .gap(rems(layout::SHELF_CARD_GAP_REM))
                                     .py(rems(0.75))
                                     .px(rems(0.4))
                                     .overflow_x_scroll()
@@ -2955,10 +2983,12 @@ impl Render for Home {
             }
             _ => view,
         };
-        self.shelf_cards.retain(|_, cards| {
-            cards.retain(|_, card| card.frame == shelf_card_frame);
-            !cards.is_empty()
-        });
+        if show_home {
+            self.shelf_cards.retain(|_, cards| {
+                cards.retain(|_, card| card.frame == shelf_card_frame);
+                !cards.is_empty()
+            });
+        }
         let view = view.when_some(self.settings_controls(), |view, (title, controls)| {
             let mut extra_lines = Vec::new();
             #[cfg(target_os = "android")]

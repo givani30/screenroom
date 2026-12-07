@@ -1,6 +1,9 @@
 /// Pre-bakes the media card bottom scrim and antialiased rounded corners into a
 /// straight-alpha BGRA image buffer so GPUI can draw it as a single plain sprite.
 #[cfg(any(target_os = "android", test))]
+use crate::layout;
+
+#[cfg(any(target_os = "android", test))]
 pub(crate) fn bake_media_tile_bgra(pixels: &mut [u8], width: u32, height: u32) {
     let w = width as usize;
     let h = height as usize;
@@ -8,29 +11,32 @@ pub(crate) fn bake_media_tile_bgra(pixels: &mut [u8], width: u32, height: u32) {
         return;
     }
 
-    // Match card()'s bottom scrim: linear_gradient(180deg, 0x090c1200 @ 0.42, 0x090c12d8 @ 1.0).
+    // Keep the baked Android scrim aligned with card()'s GPUI gradient.
     let inv_h = 1.0 / height as f32;
     for y in 0..h {
         let frac = (y as f32 + 0.5) * inv_h;
-        if frac <= 0.42 {
+        if frac <= layout::MEDIA_SCRIM_START_FRACTION {
             continue;
         }
-        let t = ((frac - 0.42) / 0.58).clamp(0.0, 1.0);
-        let alpha = (t * (0xd8 as f32 / 255.0) * 256.0).round() as u32;
+        let t = ((frac - layout::MEDIA_SCRIM_START_FRACTION)
+            / (1.0 - layout::MEDIA_SCRIM_START_FRACTION))
+            .clamp(0.0, 1.0);
+        let smooth_t = t * t * (3.0 - 2.0 * t);
+        let alpha =
+            (smooth_t * (layout::MEDIA_SCRIM_MAX_ALPHA as f32 / 255.0) * 256.0).round() as u32;
         if alpha == 0 {
             continue;
         }
         let inv = 256 - alpha;
         let row = &mut pixels[y * w * 4..(y + 1) * w * 4];
-        for px in row.chunks_exact_mut(4) {
+        for px in row.as_chunks_mut::<4>().0 {
             px[0] = ((u32::from(px[0]) * inv + 0x12 * alpha + 128) >> 8) as u8;
             px[1] = ((u32::from(px[1]) * inv + 0x0c * alpha + 128) >> 8) as u8;
             px[2] = ((u32::from(px[2]) * inv + 0x09 * alpha + 128) >> 8) as u8;
         }
     }
 
-    // Match 0.5625 rem radius on a 12.375 rem card (ratio 1 / 22 of card width).
-    let radius = width as f32 / 22.0;
+    let radius = width as f32 * layout::MEDIA_CORNER_RADIUS_RATIO;
     let corner_span = (radius.ceil() as usize + 1).min(w / 2).min(h / 2);
     for cy in 0..corner_span {
         let dy = radius - (cy as f32 + 0.5);
@@ -62,6 +68,8 @@ pub(crate) fn bake_media_tile_bgra(pixels: &mut [u8], width: u32, height: u32) {
 
 #[cfg(test)]
 mod tests {
+    use crate::layout;
+
     use super::bake_media_tile_bgra;
 
     #[test]
@@ -77,6 +85,12 @@ mod tests {
 
         // Top interior is untouched white.
         assert_eq!(px(160, 20), [255, 255, 255, 255]);
+        let center_red: Vec<_> = (0..h).map(|y| px(160, y)[2]).collect();
+        assert!(center_red.windows(2).all(|pair| pair[1] <= pair[0]));
+        let onset = (layout::MEDIA_SCRIM_START_FRACTION * h as f32) as usize;
+        assert!(center_red[onset] >= 250);
+        assert!(255 - center_red[onset + 8] <= 8);
+        assert!(center_red[onset + 8] > center_red[onset + 16]);
         // Bottom interior stays opaque and darkens toward 0x090c12 at ~0xd8/255 alpha.
         let bottom = px(160, h - 1);
         assert_eq!(bottom[3], 255);

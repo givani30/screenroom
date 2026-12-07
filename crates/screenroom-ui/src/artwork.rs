@@ -3,7 +3,10 @@ use std::{
     fs,
     io::{Cursor, Read},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -101,8 +104,15 @@ impl Home {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.media_artwork.pending.len() >= 2
-            || (!request.hero && self.media_artwork.pending.iter().any(|(key, _)| !key.hero))
+        let hero_pending = self
+            .media_artwork
+            .pending
+            .iter()
+            .filter(|(key, _)| key.hero)
+            .count();
+        let tile_pending = self.media_artwork.pending.len() - hero_pending;
+        if (request.hero && hero_pending >= 1)
+            || (!request.hero && tile_pending >= 3)
             || self
                 .media_artwork
                 .pending
@@ -230,26 +240,55 @@ struct DiskCacheUsage {
     directory: PathBuf,
     bytes: u64,
     files: usize,
+    entries: HashMap<PathBuf, u64>,
 }
 
 fn store_artwork(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     const BYTE_LIMIT: u64 = 48 * 1024 * 1024;
     const FILE_LIMIT: usize = 80;
     static CACHE_USAGE: Mutex<Option<DiskCacheUsage>> = Mutex::new(None);
-    let mut usage = CACHE_USAGE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let Some(directory) = path.parent() else {
         return Ok(());
     };
     fs::create_dir_all(directory)?;
-    let temp = directory.join("incoming");
-    fs::write(&temp, bytes)?;
-    fs::rename(&temp, path)?;
+    let filename = path.file_name().unwrap_or_default().to_string_lossy();
+    let (temp, mut file) = loop {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp = directory.join(format!("{filename}.{counter}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    use std::io::Write;
+    if let Err(error) = file.write_all(bytes) {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    drop(file);
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+
+    let mut usage = CACHE_USAGE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(known) = usage.as_mut().filter(|known| known.directory == directory) {
-        // Counting a replacement as a new entry only brings the next trim forward.
-        known.bytes += bytes.len() as u64;
-        known.files += 1;
+        let size = bytes.len() as u64;
+        known.bytes = known.bytes.saturating_sub(
+            known
+                .entries
+                .insert(path.to_owned(), size)
+                .unwrap_or_default(),
+        ) + size;
+        known.files = known.entries.len();
         if known.bytes <= BYTE_LIMIT && known.files <= FILE_LIMIT {
             return Ok(());
         }
@@ -274,6 +313,10 @@ fn store_artwork(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         directory: directory.to_owned(),
         bytes: entries.iter().map(|(_, _, size)| size).sum(),
         files: entries.len(),
+        entries: entries
+            .iter()
+            .map(|(path, _, size)| (path.clone(), *size))
+            .collect(),
     };
     if kept.bytes > BYTE_LIMIT || kept.files > FILE_LIMIT {
         // Free headroom in one sweep so a full cache can absorb subsequent writes.
@@ -282,9 +325,10 @@ fn store_artwork(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             if kept.bytes <= BYTE_LIMIT - MAX_IMAGE_BYTES as u64 && kept.files <= FILE_LIMIT - 8 {
                 break;
             }
-            if fs::remove_file(file).is_ok() {
+            if fs::remove_file(&file).is_ok() {
                 kept.bytes -= size;
                 kept.files -= 1;
+                kept.entries.remove(&file);
             }
         }
     }

@@ -268,16 +268,7 @@ impl Program {
 }
 
 fn publisher(package: &str) -> Option<&'static str> {
-    Some(match package {
-        "org.smarttube.stable" | "org.smarttube.beta" => "SmartTube",
-        "com.netflix.ninja" => "Netflix",
-        "com.amazon.amazonvideo.livingroom" => "Prime Video",
-        "com.crunchyroll.crunchyroid" => "Crunchyroll",
-        "com.stremio.one" => "Stremio",
-        "org.jellyfin.androidtv" => "Jellyfin",
-        "com.google.android.youtube.tv" => "YouTube",
-        _ => return None,
-    })
+    crate::providers::watch_next_publisher(package)
 }
 
 fn youtube_id(uri: &str) -> Option<&str> {
