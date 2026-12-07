@@ -15,7 +15,7 @@ pub enum CatalogKind {
     Tv,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Listing {
     pub id: String,
     pub package: String,
@@ -30,6 +30,66 @@ pub struct Listing {
     pub hero_artwork: Vec<String>,
     pub catalog_kind: Option<CatalogKind>,
     pub release_year: Option<u16>,
+    pub season: Option<String>,
+    pub episode: Option<String>,
+    pub episode_title: Option<String>,
+    pub content_rating: Option<String>,
+}
+
+impl Listing {
+    /// Formats season/episode metadata for Continue Watching cards and hero copy.
+    pub fn episode_label(&self) -> Option<String> {
+        let season = self
+            .season
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            // Some providers (e.g. Prime Video specials) publish internal
+            // 3-digit season codes like "202"; only show real season numbers.
+            .filter(|s| s.parse::<u32>().map_or(true, |n| (1..100).contains(&n)));
+        let episode = self
+            .episode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ep_title = self
+            .episode_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let code = match (season, episode) {
+            (Some(s), Some(e)) => Some(format!(
+                "{} {}",
+                format_numbered('S', s),
+                format_numbered('E', e)
+            )),
+            (None, Some(e)) => Some(format_numbered('E', e)),
+            (Some(s), None) => Some(format_numbered('S', s)),
+            (None, None) => None,
+        };
+
+        match (code, ep_title) {
+            (Some(code), Some(title)) => Some(format!("{code} · {title}")),
+            (Some(code), None) => Some(code),
+            (None, Some(title)) => Some(title.to_owned()),
+            (None, None) => None,
+        }
+    }
+}
+
+fn format_numbered(prefix: char, value: &str) -> String {
+    if let Ok(number) = value.parse::<u32>() {
+        format!("{prefix}{number:02}")
+    } else if value
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.eq_ignore_ascii_case(&prefix))
+    {
+        value.to_owned()
+    } else {
+        format!("{prefix}{value}")
+    }
 }
 
 #[derive(Deserialize)]
@@ -60,6 +120,10 @@ pub struct Program {
     #[serde(rename = "type")]
     program_type: Option<String>,
     release_date: Option<String>,
+    season_display_number: Option<String>,
+    episode_display_number: Option<String>,
+    episode_title: Option<String>,
+    content_rating: Option<String>,
 }
 
 impl ListingsSnapshot {
@@ -191,6 +255,10 @@ impl Program {
                 hero_artwork,
                 catalog_kind,
                 release_year,
+                season: non_empty(self.season_display_number),
+                episode: non_empty(self.episode_display_number),
+                episode_title: non_empty(self.episode_title),
+                content_rating: non_empty(self.content_rating),
             },
             self.weight
                 .and_then(|weight| weight.parse().ok())
@@ -231,8 +299,89 @@ fn youtube_id(uri: &str) -> Option<&str> {
     .then_some(id)
 }
 
+fn non_empty(value: Option<String>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 fn push_unique(items: &mut Vec<String>, item: String) {
     if !items.contains(&item) {
         items.push(item);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(
+        id: &str,
+        shelf: ShelfKind,
+        title: &str,
+        played: Option<i64>,
+        season: Option<&str>,
+        episode: Option<&str>,
+        episode_title: Option<&str>,
+    ) -> Listing {
+        Listing {
+            id: id.into(),
+            package: "pkg".into(),
+            publisher: if shelf == ShelfKind::Stremio {
+                "Stremio"
+            } else {
+                "Jellyfin"
+            },
+            shelf,
+            title: title.into(),
+            artwork: None,
+            description: None,
+            intent: None,
+            played,
+            progress: played.map(|_| 0.4),
+            hero_artwork: Vec::new(),
+            catalog_kind: Some(CatalogKind::Tv),
+            release_year: None,
+            season: season.map(str::to_owned),
+            episode: episode.map(str::to_owned),
+            episode_title: episode_title.map(str::to_owned),
+            content_rating: None,
+        }
+    }
+
+    #[test]
+    fn episode_label_formats_numbers_and_titles_cleanly() {
+        let full = sample(
+            "1",
+            ShelfKind::WatchNext,
+            "Show",
+            Some(10),
+            Some("2"),
+            Some("5"),
+            Some("The Heist"),
+        );
+        assert_eq!(full.episode_label().as_deref(), Some("S02 E05 · The Heist"));
+
+        let code_only = sample(
+            "2",
+            ShelfKind::WatchNext,
+            "Show",
+            Some(10),
+            Some("1"),
+            Some("12"),
+            None,
+        );
+        assert_eq!(code_only.episode_label().as_deref(), Some("S01 E12"));
+
+        let title_only = sample(
+            "3",
+            ShelfKind::WatchNext,
+            "Show",
+            Some(10),
+            None,
+            None,
+            Some("Pilot"),
+        );
+        assert_eq!(title_only.episode_label().as_deref(), Some("Pilot"));
     }
 }

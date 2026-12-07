@@ -1,19 +1,41 @@
 use super::*;
 use gpui::{linear_color_stop, linear_gradient, rgb, rgba};
 
+/// Dynamic ambient glow and left editorial scrim parameters for the fused
+/// Home backdrop shader on Android Vulkan.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScreenroomBackdropStyle {
+    pub glow_rgb: [f32; 3],
+    pub glow_strength: f32,
+    pub left_scrim_strength: f32,
+    pub left_scrim_width: f32,
+}
+
 thread_local! {
     static HOME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STYLE: std::cell::Cell<ScreenroomBackdropStyle> = const {
+        std::cell::Cell::new(ScreenroomBackdropStyle {
+            glow_rgb: [0.075, 0.105, 0.165],
+            glow_strength: 0.0,
+            left_scrim_strength: 0.0,
+            left_scrim_width: 0.62,
+        })
+    };
 }
 
 pub fn set_screenroom_home(visible: bool) {
     HOME.set(visible);
 }
 
+pub fn set_screenroom_backdrop_style(style: ScreenroomBackdropStyle) {
+    STYLE.set(style);
+}
+
 pub(super) struct Composition {
     pub tint_index: usize,
     pub sprite_indices: SmallVec<[usize; 2]>,
     textures: [AtlasTextureId; 2],
-    params: [[f32; 4]; 6],
+    params: [[f32; 4]; 8],
 }
 
 impl Composition {
@@ -94,6 +116,7 @@ impl Composition {
             ]
         };
         let height = bounds.size.height.0;
+        let style = STYLE.get();
         Some(Self {
             tint_index,
             sprite_indices,
@@ -119,6 +142,18 @@ impl Composition {
                     1.0 / base_size[1] as f32,
                     1.0 / next_size[0] as f32,
                     1.0 / next_size[1] as f32,
+                ],
+                [
+                    style.glow_rgb[0],
+                    style.glow_rgb[1],
+                    style.glow_rgb[2],
+                    style.glow_strength,
+                ],
+                [
+                    style.left_scrim_strength,
+                    style.left_scrim_width,
+                    0.0,
+                    0.0,
                 ],
             ],
         })
@@ -202,7 +237,7 @@ impl Pipeline {
         );
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: 96,
+            size: 128,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });

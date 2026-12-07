@@ -43,6 +43,8 @@ pub struct Entry {
     pub poster_path: Option<String>,
     pub rating: Option<f64>,
     pub year: Option<u16>,
+    #[serde(default)]
+    pub genres: Vec<String>,
 }
 
 impl Entry {
@@ -95,8 +97,11 @@ impl Query<'_> {
 pub struct Details {
     pub runtime_minutes: Option<u16>,
     pub last_episode_runtime: bool,
+    pub seasons: Option<u16>,
+    pub tagline: Option<String>,
     pub genres: Vec<String>,
     pub imdb_id: Option<String>,
+    pub watch_providers: Vec<String>,
 }
 
 pub struct Tmdb {
@@ -292,10 +297,10 @@ impl Tmdb {
         let data: DetailsResponse = self
             .get(
                 &[entry.kind.path(), &entry.id.to_string()],
-                &[("append_to_response", "external_ids")],
+                &[("append_to_response", "external_ids,watch/providers")],
             )
             .await?;
-        Ok(data.into_details(entry.kind))
+        Ok(data.into_details(entry.kind, &self.language))
     }
 }
 
@@ -437,6 +442,10 @@ struct Title {
     poster_path: Option<String>,
     vote_average: Option<f64>,
     vote_count: Option<u64>,
+    #[serde(default)]
+    genre_ids: Vec<u32>,
+    #[serde(default)]
+    genres: Vec<Genre>,
 }
 
 impl Title {
@@ -460,6 +469,21 @@ impl Title {
             Kind::Tv => self.name,
         }
         .filter(|name| !name.trim().is_empty())?;
+        let genres = if !self.genres.is_empty() {
+            self.genres
+                .into_iter()
+                .map(|genre| genre.name.trim().to_owned())
+                .filter(|name| !name.is_empty())
+                .take(3)
+                .collect()
+        } else {
+            self.genre_ids
+                .into_iter()
+                .filter_map(tmdb_genre_name)
+                .map(str::to_owned)
+                .take(3)
+                .collect()
+        };
         Some(Entry {
             kind,
             id: self.id,
@@ -471,8 +495,43 @@ impl Title {
             rating: self
                 .vote_average
                 .filter(|rating| (0.0..=10.0).contains(rating) && self.vote_count.unwrap_or(0) > 0),
+            genres,
         })
     }
+}
+
+/// Maps standard TMDB movie & TV genre IDs to display labels without extra API calls.
+pub fn tmdb_genre_name(id: u32) -> Option<&'static str> {
+    Some(match id {
+        12 => "Adventure",
+        14 => "Fantasy",
+        16 => "Animation",
+        18 => "Drama",
+        27 => "Horror",
+        28 => "Action",
+        35 => "Comedy",
+        36 => "History",
+        37 => "Western",
+        53 => "Thriller",
+        80 => "Crime",
+        99 => "Documentary",
+        878 => "Sci-Fi",
+        9648 => "Mystery",
+        10402 => "Music",
+        10749 => "Romance",
+        10751 => "Family",
+        10752 => "War",
+        10759 => "Action & Adventure",
+        10762 => "Kids",
+        10763 => "News",
+        10764 => "Reality",
+        10765 => "Sci-Fi & Fantasy",
+        10766 => "Soap",
+        10767 => "Talk",
+        10768 => "War & Politics",
+        10770 => "TV Movie",
+        _ => return None,
+    })
 }
 
 fn matching_titles(
@@ -520,9 +579,34 @@ struct DetailsResponse {
     runtime: Option<u16>,
     episode_run_time: Option<Vec<u16>>,
     last_episode_to_air: Option<LastEpisode>,
+    number_of_seasons: Option<u16>,
+    tagline: Option<String>,
     genres: Option<Vec<Genre>>,
     external_ids: Option<ExternalIds>,
     imdb_id: Option<String>,
+    #[serde(rename = "watch/providers")]
+    watch_providers: Option<WatchProvidersResponse>,
+}
+
+#[derive(Deserialize)]
+struct WatchProvidersResponse {
+    #[serde(default)]
+    results: BTreeMap<String, WatchProviderMarket>,
+}
+
+#[derive(Deserialize)]
+struct WatchProviderMarket {
+    #[serde(default)]
+    flatrate: Vec<WatchProviderEntry>,
+    #[serde(default)]
+    free: Vec<WatchProviderEntry>,
+    #[serde(default)]
+    ads: Vec<WatchProviderEntry>,
+}
+
+#[derive(Deserialize)]
+struct WatchProviderEntry {
+    provider_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -541,7 +625,7 @@ struct ExternalIds {
 }
 
 impl DetailsResponse {
-    fn into_details(self, kind: Kind) -> Details {
+    fn into_details(self, kind: Kind, language: &str) -> Details {
         let runtime = match kind {
             Kind::Movie => self.runtime.filter(|minutes| *minutes > 0),
             Kind::Tv => self
@@ -557,9 +641,47 @@ impl DetailsResponse {
         } else {
             None
         };
+        let region = language
+            .split(['-', '_'])
+            .nth(1)
+            .map(str::to_ascii_uppercase);
+        let mut watch_providers = Vec::new();
+        if let Some(wp) = self.watch_providers {
+            let market = region
+                .as_deref()
+                .and_then(|code| wp.results.get(code))
+                .or_else(|| wp.results.get("US"))
+                .or_else(|| wp.results.values().next());
+            if let Some(market) = market {
+                for entry in market
+                    .flatrate
+                    .iter()
+                    .chain(market.free.iter())
+                    .chain(market.ads.iter())
+                {
+                    if let Some(name) = entry
+                        .provider_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        && !watch_providers.iter().any(|existing| existing == name)
+                    {
+                        watch_providers.push(name.to_owned());
+                    }
+                }
+            }
+        }
         Details {
             runtime_minutes: runtime.or(fallback),
             last_episode_runtime: fallback.is_some(),
+            seasons: (kind == Kind::Tv)
+                .then_some(self.number_of_seasons)
+                .flatten()
+                .filter(|&n| n > 0),
+            tagline: self
+                .tagline
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
             genres: self
                 .genres
                 .into_iter()
@@ -571,6 +693,7 @@ impl DetailsResponse {
                 .into_iter()
                 .flatten()
                 .find(|id| valid_imdb(id)),
+            watch_providers,
         }
     }
 }
@@ -626,7 +749,23 @@ mod tests {
             poster_path: None,
             rating: Some(7.5),
             year: Some(year),
+            genres: vec!["Drama".into()],
         }
+    }
+
+    #[test]
+    fn maps_tmdb_genre_ids_and_deserializes_legacy_cached_entries() {
+        let response = r#"{"results":[
+            {"id":42,"media_type":"movie","title":"Dune","release_date":"2021-10-22","genre_ids":[878,12,18,28]}
+        ]}"#;
+        let titles = serde_json::from_str::<Titles>(response).unwrap().results;
+        let entry = titles.into_iter().next().unwrap().entry(Kind::Movie).unwrap();
+        assert_eq!(entry.genres, vec!["Sci-Fi", "Adventure", "Drama"]);
+
+        // Legacy cached entries without a `genres` field must still deserialize.
+        let legacy = r#"{"kind":"movie","id":7,"title":"Old Cache","overview":null,"backdrop_path":null,"poster_path":null,"rating":8.1,"year":2020}"#;
+        let parsed: Entry = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.genres.is_empty());
     }
 
     fn match_key(query: &Query<'_>, language: &str) -> String {

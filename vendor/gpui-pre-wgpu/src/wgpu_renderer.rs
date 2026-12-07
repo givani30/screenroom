@@ -22,7 +22,9 @@ mod retained;
 #[cfg(target_os = "android")]
 mod backdrop;
 #[cfg(target_os = "android")]
-pub use backdrop::set_screenroom_home;
+pub use backdrop::{
+    ScreenroomBackdropStyle, set_screenroom_backdrop_style, set_screenroom_home,
+};
 #[cfg(target_os = "android")]
 mod timing;
 
