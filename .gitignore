@@ -21,3 +21,5 @@ tv-inventory.*.txt
 *.aab
 *.jks
 *.keystore
+
+/target/
