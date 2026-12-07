@@ -1,0 +1,209 @@
+//! Presentation rules and playback provider matching for catalog titles
+//! shared by the desktop and TV views.
+
+use crate::launcher::TvApp;
+
+/// Formats a runtime for a movie or a series.
+pub fn runtime_label(minutes: u16, last_episode: bool, series: bool) -> String {
+    if last_episode {
+        format!("{minutes} min (latest episode)")
+    } else if series {
+        format!("{minutes} min per episode")
+    } else if minutes < 60 {
+        format!("{minutes} min")
+    } else if minutes.is_multiple_of(60) {
+        format!("{}h", minutes / 60)
+    } else {
+        format!("{}h {}m", minutes / 60, minutes % 60)
+    }
+}
+
+/// Builds the single metadata line shown under a title.
+pub fn metadata_line(
+    year: Option<u16>,
+    runtime: Option<(u16, bool)>,
+    series: bool,
+    genres: &[String],
+    rating: Option<f64>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(year) = year {
+        parts.push(year.to_string());
+    }
+    if let Some((minutes, last_episode)) = runtime {
+        parts.push(runtime_label(minutes, last_episode, series));
+    }
+    let genres = genres
+        .iter()
+        .take(3)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !genres.is_empty() {
+        parts.push(genres);
+    }
+    if let Some(rating) = rating {
+        parts.push(format!("TMDB {rating:.1}/10"));
+    }
+    parts.join("  ·  ")
+}
+
+/// Builds a cleaner editorial metadata line for the redesigned Details view
+/// (uses `★ 8.2` instead of `TMDB 8.2/10` and includes season counts for series).
+pub fn editorial_metadata_line(
+    year: Option<u16>,
+    runtime: Option<(u16, bool)>,
+    seasons: Option<u16>,
+    series: bool,
+    genres: &[String],
+    rating: Option<f64>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(year) = year {
+        parts.push(year.to_string());
+    }
+    if series && let Some(count) = seasons.filter(|&n| n > 0) {
+        parts.push(if count == 1 {
+            "1 Season".to_owned()
+        } else {
+            format!("{count} Seasons")
+        });
+    }
+    if let Some((minutes, last_episode)) = runtime {
+        parts.push(runtime_label(minutes, last_episode, series));
+    }
+    let genres = genres
+        .iter()
+        .take(3)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !genres.is_empty() {
+        parts.push(genres);
+    }
+    if let Some(rating) = rating {
+        parts.push(format!("★ {rating:.1}"));
+    }
+    parts.join("   ·   ")
+}
+
+/// Matches TMDB streaming provider names against installed Android TV apps,
+/// returning deduplicated `(display_name, package_id)` pairs in priority order.
+pub fn match_installed_providers(
+    provider_names: &[String],
+    installed_apps: &[TvApp],
+) -> Vec<(String, String)> {
+    let mut matched = Vec::new();
+    let mut seen_packages = std::collections::HashSet::new();
+
+    for name in provider_names {
+        let lower = name.to_ascii_lowercase();
+        let candidates: &[(&str, &str)] = if lower.contains("netflix") {
+            &[("Netflix", "com.netflix.ninja")]
+        } else if lower.contains("crunchyroll") {
+            &[("Crunchyroll", "com.crunchyroll.crunchyroid")]
+        } else if lower.contains("disney") {
+            &[("Disney+", "com.disney.disneyplus")]
+        } else if lower.contains("apple tv") {
+            &[("Apple TV", "com.apple.atve.androidtv.appletv")]
+        } else if lower.contains("max") || lower.contains("hbo") {
+            &[("Max", "com.wbd.stream"), ("Max", "com.hbo.hbonow")]
+        } else if lower.contains("prime video") || lower.contains("amazon") {
+            &[("Prime Video", "com.amazon.amazonvideo.livingroom")]
+        } else if lower.contains("youtube") {
+            &[
+                ("SmartTube", "org.smarttube.stable"),
+                ("YouTube", "com.google.android.youtube.tv"),
+            ]
+        } else if lower.contains("plex") {
+            &[("Plex", "com.plexapp.android")]
+        } else {
+            continue;
+        };
+
+        for &(label, package) in candidates {
+            if installed_apps.iter().any(|app| app.id == package)
+                && seen_packages.insert(package)
+            {
+                matched.push((label.to_owned(), package.to_owned()));
+                break;
+            }
+        }
+    }
+    matched
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtimes_follow_the_reference_labels() {
+        assert_eq!(runtime_label(45, false, false), "45 min");
+        assert_eq!(runtime_label(60, false, false), "1h");
+        assert_eq!(runtime_label(125, false, false), "2h 5m");
+        assert_eq!(runtime_label(50, false, true), "50 min per episode");
+        assert_eq!(runtime_label(50, true, true), "50 min (latest episode)");
+        assert_eq!(runtime_label(50, true, false), "50 min (latest episode)");
+    }
+
+    #[test]
+    fn metadata_joins_present_parts_in_reference_order() {
+        let genres = ["Drama".to_owned(), "Mystery".to_owned()];
+        assert_eq!(
+            metadata_line(Some(2024), Some((125, false)), false, &genres, Some(7.46)),
+            "2024  ·  2h 5m  ·  Drama, Mystery  ·  TMDB 7.5/10"
+        );
+    }
+
+    #[test]
+    fn metadata_skips_missing_parts_and_limits_genres() {
+        let genres = [
+            "Drama".to_owned(),
+            "Mystery".to_owned(),
+            "Comedy".to_owned(),
+            "Fantasy".to_owned(),
+        ];
+        assert_eq!(
+            metadata_line(None, Some((48, false)), true, &genres, None),
+            "48 min per episode  ·  Drama, Mystery, Comedy"
+        );
+        assert_eq!(metadata_line(None, None, true, &[], None), "");
+    }
+
+    #[test]
+    fn editorial_metadata_formats_seasons_and_star_rating() {
+        let genres = ["Sci-Fi".to_owned(), "Drama".to_owned()];
+        assert_eq!(
+            editorial_metadata_line(Some(2024), Some((52, false)), Some(2), true, &genres, Some(8.4)),
+            "2024   ·   2 Seasons   ·   52 min per episode   ·   Sci-Fi, Drama   ·   ★ 8.4"
+        );
+    }
+
+    #[test]
+    fn match_installed_providers_maps_and_deduplicates_installed_apps() {
+        let apps = vec![
+            TvApp {
+                id: "com.netflix.ninja".into(),
+                label: "Netflix".into(),
+            },
+            TvApp {
+                id: "com.crunchyroll.crunchyroid".into(),
+                label: "Crunchyroll".into(),
+            },
+        ];
+        let providers = vec![
+            "Netflix".into(),
+            "Netflix Standard with Ads".into(),
+            "Disney Plus".into(),
+            "Crunchyroll Amazon Channel".into(),
+        ];
+        assert_eq!(
+            match_installed_providers(&providers, &apps),
+            vec![
+                ("Netflix".to_owned(), "com.netflix.ninja".to_owned()),
+                ("Crunchyroll".to_owned(), "com.crunchyroll.crunchyroid".to_owned()),
+            ]
+        );
+    }
+}
