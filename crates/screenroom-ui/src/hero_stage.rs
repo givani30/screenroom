@@ -13,9 +13,9 @@ use screenroom_core::{
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum HeroContent {
-    /// Clean Earth view (Toolbar focused).
+    /// Clean Earth view (Toolbar focused, or Favorites app tile with a banner).
     Empty,
-    /// Quiet Apps view (Favorites focused): understated app title over Earth.
+    /// Quiet Apps view (Favorites icon-only tile or "Choose favorites" target): understated app title over Earth.
     App {
         title: String,
     },

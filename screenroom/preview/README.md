@@ -62,3 +62,12 @@ Build notes: the 85 MB debug APK installed very slowly over ADB, so use the rele
 ### Source verification (2026-12-07)
 
 The layout, artwork, and provider registry changes passed `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets`, and `cargo ndk -t armeabi-v7a -P 29 check --locked -p screenroom-ui --lib`. Clippy reported existing warnings in `screenroom-core/src/color.rs`, `screenroom-ui/src/demo.rs`, and `screenroom-ui/src/lib.rs`. The Android check also reported the existing `ANDROID_HOME`/`ANDROID_SDK_ROOT` mismatch and ARMv7 `neon` target-feature warning. No APK was built for these changes, so there is no build identifier or device observation; visual behavior and runtime performance remain unverified on the TV.
+
+### UI refactor & visual refinements device check (2026-12-07)
+
+Built and signed side-by-side release APK `local.screenroom.v2` (`versionCode = 1`, ARMv7, API 29, `auto` graphics backend, Android Debug keystore; APK SHA-256 `ca4641f1b488880e7e9f26dd9aa60b7fd86711f42b7afe68cbb9bb0715549b67`) and installed it over ADB on Xiaomi MiTV AFMU0 (`1920×1080`, `scale=2.0`, Mali-G310 Vulkan).
+
+Observed on device via `screencap` and `logcat`:
+- **Home (Favorites)**: Unified top-right dark-glass capsule (`All apps | Settings | 04:51`), crisp 2 px focus ring on the focused Favorites banner tile with subtle dimming on unfocused neighbor banners, no duplicate app title in the hero above `Favorites`, and `Trending TV` card tops peeking cleanly above the bottom fade without an orphaned heading.
+- **Home (Media)** & **Details**: Spatial vertical navigation to `Trending Movies` (`Whalefall`) updated the hero backdrop/palette cleanly; pressing Select opened the Details view (`2026 · 1h 46m · Thriller · ★ 7.2`, tagline, overview, poster, `Open in Stremio`, `Back`) and Back returned to Home with no panics or TMDB errors in `logcat`.
+- **Remaining gaps**: App Drawer / Edit Favorites / Settings modal traversal, Watch Next live listing launch, and frame-time p95 were not re-measured in this check.

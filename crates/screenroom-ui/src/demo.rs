@@ -5,7 +5,7 @@
 //! focus elevation, ambient color transitions, backdrop parallax, and hero copy
 //! can all be developed and verified on desktop without network or Android.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use gpui::{Image, ImageFormat, ImageSource};
 use screenroom_core::{
@@ -13,18 +13,9 @@ use screenroom_core::{
     navigation::Shelf,
     tv_listings::{CatalogKind, Listing, ShelfKind},
 };
+use screenroom_media::tmdb::{Details, Entry, Kind};
 
 use crate::Home;
-
-#[derive(Clone, Debug)]
-pub(crate) struct DemoCatalogItem {
-    pub title: String,
-    pub is_tv: bool,
-    pub year: Option<u16>,
-    pub genres: Vec<String>,
-    pub rating: Option<f64>,
-    pub overview: Option<String>,
-}
 
 fn listing(
     id: &str,
@@ -329,91 +320,175 @@ pub fn install(home: &mut Home) {
         .map(|item| (item.id.clone(), item))
         .collect();
 
-    let movies = [
+    let movies_data = [
         (
-            "tmdb:movie:693134",
-            DemoCatalogItem {
+            Entry {
+                kind: Kind::Movie,
+                id: 693134,
                 title: "Dune: Part Two".into(),
-                is_tv: false,
+                overview: Some("Paul Atreides unites with Chani and the Fremen while seeking revenge against the conspirators who destroyed his family.".into()),
+                backdrop_path: None,
+                card_backdrop_path: None,
+                poster_path: None,
+                rating: Some(8.2),
                 year: Some(2024),
                 genres: vec!["Sci-Fi".into(), "Adventure".into(), "Drama".into()],
-                rating: Some(8.2),
-                overview: Some("Paul Atreides unites with Chani and the Fremen while seeking revenge against the conspirators who destroyed his family.".into()),
+            },
+            Details {
+                runtime_minutes: Some(166),
+                last_episode_runtime: false,
+                seasons: None,
+                tagline: Some("Long live the fighters.".into()),
+                genres: vec!["Sci-Fi".into(), "Adventure".into(), "Drama".into()],
+                imdb_id: Some("tt15239678".into()),
+                watch_providers: vec!["Netflix".into(), "Amazon Prime Video".into()],
             },
             cinema_art([120, 62, 18], [208, 128, 42], [44, 24, 14]),
         ),
         (
-            "tmdb:movie:335984",
-            DemoCatalogItem {
+            Entry {
+                kind: Kind::Movie,
+                id: 335984,
                 title: "Blade Runner 2049".into(),
-                is_tv: false,
+                overview: Some("A young blade runner's discovery of a long-buried secret leads him to track down former blade runner Rick Deckard.".into()),
+                backdrop_path: None,
+                card_backdrop_path: None,
+                poster_path: None,
+                rating: Some(7.9),
                 year: Some(2017),
                 genres: vec!["Sci-Fi".into(), "Mystery".into(), "Drama".into()],
-                rating: Some(7.9),
-                overview: Some("A young blade runner's discovery of a long-buried secret leads him to track down former blade runner Rick Deckard.".into()),
+            },
+            Details {
+                runtime_minutes: Some(164),
+                last_episode_runtime: false,
+                seasons: None,
+                tagline: Some("More human than human was our motto.".into()),
+                genres: vec!["Sci-Fi".into(), "Mystery".into(), "Drama".into()],
+                imdb_id: Some("tt1856101".into()),
+                watch_providers: vec!["Netflix".into()],
             },
             cinema_art([18, 76, 102], [40, 152, 178], [16, 26, 44]),
         ),
         (
-            "tmdb:movie:872585",
-            DemoCatalogItem {
+            Entry {
+                kind: Kind::Movie,
+                id: 872585,
                 title: "Oppenheimer".into(),
-                is_tv: false,
+                overview: Some("The story of J. Robert Oppenheimer's role in the development of the atomic bomb during World War II.".into()),
+                backdrop_path: None,
+                card_backdrop_path: None,
+                poster_path: None,
+                rating: Some(8.1),
                 year: Some(2023),
                 genres: vec!["Drama".into(), "History".into()],
-                rating: Some(8.1),
-                overview: Some("The story of J. Robert Oppenheimer's role in the development of the atomic bomb during World War II.".into()),
+            },
+            Details {
+                runtime_minutes: Some(181),
+                last_episode_runtime: false,
+                seasons: None,
+                tagline: Some("The world forever changes.".into()),
+                genres: vec!["Drama".into(), "History".into()],
+                imdb_id: Some("tt15398776".into()),
+                watch_providers: vec!["Amazon Prime Video".into()],
             },
             cinema_art([136, 38, 22], [214, 98, 36], [34, 16, 18]),
         ),
         (
-            "tmdb:movie:157336",
-            DemoCatalogItem {
+            Entry {
+                kind: Kind::Movie,
+                id: 157336,
                 title: "Interstellar".into(),
-                is_tv: false,
+                overview: Some("A team of explorers travels through a wormhole in space in an attempt to ensure humanity's survival.".into()),
+                backdrop_path: None,
+                card_backdrop_path: None,
+                poster_path: None,
+                rating: Some(8.4),
                 year: Some(2014),
                 genres: vec!["Adventure".into(), "Drama".into(), "Sci-Fi".into()],
-                rating: Some(8.4),
-                overview: Some("A team of explorers travels through a wormhole in space in an attempt to ensure humanity's survival.".into()),
+            },
+            Details {
+                runtime_minutes: Some(169),
+                last_episode_runtime: false,
+                seasons: None,
+                tagline: Some("Mankind was born on Earth. It was never meant to die here.".into()),
+                genres: vec!["Adventure".into(), "Drama".into(), "Sci-Fi".into()],
+                imdb_id: Some("tt0816692".into()),
+                watch_providers: vec!["Netflix".into(), "Amazon Prime Video".into()],
             },
             cinema_art([20, 44, 96], [68, 118, 186], [14, 22, 42]),
         ),
     ];
 
-    let shows = [
+    let shows_data = [
         (
-            "tmdb:tv:126308",
-            DemoCatalogItem {
+            Entry {
+                kind: Kind::Tv,
+                id: 126308,
                 title: "Shōgun".into(),
-                is_tv: true,
+                overview: Some("In Japan in the year 1600, Lord Yoshii Toranaga fights for his life as his enemies on the Council of Regents unite against him.".into()),
+                backdrop_path: None,
+                card_backdrop_path: None,
+                poster_path: None,
+                rating: Some(8.5),
                 year: Some(2024),
                 genres: vec!["Drama".into(), "War & Politics".into()],
-                rating: Some(8.5),
-                overview: Some("In Japan in the year 1600, Lord Yoshii Toranaga fights for his life as his enemies on the Council of Regents unite against him.".into()),
+            },
+            Details {
+                runtime_minutes: Some(60),
+                last_episode_runtime: false,
+                seasons: Some(1),
+                tagline: None,
+                genres: vec!["Drama".into(), "War & Politics".into()],
+                imdb_id: Some("tt2788316".into()),
+                watch_providers: vec![],
             },
             cinema_art([112, 24, 34], [176, 56, 52], [26, 18, 24]),
         ),
         (
-            "tmdb:tv:94997",
-            DemoCatalogItem {
+            Entry {
+                kind: Kind::Tv,
+                id: 94997,
                 title: "Pluto".into(),
-                is_tv: true,
+                overview: Some("When the world's seven most advanced robots and their human allies are murdered one by one, Inspector Gesicht discovers he is also in danger.".into()),
+                backdrop_path: None,
+                card_backdrop_path: None,
+                poster_path: None,
+                rating: Some(8.1),
                 year: Some(2023),
                 genres: vec!["Animation".into(), "Sci-Fi & Fantasy".into(), "Mystery".into()],
-                rating: Some(8.1),
-                overview: Some("When the world's seven most advanced robots and their human allies are murdered one by one, Inspector Gesicht discovers he is also in danger.".into()),
+            },
+            Details {
+                runtime_minutes: Some(58),
+                last_episode_runtime: false,
+                seasons: Some(1),
+                tagline: None,
+                genres: vec!["Animation".into(), "Sci-Fi & Fantasy".into(), "Mystery".into()],
+                imdb_id: Some("tt26737616".into()),
+                watch_providers: vec!["Netflix".into()],
             },
             cinema_art([22, 84, 72], [52, 162, 134], [14, 30, 34]),
         ),
         (
-            "tmdb:tv:95396",
-            DemoCatalogItem {
+            Entry {
+                kind: Kind::Tv,
+                id: 95396,
                 title: "Dark Matter".into(),
-                is_tv: true,
+                overview: Some("A physicist is abducted into an alternate version of his life and must navigate a labyrinth of realities to return home.".into()),
+                backdrop_path: None,
+                card_backdrop_path: None,
+                poster_path: None,
+                rating: Some(7.8),
                 year: Some(2024),
                 genres: vec!["Sci-Fi & Fantasy".into(), "Drama".into()],
-                rating: Some(7.8),
-                overview: Some("A physicist is abducted into an alternate version of his life and must navigate a labyrinth of realities to return home.".into()),
+            },
+            Details {
+                runtime_minutes: Some(52),
+                last_episode_runtime: false,
+                seasons: Some(1),
+                tagline: Some("One life. Infinite possibilities.".into()),
+                genres: vec!["Sci-Fi & Fantasy".into(), "Drama".into()],
+                imdb_id: Some("tt19231492".into()),
+                watch_providers: vec!["Amazon Prime Video".into()],
             },
             cinema_art([56, 32, 108], [116, 72, 188], [20, 16, 40]),
         ),
@@ -451,35 +526,25 @@ pub fn install(home: &mut Home) {
         .0
     };
 
-    let mut movie_ids = Vec::new();
-    for (id, item, (source, palette)) in movies {
-        movie_ids.push(id.to_owned());
-        home.demo_catalog.insert(id.to_owned(), item);
+    let mut movies = Vec::with_capacity(movies_data.len());
+    let mut shows = Vec::with_capacity(shows_data.len());
+    let mut details = HashMap::new();
+    for (entry, item_details, (source, palette)) in movies_data {
+        let id = format!("tmdb:{}:{}", entry.kind.path(), entry.id);
         home.demo_tiles
-            .insert(id.to_owned(), card_art_from_palette(&palette));
-        home.demo_heroes.insert(id.to_owned(), (source, palette));
+            .insert(id.clone(), card_art_from_palette(&palette));
+        home.demo_heroes.insert(id.clone(), (source, palette));
+        details.insert(id, item_details);
+        movies.push(entry);
     }
-    let mut show_ids = Vec::new();
-    for (id, item, (source, palette)) in shows {
-        show_ids.push(id.to_owned());
-        home.demo_catalog.insert(id.to_owned(), item);
+    for (entry, item_details, (source, palette)) in shows_data {
+        let id = format!("tmdb:{}:{}", entry.kind.path(), entry.id);
         home.demo_tiles
-            .insert(id.to_owned(), card_art_from_palette(&palette));
-        home.demo_heroes.insert(id.to_owned(), (source, palette));
+            .insert(id.clone(), card_art_from_palette(&palette));
+        home.demo_heroes.insert(id.clone(), (source, palette));
+        details.insert(id, item_details);
+        shows.push(entry);
     }
 
-    home.demo_catalog_shelves = vec![
-        Shelf {
-            id: "trending-movies".into(),
-            items: movie_ids,
-            visible: true,
-            show_empty_target: false,
-        },
-        Shelf {
-            id: "trending-tv".into(),
-            items: show_ids,
-            visible: true,
-            show_empty_target: false,
-        },
-    ];
+    home.catalog.install_demo(movies, shows, details);
 }
