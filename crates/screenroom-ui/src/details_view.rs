@@ -16,7 +16,7 @@ use crate::Home;
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DetailsAction {
-    ResumeListing { id: String, publisher: &'static str },
+    ResumeListing { id: String, publisher: String },
     PlayStremio,
     LaunchProvider { label: String, package: String },
     Back,

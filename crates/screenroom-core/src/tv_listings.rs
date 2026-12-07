@@ -1,13 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Deserialize;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShelfKind {
-    Stremio,
-    WatchNext,
-    Recommended,
-}
+use crate::providers::publisher_label;
+use crate::rows::ChannelKey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CatalogKind {
@@ -15,12 +11,57 @@ pub enum CatalogKind {
     Tv,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchNextType {
+    Continue,
+    Next,
+    New,
+    Watchlist,
+}
+
+impl WatchNextType {
+    fn from_raw(value: Option<&str>) -> Option<Self> {
+        match value {
+            Some("0") => Some(Self::Continue),
+            Some("1") => Some(Self::Next),
+            Some("2") => Some(Self::New),
+            Some("3") => Some(Self::Watchlist),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListingSource {
+    WatchNext(WatchNextType),
+    Channel(ChannelKey),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelMeta {
+    pub key: ChannelKey,
+    pub channel_id: String,
+    pub package_name: String,
+    pub publisher: String,
+    pub display_name: String,
+    pub internal_provider_id: Option<String>,
+    pub browsable: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParsedListings {
+    pub channels: Vec<ChannelMeta>,
+    pub watch_next: Vec<Listing>,
+    pub channel_listings: Vec<Listing>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Listing {
     pub id: String,
     pub package: String,
-    pub publisher: &'static str,
-    pub shelf: ShelfKind,
+    pub publisher: String,
+    pub source: ListingSource,
+    pub channel_name: Option<String>,
     pub title: String,
     pub artwork: Option<String>,
     pub description: Option<String>,
@@ -37,6 +78,24 @@ pub struct Listing {
 }
 
 impl Listing {
+    pub fn is_watch_next(&self) -> bool {
+        matches!(self.source, ListingSource::WatchNext(_))
+    }
+
+    pub fn is_youtube_like(&self) -> bool {
+        matches!(
+            self.package.as_str(),
+            "org.smarttube.stable" | "org.smarttube.beta" | "com.google.android.youtube.tv"
+        ) || self
+            .artwork
+            .as_deref()
+            .is_some_and(|uri| youtube_id(uri).is_some())
+            || self
+                .hero_artwork
+                .iter()
+                .any(|uri| youtube_id(uri).is_some())
+    }
+
     /// Formats season/episode metadata for Continue Watching cards and hero copy.
     pub fn episode_label(&self) -> Option<String> {
         let season = self
@@ -93,9 +152,129 @@ fn format_numbered(prefix: char, value: &str) -> String {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+pub enum BrowsableFlag {
+    Bool(bool),
+    Int(i64),
+    Text(String),
+}
+
+impl BrowsableFlag {
+    fn as_bool(&self) -> bool {
+        match self {
+            Self::Bool(b) => *b,
+            Self::Int(n) => *n != 0,
+            Self::Text(s) => !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false"),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RawChannel {
+    #[serde(rename = "_id")]
+    pub id: Option<String>,
+    pub package_name: Option<String>,
+    pub internal_provider_id: Option<String>,
+    pub display_name: Option<String>,
+    pub browsable: Option<BrowsableFlag>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum ChannelsPayload {
+    LegacyMap(BTreeMap<String, String>),
+    StructuredList(Vec<RawChannel>),
+    StructuredMap(BTreeMap<String, RawChannel>),
+}
+
+impl Default for ChannelsPayload {
+    fn default() -> Self {
+        Self::LegacyMap(BTreeMap::new())
+    }
+}
+
+struct ResolvedChannels {
+    by_id: HashMap<String, ChannelMeta>,
+    legacy_names: HashMap<String, String>,
+    ordered: Vec<ChannelMeta>,
+}
+
+impl ChannelsPayload {
+    fn resolve(self) -> ResolvedChannels {
+        let mut by_id = HashMap::new();
+        let mut legacy_names = HashMap::new();
+        let mut ordered = Vec::new();
+
+        let mut push_raw = |fallback_id: Option<String>,
+                            raw: RawChannel,
+                            by_id: &mut HashMap<String, ChannelMeta>,
+                            ordered: &mut Vec<ChannelMeta>| {
+            let Some(channel_id) = non_empty(raw.id).or_else(|| non_empty(fallback_id)) else {
+                return;
+            };
+            let Some(package_name) = non_empty(raw.package_name) else {
+                if let Some(name) = non_empty(raw.display_name) {
+                    legacy_names.insert(channel_id, name);
+                }
+                return;
+            };
+            let internal_provider_id = non_empty(raw.internal_provider_id);
+            let display_name = non_empty(raw.display_name).unwrap_or_else(|| "Channel".into());
+            let browsable = raw.browsable.as_ref().is_none_or(BrowsableFlag::as_bool);
+            let key = ChannelKey::from_metadata(
+                package_name.clone(),
+                internal_provider_id.as_deref(),
+                Some(&display_name),
+                Some(&channel_id),
+            );
+            let meta = ChannelMeta {
+                key,
+                channel_id: channel_id.clone(),
+                publisher: publisher_label(&package_name),
+                package_name,
+                display_name,
+                internal_provider_id,
+                browsable,
+            };
+            by_id.insert(channel_id, meta.clone());
+            ordered.push(meta);
+        };
+
+        match self {
+            Self::LegacyMap(map) => {
+                for (id, name) in map {
+                    if let Some(name) = non_empty(Some(name)) {
+                        legacy_names.insert(id, name);
+                    }
+                }
+            }
+            Self::StructuredList(list) => {
+                for raw in list {
+                    push_raw(None, raw, &mut by_id, &mut ordered);
+                }
+            }
+            Self::StructuredMap(map) => {
+                for (id, raw) in map {
+                    push_raw(Some(id), raw, &mut by_id, &mut ordered);
+                }
+            }
+        }
+
+        ResolvedChannels {
+            by_id,
+            legacy_names,
+            ordered,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 pub struct ListingsSnapshot {
-    pub channels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub channels: ChannelsPayload,
+    #[serde(default)]
     pub previews: Vec<Program>,
+    #[serde(default)]
     pub watch_next: Vec<Program>,
 }
 
@@ -127,73 +306,173 @@ pub struct Program {
 }
 
 impl ListingsSnapshot {
-    pub fn into_shelves(self) -> Vec<Listing> {
-        let mut programs: Vec<_> = self
-            .previews
+    pub fn into_parsed(self) -> ParsedListings {
+        let mut resolved = self.channels.resolve();
+
+        let mut watch_next: Vec<_> = self
+            .watch_next
             .into_iter()
-            .filter_map(|program| program.into_listing(false, &self.channels))
-            .chain(
-                self.watch_next
-                    .into_iter()
-                    .filter_map(|program| program.into_listing(true, &self.channels)),
-            )
+            .filter_map(|program| program.into_listing(true, &resolved))
             .collect();
-        programs.sort_by(|(left, left_weight), (right, right_weight)| {
-            right
-                .played
-                .cmp(&left.played)
-                .then_with(|| right_weight.cmp(left_weight))
-        });
-        let mut seen = std::collections::HashSet::new();
-        programs
+        sort_listings(&mut watch_next);
+
+        let mut seen_ids = HashSet::new();
+        let mut watch_next_titles = HashSet::new();
+        let watch_next_listings: Vec<Listing> = watch_next
             .into_iter()
             .map(|(listing, _)| listing)
-            .filter(|listing| seen.insert(listing.id.clone()))
-            .collect()
+            .filter(|listing| {
+                seen_ids.insert(listing.id.clone())
+                    && watch_next_titles
+                        .insert((listing.package.clone(), normalize_title(&listing.title)))
+            })
+            .collect();
+
+        let mut previews: Vec<_> = self
+            .previews
+            .into_iter()
+            .filter_map(|program| program.into_listing(false, &resolved))
+            .collect();
+        sort_listings(&mut previews);
+
+        let mut channel_listings = Vec::new();
+        let mut seen_channel_titles = HashSet::new();
+        for (listing, _) in previews {
+            if !seen_ids.insert(listing.id.clone()) {
+                continue;
+            }
+            let dedup_key = (listing.package.clone(), normalize_title(&listing.title));
+            if watch_next_titles.contains(&dedup_key) {
+                continue;
+            }
+            let channel_dedup_key = (
+                listing.package.clone(),
+                listing.channel_name.clone(),
+                normalize_title(&listing.title),
+            );
+            if !seen_channel_titles.insert(channel_dedup_key) {
+                continue;
+            }
+            if let ListingSource::Channel(ref key) = listing.source
+                && !resolved
+                    .ordered
+                    .iter()
+                    .any(|meta| meta.key.canonical_id() == key.canonical_id())
+            {
+                resolved.ordered.push(ChannelMeta {
+                    key: key.clone(),
+                    channel_id: key.channel_id.clone().unwrap_or_default(),
+                    package_name: listing.package.clone(),
+                    publisher: listing.publisher.clone(),
+                    display_name: listing
+                        .channel_name
+                        .clone()
+                        .unwrap_or_else(|| "Channel".into()),
+                    internal_provider_id: key.internal_provider_id.clone(),
+                    browsable: true,
+                });
+            }
+            channel_listings.push(listing);
+        }
+
+        let mut seen_channels = HashSet::new();
+        let channels = resolved
+            .ordered
+            .into_iter()
+            .filter(|meta| seen_channels.insert(meta.key.canonical_id()))
+            .collect();
+
+        ParsedListings {
+            channels,
+            watch_next: watch_next_listings,
+            channel_listings,
+        }
     }
 }
 
+fn sort_listings(items: &mut [(Listing, i32)]) {
+    items.sort_by(|(left, left_weight), (right, right_weight)| {
+        right
+            .played
+            .cmp(&left.played)
+            .then_with(|| right_weight.cmp(left_weight))
+    });
+}
+
+fn normalize_title(title: &str) -> String {
+    title
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl Program {
-    fn into_listing(
-        self,
-        watch_next: bool,
-        channels: &BTreeMap<String, String>,
-    ) -> Option<(Listing, i32)> {
-        let package = self.package_name?;
-        let publisher = publisher(&package)?;
-        let channel = self
-            .channel_id
-            .as_ref()
-            .and_then(|id| channels.get(id))
-            .map(String::as_str);
-        let mut played = None;
+    fn into_listing(self, watch_next: bool, channels: &ResolvedChannels) -> Option<(Listing, i32)> {
+        let package = non_empty(self.package_name)?;
+        let publisher = publisher_label(&package);
+
+        let mut played = self
+            .last_engagement_time_utc_millis
+            .as_deref()
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|&t| t > 0);
         let mut progress = None;
-        let (table, shelf) = if watch_next {
-            let time = self.last_engagement_time_utc_millis?.parse::<i64>().ok()?;
-            let position = self.last_playback_position_millis?.parse::<f32>().ok()?;
-            let duration = self.duration_millis?.parse::<f32>().ok()?;
-            if time <= 0
-                || !position.is_finite()
-                || !duration.is_finite()
-                || position <= 0.0
-                || duration <= position
-                || self.watch_next_type.as_deref() != Some("0")
-            {
-                return None;
+        let mut channel_name = None;
+
+        let (table, source) = if watch_next {
+            let wn_type = WatchNextType::from_raw(self.watch_next_type.as_deref())?;
+            let position = self
+                .last_playback_position_millis
+                .as_deref()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite());
+            let duration = self
+                .duration_millis
+                .as_deref()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite());
+
+            match wn_type {
+                WatchNextType::Continue => {
+                    let time = played?;
+                    let pos = position?;
+                    let dur = duration?;
+                    if pos <= 0.0 || dur <= pos {
+                        return None;
+                    }
+                    played = Some(time);
+                    progress = Some(pos / dur);
+                }
+                WatchNextType::Next | WatchNextType::New | WatchNextType::Watchlist => {
+                    if let (Some(pos), Some(dur)) = (position, duration) {
+                        if dur > 0.0 && pos >= dur {
+                            return None;
+                        }
+                        if pos > 0.0 && dur > pos {
+                            progress = Some(pos / dur);
+                        }
+                    }
+                }
             }
-            played = Some(time);
-            progress = Some(position / duration);
-            ("watch_next_program", ShelfKind::WatchNext)
+            ("watch_next_program", ListingSource::WatchNext(wn_type))
         } else {
-            let channel = channel?;
-            if publisher == "SmartTube" && channel.eq_ignore_ascii_case("Recommended") {
-                ("preview_program", ShelfKind::Recommended)
-            } else if publisher == "Stremio" && channel.eq_ignore_ascii_case("Continue Watching") {
-                ("preview_program", ShelfKind::Stremio)
+            let cid = non_empty(self.channel_id)?;
+            let key = if let Some(meta) = channels.by_id.get(&cid) {
+                if !meta.browsable {
+                    return None;
+                }
+                channel_name = Some(meta.display_name.clone());
+                meta.key.clone()
             } else {
-                return None;
-            }
+                let legacy_name = channels.legacy_names.get(&cid).cloned()?;
+                channel_name = Some(legacy_name.clone());
+                ChannelKey::from_metadata(package.clone(), None, Some(&legacy_name), Some(&cid))
+            };
+            ("preview_program", ListingSource::Channel(key))
         };
+
         let wide_poster = self
             .poster_art_uri
             .as_ref()
@@ -203,22 +482,24 @@ impl Program {
             .as_ref()
             .filter(|_| self.thumbnail_aspect_ratio.as_deref() == Some("0"));
         let mut hero_artwork = Vec::new();
-        if publisher == "SmartTube" {
-            for uri in [&self.thumbnail_uri, &self.poster_art_uri]
-                .into_iter()
-                .flatten()
-            {
-                if let Some(video) = youtube_id(uri) {
-                    for size in ["maxresdefault", "hq720"] {
-                        push_unique(
-                            &mut hero_artwork,
-                            format!("https://i.ytimg.com/vi/{video}/{size}.jpg"),
-                        );
-                    }
+        for uri in [&self.thumbnail_uri, &self.poster_art_uri]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(video) = youtube_id(uri) {
+                for size in ["maxresdefault", "hq720"] {
+                    push_unique(
+                        &mut hero_artwork,
+                        format!("https://i.ytimg.com/vi/{video}/{size}.jpg"),
+                    );
                 }
             }
         }
-        let wide = if shelf == ShelfKind::Recommended {
+        let is_wide_channel = !watch_next
+            && channel_name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case("Recommended"));
+        let wide = if is_wide_channel {
             [wide_thumbnail, wide_poster, self.thumbnail_uri.as_ref()]
         } else {
             [wide_poster, wide_thumbnail, self.thumbnail_uri.as_ref()]
@@ -239,14 +520,16 @@ impl Program {
         } else {
             None
         };
-        let id = self.id?;
+        let id = non_empty(self.id)?;
+        let title = non_empty(self.title)?;
         Some((
             Listing {
                 id: format!("tv:{package}:{table}:{id}"),
                 package,
                 publisher,
-                shelf,
-                title: self.title?,
+                source,
+                channel_name,
+                title,
                 artwork: self.poster_art_uri.or(self.thumbnail_uri),
                 description: self.short_description,
                 intent: self.intent_uri,
@@ -265,10 +548,6 @@ impl Program {
                 .unwrap_or_default(),
         ))
     }
-}
-
-fn publisher(package: &str) -> Option<&'static str> {
-    crate::providers::watch_next_publisher(package)
 }
 
 fn youtube_id(uri: &str) -> Option<&str> {
@@ -306,7 +585,7 @@ mod tests {
 
     fn sample(
         id: &str,
-        shelf: ShelfKind,
+        source: ListingSource,
         title: &str,
         played: Option<i64>,
         season: Option<&str>,
@@ -316,12 +595,9 @@ mod tests {
         Listing {
             id: id.into(),
             package: "pkg".into(),
-            publisher: if shelf == ShelfKind::Stremio {
-                "Stremio"
-            } else {
-                "Jellyfin"
-            },
-            shelf,
+            publisher: "Jellyfin".into(),
+            source,
+            channel_name: None,
             title: title.into(),
             artwork: None,
             description: None,
@@ -342,7 +618,7 @@ mod tests {
     fn episode_label_formats_numbers_and_titles_cleanly() {
         let full = sample(
             "1",
-            ShelfKind::WatchNext,
+            ListingSource::WatchNext(WatchNextType::Continue),
             "Show",
             Some(10),
             Some("2"),
@@ -353,7 +629,7 @@ mod tests {
 
         let code_only = sample(
             "2",
-            ShelfKind::WatchNext,
+            ListingSource::WatchNext(WatchNextType::Continue),
             "Show",
             Some(10),
             Some("1"),
@@ -364,7 +640,7 @@ mod tests {
 
         let title_only = sample(
             "3",
-            ShelfKind::WatchNext,
+            ListingSource::WatchNext(WatchNextType::Continue),
             "Show",
             Some(10),
             None,
@@ -372,5 +648,45 @@ mod tests {
             Some("Pilot"),
         );
         assert_eq!(title_only.episode_label().as_deref(), Some("Pilot"));
+    }
+
+    #[test]
+    fn parses_arbitrary_channels_and_broadened_watch_next() {
+        let payload = r#"{
+            "channels": [
+                {"_id": "10", "package_name": "com.plexapp.android", "internal_provider_id": "plex_recent", "display_name": "Recently Added", "browsable": true},
+                {"_id": "11", "package_name": "com.plexapp.android", "internal_provider_id": "plex_hidden", "display_name": "Hidden", "browsable": false}
+            ],
+            "previews": [
+                {"_id": "100", "package_name": "com.plexapp.android", "title": "Dune", "channel_id": "10"},
+                {"_id": "101", "package_name": "com.plexapp.android", "title": "Secret", "channel_id": "11"},
+                {"_id": "102", "package_name": "com.plexapp.android", "title": "Next Up Show", "channel_id": "10"}
+            ],
+            "watch_next": [
+                {"_id": "200", "package_name": "com.plexapp.android", "title": "Next Up Show", "last_engagement_time_utc_millis": "5000", "watch_next_type": "1"},
+                {"_id": "201", "package_name": "com.netflix.ninja", "title": "Watchlist Film", "watch_next_type": "3"},
+                {"_id": "202", "package_name": "com.netflix.ninja", "title": "Finished Film", "last_engagement_time_utc_millis": "9000", "last_playback_position_millis": "100", "duration_millis": "100", "watch_next_type": "1"}
+            ]
+        }"#;
+        let parsed: ListingsSnapshot = serde_json::from_str(payload).unwrap();
+        let result = parsed.into_parsed();
+        assert_eq!(result.channels.len(), 2);
+        assert_eq!(
+            result
+                .watch_next
+                .iter()
+                .map(|l| l.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Next Up Show", "Watchlist Film"]
+        );
+        assert_eq!(
+            result
+                .channel_listings
+                .iter()
+                .map(|l| l.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Dune"]
+        );
+        assert_eq!(result.channel_listings[0].publisher, "Plex");
     }
 }

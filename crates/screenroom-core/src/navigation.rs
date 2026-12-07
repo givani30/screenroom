@@ -60,19 +60,40 @@ pub struct HomeNavigation {
     remembered: BTreeMap<String, String>,
     modals: Vec<Modal>,
     last_toolbar: Focus,
+    preferred_initial_row: Option<String>,
 }
 
 impl HomeNavigation {
     pub fn new(shelves: Vec<Shelf>) -> Self {
+        Self::with_preferred_row(shelves, Some("favorites".into()))
+    }
+
+    pub fn with_preferred_row(shelves: Vec<Shelf>, preferred_initial_row: Option<String>) -> Self {
         let mut navigation = Self {
             shelves,
             focus: Focus::Toolbar,
             remembered: BTreeMap::new(),
             modals: Vec::new(),
             last_toolbar: Focus::Toolbar,
+            preferred_initial_row,
         };
         navigation.home();
         navigation
+    }
+
+    pub fn set_preferred_initial_row(&mut self, row_id: Option<String>) {
+        self.preferred_initial_row = row_id;
+    }
+
+    fn initial_target_row(&self) -> Option<&Shelf> {
+        self.preferred_initial_row
+            .as_deref()
+            .and_then(|preferred| {
+                self.shelves
+                    .iter()
+                    .find(|row| row.id == preferred && row.focusable())
+            })
+            .or_else(|| self.shelves.iter().find(|row| row.focusable()))
     }
 
     pub fn focus(&self) -> &Focus {
@@ -98,7 +119,8 @@ impl HomeNavigation {
 
     pub fn back(&mut self) -> bool {
         let Some(modal) = self.modals.pop() else {
-            if matches!(&self.focus, Focus::Shelf { row, .. } if row != "favorites") {
+            let initial_id = self.initial_target_row().map(|row| row.id.as_str());
+            if matches!(&self.focus, Focus::Shelf { row, .. } if Some(row.as_str()) != initial_id) {
                 self.home();
                 return true;
             }
@@ -111,10 +133,7 @@ impl HomeNavigation {
     pub fn home(&mut self) {
         self.modals.clear();
         self.focus = self
-            .shelves
-            .iter()
-            .find(|row| row.id == "favorites" && row.focusable())
-            .or_else(|| self.shelves.iter().find(|row| row.focusable()))
+            .initial_target_row()
             .map_or(Focus::Toolbar, |row| self.target(row));
     }
 
@@ -613,5 +632,33 @@ mod tests {
             idx as f32 * (w + 0.875) + w * 0.5
         });
         assert_eq!(home.focus(), &target("row_a", Some("a1")));
+    }
+
+    #[test]
+    fn preferred_initial_row_starts_focused_and_toolbar_down_hits_first_visible() {
+        let mut home = HomeNavigation::with_preferred_row(
+            vec![
+                shelf("watch-next", &["wn1"]),
+                shelf("favorites", &["fav1"]),
+                shelf("trending-movies", &["m1"]),
+            ],
+            Some("trending-movies".into()),
+        );
+        assert_eq!(home.focus(), &target("trending-movies", Some("m1")));
+        home.move_focus(Direction::Up); // favorites
+        home.move_focus(Direction::Up); // watch-next
+        home.move_focus(Direction::Up); // Toolbar
+        assert_eq!(home.focus(), &Focus::Toolbar);
+        home.move_focus(Direction::Down);
+        assert_eq!(home.focus(), &target("watch-next", Some("wn1")));
+
+        // Fallback when preferred row is empty/hidden.
+        home.replace_shelves(vec![
+            shelf("watch-next", &["wn1"]),
+            shelf("favorites", &["fav1"]),
+            shelf("trending-movies", &[]),
+        ]);
+        home.home();
+        assert_eq!(home.focus(), &target("watch-next", Some("wn1")));
     }
 }

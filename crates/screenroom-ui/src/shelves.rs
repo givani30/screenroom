@@ -6,12 +6,9 @@ use gpui::{
     BoxShadow, Context, Entity, Hsla, ImageSource, ObjectFit, Render, ScrollHandle, Window, div,
     img, linear_color_stop, linear_gradient, prelude::*, px, rems, rgb, rgba,
 };
-use screenroom_core::{
-    color::AmbientPalette,
-    navigation::{Focus, Shelf},
-};
+use screenroom_core::{color::AmbientPalette, navigation::Focus};
 
-use crate::{FocusElevation, Home, layout};
+use crate::{FocusElevation, Home, ShelfRowKind, layout};
 
 pub(crate) fn same_image(left: &Option<ImageSource>, right: &Option<ImageSource>) -> bool {
     match (left, right) {
@@ -301,11 +298,11 @@ pub(crate) fn card(
 
 impl Home {
     pub(crate) fn shelf_card_window(
-        shelf: &Shelf,
+        is_favorites: bool,
         scroll: Option<&ScrollHandle>,
         window: &Window,
     ) -> (f32, std::ops::Range<usize>) {
-        let card_width = if shelf.id == "favorites" {
+        let card_width = if is_favorites {
             layout::APP_CARD_WIDTH_REM
         } else {
             layout::MEDIA_CARD_WIDTH_REM
@@ -361,15 +358,11 @@ impl Home {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .children(self.shelves.iter().enumerate().map(|(shelf_index, shelf)| {
-                let (label, provider) = match shelf.id.as_str() {
-                    "favorites" => ("Favorites", None),
-                    "stremio" => ("Continue Watching", Some("Stremio")),
-                    "watch-next" => ("Continue Watching", None),
-                    "trending-movies" => ("Trending Movies", None),
-                    "trending-tv" => ("Trending TV", None),
-                    "recommended" => ("Recommended", Some("SmartTube")),
-                    _ => (shelf.id.as_str(), None),
-                };
+                let meta = self.row_metadata.get(&shelf.id);
+                let label = meta.map_or(shelf.id.as_str(), |m| m.title.as_str());
+                let provider = meta.and_then(|m| m.subtitle.clone());
+                let is_favorites = meta.is_some_and(|m| m.kind == ShelfRowKind::Favorites);
+                let is_watch_next = meta.is_some_and(|m| m.kind == ShelfRowKind::WatchNext);
                 let row_focus = match &focus {
                     Focus::Shelf { row, item } if row == &shelf.id => Some(item.as_deref()),
                     _ => None,
@@ -393,8 +386,11 @@ impl Home {
                         }
                     })
                     .unwrap_or(1.0);
-                let (card_width, visible_cards) =
-                    Self::shelf_card_window(shelf, self.horizontal_scroll.get(&shelf.id), window);
+                let (card_width, visible_cards) = Self::shelf_card_window(
+                    is_favorites,
+                    self.horizontal_scroll.get(&shelf.id),
+                    window,
+                );
                 let cached_cards = self.shelf_cards.entry(shelf.id.clone()).or_default();
                 div()
                     .flex()
@@ -510,17 +506,17 @@ impl Home {
                                 let icon = self.demo_tiles.get(item).cloned().or(icon);
                                 let listing_item = self.listings.get(item);
                                 let progress = listing_item.and_then(|listing| listing.progress);
-                                let source_badge = (shelf.id == "watch-next")
-                                    .then(|| listing_item.map(|listing| listing.publisher))
+                                let source_badge = is_watch_next
+                                    .then(|| listing_item.map(|listing| listing.publisher.as_str()))
                                     .flatten();
-                                let kind = match shelf.id.as_str() {
-                                    "favorites"
-                                        if app_artwork.is_some_and(|artwork| artwork.banner) =>
-                                    {
+                                let kind = if is_favorites {
+                                    if app_artwork.is_some_and(|artwork| artwork.banner) {
                                         CardKind::AppBanner
+                                    } else {
+                                        CardKind::App
                                     }
-                                    "favorites" => CardKind::App,
-                                    _ => CardKind::Media,
+                                } else {
+                                    CardKind::Media
                                 };
                                 #[cfg(target_os = "android")]
                                 let icon = if matches!(kind, CardKind::AppBanner) {

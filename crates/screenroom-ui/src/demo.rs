@@ -5,13 +5,16 @@
 //! focus elevation, ambient color transitions, backdrop parallax, and hero copy
 //! can all be developed and verified on desktop without network or Android.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use gpui::{Image, ImageFormat, ImageSource};
 use screenroom_core::{
     color::{AmbientPalette, extract_ambient_bgra},
-    navigation::Shelf,
-    tv_listings::{CatalogKind, Listing, ShelfKind},
+    rows::ChannelKey,
+    tv_listings::{CatalogKind, Listing, ListingSource, WatchNextType},
 };
 use screenroom_media::tmdb::{Details, Entry, Kind};
 
@@ -19,9 +22,9 @@ use crate::Home;
 
 fn listing(
     id: &str,
-    shelf: ShelfKind,
+    source: ListingSource,
     package: &str,
-    publisher: &'static str,
+    publisher: &str,
     title: &str,
     played: Option<i64>,
     progress: Option<f32>,
@@ -31,11 +34,16 @@ fn listing(
     episode_title: Option<&str>,
     description: Option<&str>,
 ) -> Listing {
+    let channel_name = match &source {
+        ListingSource::Channel(key) => key.display_name.clone(),
+        ListingSource::WatchNext(_) => None,
+    };
     Listing {
         id: id.into(),
         package: package.into(),
-        publisher,
-        shelf,
+        publisher: publisher.into(),
+        source,
+        channel_name,
         title: title.into(),
         artwork: None,
         description: description.map(str::to_owned),
@@ -154,10 +162,13 @@ pub fn install(home: &mut Home) {
         "photos".into(),
     ]);
 
+    let stremio_continue = ChannelKey::by_display_name("com.stremio.one", "Continue Watching");
+    let smarttube_rec = ChannelKey::by_display_name("org.smarttube.stable", "Recommended");
+
     let listings = vec![
         listing(
             "tv:jellyfin:watch_next:1",
-            ShelfKind::WatchNext,
+            ListingSource::WatchNext(WatchNextType::Continue),
             "org.jellyfin.androidtv",
             "Jellyfin",
             "Severance",
@@ -173,7 +184,7 @@ pub fn install(home: &mut Home) {
         ),
         listing(
             "tv:netflix:watch_next:1",
-            ShelfKind::WatchNext,
+            ListingSource::WatchNext(WatchNextType::Continue),
             "com.netflix.ninja",
             "Netflix",
             "Arrival",
@@ -189,7 +200,7 @@ pub fn install(home: &mut Home) {
         ),
         listing(
             "tv:netflix:watch_next:2",
-            ShelfKind::WatchNext,
+            ListingSource::WatchNext(WatchNextType::Continue),
             "com.netflix.ninja",
             "Netflix",
             "Andor",
@@ -206,7 +217,7 @@ pub fn install(home: &mut Home) {
         // Duplicate normalized title with Watch Next above to verify deduplication.
         listing(
             "tv:stremio:preview:dup",
-            ShelfKind::Stremio,
+            ListingSource::Channel(stremio_continue.clone()),
             "com.stremio.one",
             "Stremio",
             "Severance",
@@ -220,7 +231,7 @@ pub fn install(home: &mut Home) {
         ),
         listing(
             "tv:stremio:preview:1",
-            ShelfKind::Stremio,
+            ListingSource::Channel(stremio_continue.clone()),
             "com.stremio.one",
             "Stremio",
             "The Devil's Plan",
@@ -236,7 +247,7 @@ pub fn install(home: &mut Home) {
         ),
         listing(
             "tv:stremio:preview:2",
-            ShelfKind::Stremio,
+            ListingSource::Channel(stremio_continue),
             "com.stremio.one",
             "Stremio",
             "Silo",
@@ -252,7 +263,7 @@ pub fn install(home: &mut Home) {
         ),
         listing(
             "tv:smarttube:preview:1",
-            ShelfKind::Recommended,
+            ListingSource::Channel(smarttube_rec.clone()),
             "org.smarttube.stable",
             "SmartTube",
             "How 70mm IMAX Film Still Beats Digital Projection",
@@ -268,7 +279,7 @@ pub fn install(home: &mut Home) {
         ),
         listing(
             "tv:smarttube:preview:2",
-            ShelfKind::Recommended,
+            ListingSource::Channel(smarttube_rec.clone()),
             "org.smarttube.stable",
             "SmartTube",
             "Designing Quiet Living-Room Interfaces",
@@ -284,7 +295,7 @@ pub fn install(home: &mut Home) {
         ),
         listing(
             "tv:smarttube:preview:3",
-            ShelfKind::Recommended,
+            ListingSource::Channel(smarttube_rec),
             "org.smarttube.stable",
             "SmartTube",
             "Inside the Mali GPU Tile-Based Architecture",
@@ -300,41 +311,16 @@ pub fn install(home: &mut Home) {
         ),
     ];
 
-    let stremio_ids: Vec<String> = listings
+    home.watch_next_ids = listings
         .iter()
-        .filter(|item| item.shelf == ShelfKind::Stremio)
+        .filter(|item| item.is_watch_next())
         .map(|item| item.id.clone())
         .collect();
-    let watch_next_ids: Vec<String> = listings
+    home.channel_listing_ids = listings
         .iter()
-        .filter(|item| item.shelf == ShelfKind::WatchNext)
+        .filter(|item| !item.is_watch_next() && item.id != "tv:stremio:preview:dup")
         .map(|item| item.id.clone())
         .collect();
-    let recommended_ids: Vec<String> = listings
-        .iter()
-        .filter(|item| item.shelf == ShelfKind::Recommended)
-        .map(|item| item.id.clone())
-        .collect();
-    home.listing_shelves = vec![
-        Shelf {
-            id: "stremio".into(),
-            items: stremio_ids,
-            visible: true,
-            show_empty_target: false,
-        },
-        Shelf {
-            id: "watch-next".into(),
-            items: watch_next_ids,
-            visible: true,
-            show_empty_target: false,
-        },
-        Shelf {
-            id: "recommended".into(),
-            items: recommended_ids,
-            visible: true,
-            show_empty_target: false,
-        },
-    ];
     home.listings = listings
         .into_iter()
         .map(|item| (item.id.clone(), item))
@@ -598,5 +584,8 @@ pub fn install(home: &mut Home) {
         shows.push(entry);
     }
 
-    home.catalog.install_demo(movies, shows, details);
+    let mut rows = BTreeMap::new();
+    rows.insert("trending-movies".into(), movies);
+    rows.insert("trending-tv".into(), shows);
+    home.catalog.install_demo_rows(rows, details);
 }

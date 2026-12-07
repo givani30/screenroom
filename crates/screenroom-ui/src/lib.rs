@@ -13,9 +13,8 @@ use screenroom_core::color::AmbientPalette;
 use screenroom_core::launcher::Launcher;
 use screenroom_core::motion::{ColorLerp, MotionTokens, Spring1D, Spring2D, ease_out_cubic};
 use screenroom_core::navigation::{Direction, Focus, HomeNavigation, Route, Shelf};
-use screenroom_core::tv_listings::Listing;
-#[cfg(target_os = "android")]
-use screenroom_core::tv_listings::ShelfKind;
+use screenroom_core::rows::{DEFAULT_INITIAL_ROW, RowSource, SystemRow};
+use screenroom_core::tv_listings::{ChannelMeta, Listing, ListingSource};
 
 #[cfg(target_os = "android")]
 mod android;
@@ -68,6 +67,21 @@ struct ScrollSpring {
 pub(crate) struct FocusElevation {
     pub(crate) focus: Focus,
     pub(crate) spring: Spring1D,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShelfRowKind {
+    Favorites,
+    WatchNext,
+    AppChannel { is_continue: bool },
+    Tmdb,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ShelfMeta {
+    pub(crate) title: String,
+    pub(crate) subtitle: Option<String>,
+    pub(crate) kind: ShelfRowKind,
 }
 
 struct Clock {
@@ -161,7 +175,11 @@ pub(crate) struct Home {
     shelf_cards: BTreeMap<String, BTreeMap<String, shelves::CachedShelfCard>>,
     shelf_card_frame: u64,
     listings: BTreeMap<String, Listing>,
-    listing_shelves: Vec<Shelf>,
+    #[allow(dead_code)]
+    channels: Vec<ChannelMeta>,
+    watch_next_ids: Vec<String>,
+    channel_listing_ids: Vec<String>,
+    row_metadata: BTreeMap<String, ShelfMeta>,
     catalog: catalog::Catalog,
     #[cfg(target_os = "android")]
     loaded_preferences: bool,
@@ -219,7 +237,7 @@ impl Home {
                         home.refresh_apps(window, _cx);
                     }
                     home.refresh_listings(window, _cx);
-                    home.refresh_catalog(window, _cx);
+                    home.ensure_nearby_tmdb_rows(false, window, _cx);
                 }
             }
         });
@@ -241,6 +259,7 @@ impl Home {
                                 home.keyboard_focus.focus(window, cx);
                                 home.scroll_to_focus();
                                 home.maybe_match_focused_media(window, cx);
+                                home.ensure_nearby_tmdb_rows(false, window, cx);
                                 cx.notify();
                             }
                             android::HostEvent::AllApps => home.toggle_all_apps(window, cx),
@@ -263,7 +282,10 @@ impl Home {
         let hero_stage = cx.new(|_| hero_stage::HeroStage::new());
         let mut home = Self {
             keyboard_focus: cx.focus_handle(),
-            navigation: HomeNavigation::new(shelves.clone()),
+            navigation: HomeNavigation::with_preferred_row(
+                shelves.clone(),
+                Some(DEFAULT_INITIAL_ROW.to_owned()),
+            ),
             shelves,
             scroll: ScrollHandle::new(),
             scroll_springs: BTreeMap::new(),
@@ -299,7 +321,10 @@ impl Home {
             shelf_cards: BTreeMap::new(),
             shelf_card_frame: 0,
             listings: BTreeMap::new(),
-            listing_shelves: Vec::new(),
+            channels: Vec::new(),
+            watch_next_ids: Vec::new(),
+            channel_listing_ids: Vec::new(),
+            row_metadata: BTreeMap::new(),
             catalog: catalog::Catalog::default(),
             #[cfg(target_os = "android")]
             loaded_preferences: false,
@@ -321,7 +346,7 @@ impl Home {
         {
             home.refresh_apps(window, cx);
             home.refresh_listings(window, cx);
-            home.refresh_catalog(window, cx);
+            home.ensure_nearby_tmdb_rows(false, window, cx);
             if android::consume_pending_all_apps() {
                 home.open_drawer(Route::AppDrawer, window, cx);
             }
@@ -395,7 +420,8 @@ impl Home {
                                     let _ = window.drop_image(image);
                                 }
                             }
-                            if !home.loaded_preferences {
+                            let initial_load = !home.loaded_preferences;
+                            if initial_load {
                                 let favorites =
                                     snapshot.favorites.unwrap_or_else(default_favorites);
                                 home.launcher.restore_favorites(favorites);
@@ -405,6 +431,11 @@ impl Home {
                                 home.loaded_preferences = true;
                             }
                             home.sync_shelves();
+                            if initial_load && home.navigation.route() == &Route::Home {
+                                home.navigation.home();
+                                home.scroll_to_focus();
+                            }
+                            home.ensure_nearby_tmdb_rows(false, window, cx);
                             cx.notify();
                         });
                     });
@@ -428,11 +459,11 @@ impl Home {
                 Ok(result) => {
                     let _ = cx.update(|window, cx| {
                         let _ = home.update(cx, |home, cx| {
-                            let listings = match result {
-                                android::ListingsResult::Available(listings) => listings,
-                                android::ListingsResult::PermissionDenied => Vec::new(),
+                            let parsed = match result {
+                                android::ListingsResult::Available(parsed) => parsed,
+                                android::ListingsResult::PermissionDenied => Default::default(),
                             };
-                            if home.replace_listings(listings) {
+                            if home.replace_listings(parsed) {
                                 home.sync_shelves();
                                 home.maybe_match_focused_media(window, cx);
                                 cx.notify();
@@ -446,127 +477,182 @@ impl Home {
     }
 
     #[cfg(target_os = "android")]
-    fn replace_listings(&mut self, listings: Vec<Listing>) -> bool {
-        let shelves = [
-            (ShelfKind::Stremio, "stremio"),
-            (ShelfKind::WatchNext, "watch-next"),
-            (ShelfKind::Recommended, "recommended"),
-        ]
-        .into_iter()
-        .filter_map(|(kind, id)| {
-            let items = listings
-                .iter()
-                .filter(|listing| listing.shelf == kind)
-                .map(|listing| listing.id.clone())
-                .collect::<Vec<_>>();
-            (!items.is_empty()).then_some(Shelf {
-                id: id.into(),
-                items,
-                visible: true,
-                show_empty_target: false,
-            })
-        })
-        .collect();
-        let listings = listings
+    fn replace_listings(&mut self, parsed: screenroom_core::tv_listings::ParsedListings) -> bool {
+        let watch_next_ids: Vec<String> = parsed.watch_next.iter().map(|l| l.id.clone()).collect();
+        let channel_listing_ids: Vec<String> = parsed
+            .channel_listings
+            .iter()
+            .map(|l| l.id.clone())
+            .collect();
+        let listings: BTreeMap<String, Listing> = parsed
+            .watch_next
             .into_iter()
+            .chain(parsed.channel_listings)
             .map(|listing| (listing.id.clone(), listing))
             .collect();
-        if self.listings == listings && self.listing_shelves == shelves {
+        if self.listings == listings
+            && self.channels == parsed.channels
+            && self.watch_next_ids == watch_next_ids
+            && self.channel_listing_ids == channel_listing_ids
+        {
             return false;
         }
+        self.channels = parsed.channels;
+        self.watch_next_ids = watch_next_ids;
+        self.channel_listing_ids = channel_listing_ids;
         self.listings = listings;
-        self.listing_shelves = shelves;
         self.catalog.invalidate_artwork_matches();
         true
+    }
+
+    pub(crate) fn is_favorites_row(&self, row_id: &str) -> bool {
+        self.row_metadata
+            .get(row_id)
+            .is_some_and(|meta| meta.kind == ShelfRowKind::Favorites)
     }
 
     fn sync_shelves(&mut self) {
         #[cfg(target_os = "android")]
         self.media_artwork.invalidate_requests();
-        let favorites = Shelf {
-            id: "favorites".into(),
-            items: self
-                .launcher
-                .visible_favorites()
-                .map(|app| app.id.clone())
-                .collect(),
-            visible: true,
-            show_empty_target: true,
-        };
-        let watch_next = self
-            .listing_shelves
-            .iter()
-            .find(|row| row.id == "watch-next");
-        let mut watched = watch_next
-            .into_iter()
-            .flat_map(|row| row.items.iter())
-            .filter_map(|id| {
-                self.listings
-                    .get(id)
-                    .filter(|item| !self.preferences.is_listing_hidden(&item.id, item.played))
-                    .and_then(|item| item.played.map(|time| (id, time)))
-            })
-            .collect::<Vec<_>>();
-        watched.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
-        let watched = (!watched.is_empty()).then(|| Shelf {
-            id: "watch-next".into(),
-            items: watched.into_iter().map(|(id, _)| id.clone()).collect(),
-            visible: true,
-            show_empty_target: false,
-        });
-        let discovery = self
-            .listing_shelves
-            .iter()
-            .filter(|row| row.id == "recommended")
-            .cloned()
-            .chain(self.catalog.shelves())
-            .collect::<Vec<_>>();
-        let discovery = self
-            .preferences
-            .discovery()
-            .into_iter()
-            .filter(|name| !self.preferences.hidden_rows.contains(*name))
-            .filter_map(|name| {
-                let id = match name {
-                    "Trending Movies" => "trending-movies",
-                    "Trending TV" => "trending-tv",
-                    _ => "recommended",
-                };
-                discovery.iter().find(|row| row.id == id).cloned()
-            });
-        let stremio = self
-            .listing_shelves
-            .iter()
-            .filter(|row| row.id == "stremio")
-            .filter_map(|row| {
-                let items: Vec<String> = row
-                    .items
-                    .iter()
-                    .filter(|id| {
-                        self.listings.get(*id).is_some_and(|item| {
-                            !self.preferences.is_listing_hidden(&item.id, item.played)
+
+        let mut next_shelves = Vec::new();
+        let mut next_meta = BTreeMap::new();
+
+        for row in &self.preferences.rows {
+            if !row.enabled {
+                continue;
+            }
+            match &row.source {
+                RowSource::System(SystemRow::Favorites) => {
+                    let items: Vec<String> = self
+                        .launcher
+                        .visible_favorites()
+                        .map(|app| app.id.clone())
+                        .collect();
+                    next_meta.insert(
+                        row.id.clone(),
+                        ShelfMeta {
+                            title: row.title.clone(),
+                            subtitle: None,
+                            kind: ShelfRowKind::Favorites,
+                        },
+                    );
+                    next_shelves.push(Shelf {
+                        id: row.id.clone(),
+                        items,
+                        visible: true,
+                        show_empty_target: true,
+                    });
+                }
+                RowSource::System(SystemRow::WatchNext) => {
+                    let mut watched: Vec<(&String, Option<i64>)> = self
+                        .watch_next_ids
+                        .iter()
+                        .filter_map(|id| {
+                            self.listings
+                                .get(id)
+                                .filter(|item| {
+                                    !self.preferences.is_listing_hidden(&item.id, item.played)
+                                })
+                                .map(|item| (id, item.played))
                         })
-                    })
-                    .cloned()
-                    .collect();
-                (!items.is_empty()).then(|| Shelf {
-                    id: row.id.clone(),
-                    items,
-                    visible: row.visible,
-                    show_empty_target: row.show_empty_target,
-                })
-            });
-        self.shelves = stremio
-            .chain(watched)
-            .filter(|_| !self.preferences.hidden_rows.contains(settings::WATCH))
-            .chain([favorites])
-            .chain(discovery)
-            .collect();
+                        .collect();
+                    watched.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
+                    if !watched.is_empty() {
+                        next_meta.insert(
+                            row.id.clone(),
+                            ShelfMeta {
+                                title: row.title.clone(),
+                                subtitle: None,
+                                kind: ShelfRowKind::WatchNext,
+                            },
+                        );
+                        next_shelves.push(Shelf {
+                            id: row.id.clone(),
+                            items: watched.into_iter().map(|(id, _)| id.clone()).collect(),
+                            visible: true,
+                            show_empty_target: false,
+                        });
+                    }
+                }
+                RowSource::AppChannel(channel_key) => {
+                    let mut subtitle: Option<String> = None;
+                    let items: Vec<String> = self
+                        .channel_listing_ids
+                        .iter()
+                        .filter_map(|id| {
+                            let item = self.listings.get(id)?;
+                            let ListingSource::Channel(item_key) = &item.source else {
+                                return None;
+                            };
+                            if !channel_key.matches(item_key)
+                                || self.preferences.is_listing_hidden(&item.id, item.played)
+                            {
+                                return None;
+                            }
+                            if subtitle.is_none() {
+                                subtitle = Some(item.publisher.clone());
+                            }
+                            Some(id.clone())
+                        })
+                        .collect();
+                    if !items.is_empty() {
+                        let is_continue = channel_key
+                            .display_name
+                            .as_deref()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("Continue Watching"));
+                        next_meta.insert(
+                            row.id.clone(),
+                            ShelfMeta {
+                                title: row.title.clone(),
+                                subtitle,
+                                kind: ShelfRowKind::AppChannel { is_continue },
+                            },
+                        );
+                        next_shelves.push(Shelf {
+                            id: row.id.clone(),
+                            items,
+                            visible: true,
+                            show_empty_target: false,
+                        });
+                    }
+                }
+                RowSource::Tmdb(_) => {
+                    let items: Vec<String> = self
+                        .catalog
+                        .row_entries(&row.id)
+                        .iter()
+                        .map(catalog::entry_id)
+                        .collect();
+                    if !items.is_empty() {
+                        next_meta.insert(
+                            row.id.clone(),
+                            ShelfMeta {
+                                title: row.title.clone(),
+                                subtitle: None,
+                                kind: ShelfRowKind::Tmdb,
+                            },
+                        );
+                        next_shelves.push(Shelf {
+                            id: row.id.clone(),
+                            items,
+                            visible: true,
+                            show_empty_target: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        self.row_metadata = next_meta;
+        self.shelves = next_shelves;
         self.horizontal_scroll
             .retain(|id, _| self.shelves.iter().any(|row| &row.id == id));
         for shelf in &self.shelves {
             self.horizontal_scroll.entry(shelf.id.clone()).or_default();
         }
+        self.navigation
+            .set_preferred_initial_row(self.preferences.preferred_initial_row.clone());
         self.navigation.replace_shelves(self.shelves.clone());
         self.scroll_to_focus();
     }
@@ -711,16 +797,20 @@ impl Home {
         let previous = self.navigation.focus().clone();
         if matches!(direction, Direction::Up | Direction::Down) {
             let rem = window.rem_size().as_f32().max(1.0);
+            let row_metadata = &self.row_metadata;
+            let horizontal_scroll = &self.horizontal_scroll;
             self.navigation
                 .move_focus_vertical_spatial(direction, |row_id, index| {
-                    let card_w = if row_id == "favorites" {
+                    let is_favorites = row_metadata
+                        .get(row_id)
+                        .is_some_and(|meta| meta.kind == ShelfRowKind::Favorites);
+                    let card_w = if is_favorites {
                         layout::APP_CARD_WIDTH_REM
                     } else {
                         layout::MEDIA_CARD_WIDTH_REM
                     };
                     let stride = card_w + layout::SHELF_CARD_GAP_REM;
-                    let scroll_x = self
-                        .horizontal_scroll
+                    let scroll_x = horizontal_scroll
                         .get(row_id)
                         .map_or(0.0, |handle| handle.offset().x.as_f32() / rem);
                     index as f32 * stride + card_w * 0.5 + scroll_x
@@ -731,6 +821,8 @@ impl Home {
         if self.navigation.focus() != &previous {
             self.scroll_to_focus();
             self.maybe_match_focused_media(window, cx);
+            #[cfg(target_os = "android")]
+            self.ensure_nearby_tmdb_rows(false, window, cx);
             cx.notify();
         }
         cx.stop_propagation();
@@ -893,7 +985,7 @@ impl Home {
     fn build_hero_content(&self, focus: &Focus, accent_rgb: [f32; 3]) -> hero_stage::HeroContent {
         match focus {
             Focus::Toolbar | Focus::ToolbarSettings => hero_stage::HeroContent::Empty,
-            Focus::Shelf { row, item: None } if row == "favorites" => {
+            Focus::Shelf { row, item: None } if self.is_favorites_row(row) => {
                 hero_stage::HeroContent::App {
                     title: "Choose favorites".into(),
                 }
@@ -901,7 +993,7 @@ impl Home {
             Focus::Shelf {
                 row,
                 item: Some(id),
-            } if row == "favorites" => {
+            } if self.is_favorites_row(row) => {
                 if self.app_artwork.get(id).is_some_and(|art| art.banner) {
                     hero_stage::HeroContent::Empty
                 } else {
@@ -919,10 +1011,16 @@ impl Home {
                 item: Some(id),
             } => {
                 if let Some(listing) = self.listings.get(id) {
-                    let eyebrow = if row == "stremio" || row == "watch-next" {
-                        format!("Continue Watching  ·  {}", listing.publisher)
-                    } else {
-                        format!("Recommended  ·  {}", listing.publisher)
+                    let meta = self.row_metadata.get(row);
+                    let eyebrow = match meta.map(|m| m.kind) {
+                        Some(ShelfRowKind::WatchNext)
+                        | Some(ShelfRowKind::AppChannel { is_continue: true }) => {
+                            format!("Continue Watching  ·  {}", listing.publisher)
+                        }
+                        _ => {
+                            let label = meta.map_or("Recommended", |m| m.title.as_str());
+                            format!("{label}  ·  {}", listing.publisher)
+                        }
                     };
                     let mut parts = Vec::new();
                     if let Some(ep) = listing.episode_label() {
@@ -1135,7 +1233,7 @@ impl Home {
                 }
             }
             details_view::DetailsAction::PlayStremio => {
-                self.catalog.play();
+                self.catalog.play(self.launcher.apps());
             }
             details_view::DetailsAction::LaunchProvider { package, .. } => {
                 #[cfg(target_os = "android")]
@@ -1201,7 +1299,8 @@ impl Home {
         let Focus::Shelf { row, item } = &origin else {
             return;
         };
-        if row != "favorites" && long_press && !self.media_context_actions(&origin).is_empty() {
+        let is_favorites = self.is_favorites_row(row);
+        if !is_favorites && long_press && !self.media_context_actions(&origin).is_empty() {
             self.open_context_actions(origin, cx);
             return;
         }
@@ -1217,7 +1316,7 @@ impl Home {
             android::launch_listing(_listing);
             return;
         }
-        if row == "favorites" {
+        if is_favorites {
             match item {
                 None => self.open_drawer(Route::EditFavorites, window, cx),
                 Some(id) if long_press => self.open_app_actions(id.clone(), cx),
@@ -1545,7 +1644,7 @@ impl Render for Home {
             let panel = settings::element(
                 title,
                 &controls,
-                self.settings_select,
+                &self.settings_select,
                 &self.preferences,
                 &self.settings_scroll,
                 live_glow,

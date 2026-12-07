@@ -101,24 +101,43 @@ class RustHost(private val activity: Activity) {
         .put("clock24", preferences.getBoolean("clock24", true))
         .put("glow", preferences.getBoolean("glow", true))
         .put("wallpaper", preferences.getString("wallpaper", "earth") ?: "earth")
+        .apply {
+            preferences.getString("rows", null)?.let { raw ->
+                runCatching { JSONArray(raw) }.getOrNull()?.let { put("rows", it) }
+            }
+            preferences.getString("preferredInitialRow", null)?.let { put("preferredInitialRow", it) }
+        }
         .put("hiddenRows", JSONArray(preferences.getStringSet("hiddenRows", emptySet()).orEmpty()))
         .put("discoveryRowOrder", JSONArray(preferences.getString("discoveryRowOrder", "").orEmpty().split('|')))
         .put("hiddenListings", JSONObject(preferences.getString("hiddenListings", "{}") ?: "{}"))
 
     fun saveLauncherSettings(payload: String) {
         val settings = JSONObject(payload)
-        val hidden = settings.getJSONArray("hiddenRows")
-        val order = settings.getJSONArray("discoveryRowOrder")
+        val hidden = settings.optJSONArray("hiddenRows")
+        val order = settings.optJSONArray("discoveryRowOrder")
+        val rows = settings.optJSONArray("rows")
         val hiddenListings = settings.optJSONObject("hiddenListings")?.toString() ?: "{}"
-        preferences.edit()
+        val editor = preferences.edit()
             .putBoolean("compactUi", settings.getBoolean("compactUi"))
             .putBoolean("clock24", settings.getBoolean("clock24"))
             .putBoolean("glow", settings.getBoolean("glow"))
             .putString("wallpaper", settings.optString("wallpaper", "earth"))
-            .putStringSet("hiddenRows", (0 until hidden.length()).map(hidden::getString).toSet())
-            .putString("discoveryRowOrder", (0 until order.length()).map(order::getString).joinToString("|"))
             .putString("hiddenListings", hiddenListings)
-            .apply()
+        if (rows != null) {
+            editor.putString("rows", rows.toString())
+        }
+        if (settings.has("preferredInitialRow") && !settings.isNull("preferredInitialRow")) {
+            editor.putString("preferredInitialRow", settings.optString("preferredInitialRow"))
+        } else {
+            editor.remove("preferredInitialRow")
+        }
+        if (hidden != null) {
+            editor.putStringSet("hiddenRows", (0 until hidden.length()).map(hidden::getString).toSet())
+        }
+        if (order != null) {
+            editor.putString("discoveryRowOrder", (0 until order.length()).map(order::getString).joinToString("|"))
+        }
+        editor.apply()
     }
 
     fun chooseHome() = activity.runOnUiThread {
@@ -208,6 +227,10 @@ class RustHost(private val activity: Activity) {
 
     fun openStremio(kind: String, imdbId: String) = activity.runOnUiThread {
         if (!imdbId.matches(Regex("tt[0-9]+"))) return@runOnUiThread
+        val stremioInstalled = runCatching {
+            activity.packageManager.getPackageInfo("com.stremio.one", 0)
+        }.isSuccess
+        if (!stremioInstalled) return@runOnUiThread
         val path = when (kind) {
             "movie" -> "movie/$imdbId"
             "tv" -> "series/$imdbId"

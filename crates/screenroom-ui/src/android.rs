@@ -9,7 +9,7 @@ use gpui::{Image, ImageFormat, RenderImage};
 use gpui_mobile::android::jni::{activity, with_env};
 use jni::{jni_sig, jni_str, objects::JValue};
 use screenroom_core::launcher::TvApp;
-use screenroom_core::tv_listings::{Listing, ListingsSnapshot};
+use screenroom_core::tv_listings::{Listing, ListingsSnapshot, ParsedListings};
 use serde::Deserialize;
 
 pub enum HostEvent {
@@ -118,11 +118,13 @@ pub fn launcher_snapshot() -> Result<Snapshot, String> {
         });
     }
     apps.sort_by_cached_key(|app| (app.label.to_lowercase(), app.id.clone()));
+    let mut settings = snapshot.settings;
+    settings.migrate_legacy();
     Ok(Snapshot {
         apps,
         artwork,
         favorites: snapshot.favorites,
-        settings: snapshot.settings,
+        settings,
     })
 }
 
@@ -157,7 +159,7 @@ fn bake_app_banner(bytes: &[u8]) -> (Option<Arc<RenderImage>>, Option<Arc<Render
 }
 
 pub enum ListingsResult {
-    Available(Vec<Listing>),
+    Available(ParsedListings),
     PermissionDenied,
 }
 
@@ -172,7 +174,7 @@ pub fn tv_listings() -> Result<ListingsResult, String> {
     match serde_json::from_str::<Payload>(&read_string(jni_str!("tvListingsSnapshot"))?)
         .map_err(|error| error.to_string())?
     {
-        Payload::Available(snapshot) => Ok(ListingsResult::Available(snapshot.into_shelves())),
+        Payload::Available(snapshot) => Ok(ListingsResult::Available(snapshot.into_parsed())),
         Payload::Permission { denied: true } => Ok(ListingsResult::PermissionDenied),
         Payload::Permission { denied: false } => Err("Invalid TV listings response".into()),
     }
@@ -291,10 +293,12 @@ pub fn catalog_options() -> Result<String, String> {
     read_string(jni_str!("catalogOptions"))
 }
 
+#[allow(dead_code)]
 pub fn read_trending() -> Option<String> {
     read_string(jni_str!("readTrending")).ok()
 }
 
+#[allow(dead_code)]
 pub fn save_trending(payload: &str) {
     send_string(jni_str!("saveTrending"), payload);
 }
@@ -382,4 +386,8 @@ pub fn artwork_cache_dir() -> Option<std::path::PathBuf> {
     read_string(jni_str!("artworkCacheDir"))
         .ok()
         .map(Into::into)
+}
+
+pub fn tmdb_cache_dir() -> Option<std::path::PathBuf> {
+    artwork_cache_dir().and_then(|dir| dir.parent().map(|parent| parent.join("rust-tmdb-v1")))
 }

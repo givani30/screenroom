@@ -5883,6 +5883,7 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "reqwest",
+ "screenroom-core",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

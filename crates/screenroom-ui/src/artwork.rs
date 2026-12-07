@@ -393,8 +393,7 @@ impl Home {
         listing: &screenroom_core::tv_listings::Listing,
         hero: bool,
     ) -> impl Iterator<Item = String> + '_ {
-        use screenroom_core::tv_listings::ShelfKind;
-        (hero || listing.shelf != ShelfKind::Recommended)
+        (hero || !listing.is_youtube_like())
             .then_some(listing.hero_artwork.as_slice())
             .into_iter()
             .flatten()
@@ -473,8 +472,11 @@ impl Home {
             if index.abs_diff(row_index) > 2 {
                 continue;
             }
-            let (_, visible) =
-                Self::shelf_card_window(row, self.horizontal_scroll.get(&row.id), window);
+            let (_, visible) = Self::shelf_card_window(
+                self.is_favorites_row(&row.id),
+                self.horizontal_scroll.get(&row.id),
+                window,
+            );
             let start = visible.start.min(row.items.len());
             let end = visible.end.min(row.items.len());
             tile_ids.extend(row.items[start..end].iter().map(|id| {

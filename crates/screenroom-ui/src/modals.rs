@@ -16,7 +16,7 @@ use crate::{
 pub(crate) enum MediaContextAction {
     Resume {
         id: String,
-        publisher: &'static str,
+        publisher: String,
         is_continue: bool,
     },
     ViewDetails {
@@ -107,10 +107,16 @@ impl Home {
         };
         let mut actions = Vec::new();
         if let Some(listing) = self.listings.get(id) {
-            let is_continue = row == "stremio" || row == "watch-next";
+            let is_continue = self.row_metadata.get(row).is_some_and(|meta| {
+                matches!(
+                    meta.kind,
+                    crate::ShelfRowKind::WatchNext
+                        | crate::ShelfRowKind::AppChannel { is_continue: true }
+                )
+            });
             actions.push(MediaContextAction::Resume {
                 id: id.clone(),
-                publisher: listing.publisher,
+                publisher: listing.publisher.clone(),
                 is_continue,
             });
             #[cfg(target_os = "android")]
@@ -167,14 +173,14 @@ impl Home {
                         let listing = self
                             .listings
                             .get(&id)
-                            .map(|item| (item.id.clone(), item.publisher));
+                            .map(|item| (item.id.clone(), item.publisher.clone()));
                         self.open_catalog_details(id, entry, listing, window, cx);
                     }
                 }
             }
             MediaContextAction::HideFromContinueWatching { id, played } => {
                 self.preferences.hide_listing(id, played);
-                self.apply_settings(cx);
+                self.apply_settings(window, cx);
                 self.maybe_match_focused_media(window, cx);
             }
         }

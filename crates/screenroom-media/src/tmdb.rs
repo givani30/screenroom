@@ -1,11 +1,18 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::Mutex,
+    fs,
+    io::Write as _,
+    path::Path,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
 use futures_util::{StreamExt, stream};
 use reqwest::{Client, Url};
+pub use screenroom_core::rows::{TmdbMediaType, TmdbPreset, TmdbRowSpec, TmdbSortOrder};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
@@ -16,6 +23,8 @@ const MISS_TTL: u64 = 6 * 60 * 60;
 const AVAILABLE_TTL: u64 = 6 * 60 * 60;
 const UNAVAILABLE_TTL: u64 = 30 * 60;
 const MOVIE_SHELF_TTL: u64 = 48 * 60 * 60;
+pub const ROW_CACHE_TTL: u64 = 6 * 60 * 60;
+pub const ROW_STALE_TTL: u64 = 7 * 24 * 60 * 60;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -150,15 +159,25 @@ impl Tmdb {
         segments: &[&str],
         query: &[(&str, &str)],
     ) -> Result<T, Error> {
-        let response = self
+        self.get_with_language(segments, query, &self.language)
+            .await
+    }
+
+    async fn get_with_language<T: serde::de::DeserializeOwned>(
+        &self,
+        segments: &[&str],
+        query: &[(&str, &str)],
+        language: &str,
+    ) -> Result<T, Error> {
+        let mut builder = self
             .http
             .get(endpoint(&self.base, segments)?)
             .bearer_auth(&self.token)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .query(&[("language", self.language.as_str())])
-            .query(query)
-            .send()
-            .await?;
+            .header(reqwest::header::ACCEPT, "application/json");
+        if !query.iter().any(|(key, _)| *key == "language") {
+            builder = builder.query(&[("language", language)]);
+        }
+        let response = builder.query(query).send().await?;
         decode(response).await
     }
 
@@ -327,6 +346,336 @@ impl Tmdb {
             )
             .await?;
         Ok(data.into_details(entry.kind, &self.language))
+    }
+
+    pub async fn fetch_row(&self, spec: &TmdbRowSpec) -> Result<Vec<Entry>, Error> {
+        let sanitized = spec.sanitized();
+        let limit = usize::from(sanitized.limit);
+        let requests = resolve_row_requests(&sanitized, &self.language);
+        let mut entries = if requests.len() == 1 {
+            let req = &requests[0];
+            let segs: Vec<&str> = req.segments.iter().map(String::as_str).collect();
+            let params: Vec<(&str, &str)> = req
+                .query
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let titles: Titles = self
+                .get_with_language(&segs, &params, &self.language)
+                .await?;
+            let mut ids = HashSet::new();
+            titles
+                .results
+                .into_iter()
+                .filter_map(|title| title.entry(req.kind))
+                .filter(|entry| ids.insert(entry.id))
+                .take(limit)
+                .collect()
+        } else {
+            let (movie_req, tv_req) = (&requests[0], &requests[1]);
+            let m_segs: Vec<&str> = movie_req.segments.iter().map(String::as_str).collect();
+            let m_params: Vec<(&str, &str)> = movie_req
+                .query
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let t_segs: Vec<&str> = tv_req.segments.iter().map(String::as_str).collect();
+            let t_params: Vec<(&str, &str)> = tv_req
+                .query
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let (movies_res, tv_res) = futures_util::future::join(
+                self.get_with_language::<Titles>(&m_segs, &m_params, &self.language),
+                self.get_with_language::<Titles>(&t_segs, &t_params, &self.language),
+            )
+            .await;
+            let movies = movies_res?
+                .results
+                .into_iter()
+                .filter_map(|t| t.entry(Kind::Movie))
+                .collect();
+            let tv = tv_res?
+                .results
+                .into_iter()
+                .filter_map(|t| t.entry(Kind::Tv))
+                .collect();
+            merge_mixed_entries(movies, tv, limit)
+        };
+        self.hydrate_card_backdrops(&mut entries).await;
+        Ok(entries)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedRequest {
+    pub kind: Kind,
+    pub segments: Vec<String>,
+    pub query: Vec<(String, String)>,
+}
+
+/// Resolves a `TmdbRowSpec` into one (Movie or Tv) or two (Mixed) validated TMDB requests.
+pub fn resolve_row_requests(spec: &TmdbRowSpec, default_language: &str) -> Vec<ResolvedRequest> {
+    let spec = spec.sanitized();
+    let effective_language = spec
+        .language
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_language)
+        .to_owned();
+    let watch_region = spec
+        .region
+        .as_deref()
+        .map(str::to_owned)
+        .or_else(|| {
+            effective_language
+                .split(['-', '_'])
+                .nth(1)
+                .map(str::to_ascii_uppercase)
+        })
+        .unwrap_or_else(|| "US".into());
+
+    let kinds: &[Kind] = match spec.media_type {
+        TmdbMediaType::Movie => &[Kind::Movie],
+        TmdbMediaType::Tv => &[Kind::Tv],
+        TmdbMediaType::Mixed => &[Kind::Movie, Kind::Tv],
+    };
+
+    kinds
+        .iter()
+        .map(|&kind| build_kind_request(&spec, kind, &effective_language, &watch_region))
+        .collect()
+}
+
+fn build_kind_request(
+    spec: &TmdbRowSpec,
+    kind: Kind,
+    language: &str,
+    watch_region: &str,
+) -> ResolvedRequest {
+    let mut query = vec![("language".to_owned(), language.to_owned())];
+    let segments: Vec<String> = match spec.preset {
+        TmdbPreset::Trending => {
+            vec!["trending".into(), kind.path().into(), "week".into()]
+        }
+        TmdbPreset::Popular => {
+            if kind == Kind::Movie
+                && let Some(region) = &spec.region
+            {
+                query.push(("region".into(), region.clone()));
+            }
+            vec![kind.path().into(), "popular".into()]
+        }
+        TmdbPreset::TopRated => {
+            if kind == Kind::Movie
+                && let Some(region) = &spec.region
+            {
+                query.push(("region".into(), region.clone()));
+            }
+            vec![kind.path().into(), "top_rated".into()]
+        }
+        TmdbPreset::Upcoming => {
+            if kind == Kind::Movie {
+                if let Some(region) = &spec.region {
+                    query.push(("region".into(), region.clone()));
+                }
+                vec!["movie".into(), "upcoming".into()]
+            } else {
+                vec!["tv".into(), "on_the_air".into()]
+            }
+        }
+        TmdbPreset::Discover => {
+            query.push(("include_adult".into(), "false".into()));
+            let sort_by = match (kind, spec.sort_order) {
+                (_, TmdbSortOrder::PopularityDesc) => "popularity.desc",
+                (_, TmdbSortOrder::VoteAverageDesc) => "vote_average.desc",
+                (Kind::Movie, TmdbSortOrder::ReleaseDateDesc) => "primary_release_date.desc",
+                (Kind::Tv, TmdbSortOrder::ReleaseDateDesc) => "first_air_date.desc",
+                (Kind::Movie, TmdbSortOrder::RevenueDesc) => "revenue.desc",
+                (Kind::Tv, TmdbSortOrder::RevenueDesc) => "popularity.desc",
+            };
+            query.push(("sort_by".into(), sort_by.into()));
+
+            if !spec.genres.is_empty() {
+                let joined = spec
+                    .genres
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                query.push(("with_genres".into(), joined));
+            }
+            let date_prefix = if kind == Kind::Movie {
+                "primary_release_date"
+            } else {
+                "first_air_date"
+            };
+            if let Some(year_min) = spec.year_min {
+                query.push((format!("{date_prefix}.gte"), format!("{year_min}-01-01")));
+            }
+            if let Some(year_max) = spec.year_max {
+                query.push((format!("{date_prefix}.lte"), format!("{year_max}-12-31")));
+            }
+            if let Some(min_rating) = spec.min_rating {
+                query.push(("vote_average.gte".into(), format!("{min_rating:.1}")));
+            }
+            if let Some(min_votes) = spec.min_votes {
+                query.push(("vote_count.gte".into(), min_votes.to_string()));
+            }
+            if kind == Kind::Movie
+                && let Some(region) = &spec.region
+            {
+                query.push(("region".into(), region.clone()));
+            }
+            if !spec.watch_providers.is_empty() {
+                let joined = spec
+                    .watch_providers
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join("|");
+                query.push(("with_watch_providers".into(), joined));
+                query.push(("watch_region".into(), watch_region.to_owned()));
+            }
+            vec!["discover".into(), kind.path().into()]
+        }
+    };
+    ResolvedRequest {
+        kind,
+        segments,
+        query,
+    }
+}
+
+/// Deterministically interleaves Movie and TV entries while deduplicating by `(kind, id)`.
+pub fn merge_mixed_entries(movies: Vec<Entry>, tv: Vec<Entry>, limit: usize) -> Vec<Entry> {
+    let mut merged = Vec::with_capacity(limit);
+    let mut seen = HashSet::new();
+    let mut m_iter = movies.into_iter();
+    let mut t_iter = tv.into_iter();
+
+    while merged.len() < limit {
+        let mut progressed = false;
+        if let Some(m) = m_iter.next() {
+            progressed = true;
+            if seen.insert((m.kind, m.id)) {
+                merged.push(m);
+                if merged.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if let Some(t) = t_iter.next() {
+            progressed = true;
+            if seen.insert((t.kind, t.id)) {
+                merged.push(t);
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    merged
+}
+
+/// Returns a stable 128-bit FNV-1a hex key for a canonicalized `TmdbRowSpec` + language.
+pub fn row_cache_key(spec: &TmdbRowSpec, default_language: &str) -> String {
+    let clean = spec.sanitized();
+    let lang = clean
+        .language
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_language);
+    let payload = serde_json::json!([&clean, lang]).to_string();
+    let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    for byte in payload.as_bytes() {
+        hash ^= u128::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+    }
+    format!("{hash:032x}")
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct CachedRow {
+    pub fetched_at: u64,
+    pub language: String,
+    pub entries: Vec<Entry>,
+}
+
+pub struct RowCache;
+
+impl RowCache {
+    pub fn read(dir: &Path, key: &str, now: u64) -> Option<(Vec<Entry>, bool)> {
+        let path = dir.join(format!("{key}.json"));
+        let raw = fs::read_to_string(path).ok()?;
+        let cached: CachedRow = serde_json::from_str(&raw).ok()?;
+        let age = now.checked_sub(cached.fetched_at)?;
+        if age >= ROW_STALE_TTL {
+            return None;
+        }
+        let is_fresh = age < ROW_CACHE_TTL;
+        Some((cached.entries, is_fresh))
+    }
+
+    pub fn write(
+        dir: &Path,
+        key: &str,
+        language: &str,
+        entries: &[Entry],
+        now: u64,
+    ) -> std::io::Result<()> {
+        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        fs::create_dir_all(dir)?;
+        let payload = serde_json::to_string(&CachedRow {
+            fetched_at: now,
+            language: language.to_owned(),
+            entries: entries.to_vec(),
+        })
+        .map_err(std::io::Error::other)?;
+        let path = dir.join(format!("{key}.json"));
+        let (temp, mut file) = loop {
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let temp = dir.join(format!("{key}.{id}.tmp"));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+            {
+                Ok(file) => break (temp, file),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        if let Err(error) = file.write_all(payload.as_bytes()) {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
+        drop(file);
+        if let Err(error) = fs::rename(&temp, &path) {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn prune_orphans(dir: &Path, active_keys: &HashSet<String>) -> std::io::Result<usize> {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Ok(0);
+        };
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !active_keys.contains(stem) && fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 }
 
@@ -1079,5 +1428,91 @@ mod tests {
             select_card_backdrop(&backdrops[..2], Some("/hero.jpg"), "en-US").as_deref(),
             Some("/textless.jpg")
         );
+    }
+
+    #[test]
+    fn resolve_row_requests_validates_endpoints_and_sanitizes_filters() {
+        let trending = TmdbRowSpec {
+            media_type: TmdbMediaType::Movie,
+            preset: TmdbPreset::Trending,
+            genres: vec![28],
+            region: Some("NL".into()),
+            ..TmdbRowSpec::default()
+        };
+        let reqs = resolve_row_requests(&trending, "en-US");
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].segments, ["trending", "movie", "week"]);
+        assert_eq!(reqs[0].query, [("language".into(), "en-US".into())]);
+
+        let discover = TmdbRowSpec {
+            media_type: TmdbMediaType::Mixed,
+            preset: TmdbPreset::Discover,
+            genres: vec![878, 18],
+            year_min: Some(2020),
+            year_max: Some(2025),
+            min_rating: Some(7.2),
+            min_votes: Some(50),
+            watch_providers: vec![8],
+            sort_order: TmdbSortOrder::RevenueDesc,
+            ..TmdbRowSpec::default()
+        };
+        let mixed = resolve_row_requests(&discover, "en-GB");
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(mixed[0].segments, ["discover", "movie"]);
+        assert!(
+            mixed[0]
+                .query
+                .contains(&("sort_by".into(), "revenue.desc".into()))
+        );
+        assert!(
+            mixed[0]
+                .query
+                .contains(&("watch_region".into(), "GB".into()))
+        );
+        assert_eq!(mixed[1].segments, ["discover", "tv"]);
+        // RevenueDesc is not valid for TV discover and falls back to popularity.desc.
+        assert!(
+            mixed[1]
+                .query
+                .contains(&("sort_by".into(), "popularity.desc".into()))
+        );
+    }
+
+    #[test]
+    fn merge_mixed_entries_interleaves_and_deduplicates() {
+        let m1 = sample_entry(1, 2024);
+        let m2 = sample_entry(2, 2023);
+        let mut t1 = sample_entry(1, 2024);
+        t1.kind = Kind::Tv;
+        let mut t2 = sample_entry(3, 2022);
+        t2.kind = Kind::Tv;
+        let merged = merge_mixed_entries(vec![m1.clone(), m2.clone()], vec![t1.clone(), t2], 3);
+        assert_eq!(merged, vec![m1, t1, m2]);
+    }
+
+    #[test]
+    fn row_cache_reads_writes_and_prunes_orphans() {
+        let dir = std::env::temp_dir().join(format!("screenroom-tmdb-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let spec = TmdbRowSpec::trending_movies();
+        let key = row_cache_key(&spec, "en-US");
+        let entry = sample_entry(42, 2024);
+        let now = 1_800_000_000;
+
+        RowCache::write(&dir, &key, "en-US", std::slice::from_ref(&entry), now).unwrap();
+        let (entries, fresh) = RowCache::read(&dir, &key, now + 60).unwrap();
+        assert!(fresh);
+        assert_eq!(entries, vec![entry]);
+
+        let (_, stale) = RowCache::read(&dir, &key, now + ROW_CACHE_TTL + 1).unwrap();
+        assert!(!stale);
+        assert!(RowCache::read(&dir, &key, now + ROW_STALE_TTL + 1).is_none());
+
+        RowCache::write(&dir, "orphan_key", "en-US", &[], now).unwrap();
+        let active = HashSet::from([key.clone()]);
+        assert_eq!(RowCache::prune_orphans(&dir, &active).unwrap(), 1);
+        assert!(dir.join(format!("{key}.json")).exists());
+        assert!(!dir.join("orphan_key.json").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

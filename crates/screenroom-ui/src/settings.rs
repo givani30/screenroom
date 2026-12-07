@@ -4,10 +4,13 @@ use gpui::{
     BoxShadow, FontWeight, Hsla, div, linear_color_stop, linear_gradient, prelude::*, px, rems,
     rgb, rgba,
 };
-use screenroom_core::color::AmbientPalette;
-
-pub const WATCH: &str = "Continue Watching";
-const DISCOVERY: [&str; 3] = ["Trending Movies", "Recommendations", "Trending TV"];
+use screenroom_core::{
+    color::AmbientPalette,
+    rows::{
+        DEFAULT_INITIAL_ROW, RowDefinition, RowSource, SystemRow, default_rows,
+        ensure_favorites_row, migrate_legacy_rows, reorder_row,
+    },
+};
 
 #[derive(Clone, Debug)]
 #[cfg_attr(target_os = "android", derive(serde::Deserialize, serde::Serialize))]
@@ -17,7 +20,13 @@ pub struct Preferences {
     pub clock24: bool,
     pub glow: bool,
     pub wallpaper: String,
+    pub rows: Vec<RowDefinition>,
+    pub preferred_initial_row: Option<String>,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[cfg_attr(target_os = "android", serde(default, skip_serializing))]
     pub hidden_rows: BTreeSet<String>,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[cfg_attr(target_os = "android", serde(default, skip_serializing))]
     pub discovery_row_order: Vec<String>,
     pub hidden_listings: BTreeMap<String, i64>,
 }
@@ -29,44 +38,49 @@ impl Default for Preferences {
             clock24: true,
             glow: true,
             wallpaper: crate::wallpapers::DEFAULT_WALLPAPER_ID.to_owned(),
+            rows: default_rows(),
+            preferred_initial_row: Some(DEFAULT_INITIAL_ROW.to_owned()),
             hidden_rows: BTreeSet::new(),
-            discovery_row_order: DISCOVERY.map(str::to_owned).to_vec(),
+            discovery_row_order: Vec::new(),
             hidden_listings: BTreeMap::new(),
         }
     }
 }
 
 impl Preferences {
-    pub fn discovery(&self) -> Vec<&'static str> {
-        let mut order = Vec::new();
-        for row in self
-            .discovery_row_order
-            .iter()
-            .map(String::as_str)
-            .chain(DISCOVERY)
-        {
-            if let Some(&known) = DISCOVERY.iter().find(|name| **name == row)
-                && !order.contains(&known)
-            {
-                order.push(known);
+    /// Migrates legacy `hidden_rows` / `discovery_row_order` preferences when
+    /// `rows` is empty, and ensures the Favorites system row is always present.
+    #[allow(dead_code)]
+    pub fn migrate_legacy(&mut self) {
+        if self.rows.is_empty() {
+            if !self.hidden_rows.is_empty() || !self.discovery_row_order.is_empty() {
+                self.rows = migrate_legacy_rows(&self.hidden_rows, &self.discovery_row_order);
+            } else {
+                self.rows = default_rows();
             }
+            self.hidden_rows.clear();
+            self.discovery_row_order.clear();
         }
-        order
+        ensure_favorites_row(&mut self.rows);
+        if self
+            .preferred_initial_row
+            .as_deref()
+            .is_some_and(str::is_empty)
+        {
+            self.preferred_initial_row = Some(DEFAULT_INITIAL_ROW.to_owned());
+        }
     }
 
-    pub fn reorder(&mut self, row: &str, forward: bool) {
-        let mut order = self.discovery();
-        if let Some(index) = order.iter().position(|name| *name == row) {
-            let neighbor = if forward {
-                (index + 1 < order.len()).then_some(index + 1)
-            } else {
-                index.checked_sub(1)
-            };
-            if let Some(neighbor) = neighbor {
-                order.swap(index, neighbor);
-                self.discovery_row_order = order.into_iter().map(str::to_owned).collect();
-            }
-        }
+    #[allow(dead_code)]
+    pub fn reset_rows_to_default(&mut self) {
+        self.rows = default_rows();
+        self.preferred_initial_row = Some(DEFAULT_INITIAL_ROW.to_owned());
+        self.hidden_rows.clear();
+        self.discovery_row_order.clear();
+    }
+
+    pub fn reorder(&mut self, row_id: &str, forward: bool) {
+        reorder_row(&mut self.rows, row_id, forward);
     }
 
     pub fn is_listing_hidden(&self, id: &str, played: Option<i64>) -> bool {
@@ -84,7 +98,7 @@ impl Preferences {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Control {
     Favorites,
     Rows,
@@ -96,7 +110,7 @@ pub enum Control {
     Wallpaper,
     Android,
     Credits,
-    Row(&'static str),
+    Row(String),
     WallpaperPreset(&'static str),
     RestoreHidden,
     Listings,
@@ -112,39 +126,36 @@ enum Trailing {
 }
 
 impl Control {
-    fn presentation(
-        self,
-        preferences: &Preferences,
-    ) -> (&'static str, Option<&'static str>, Trailing) {
+    fn presentation(&self, preferences: &Preferences) -> (String, Option<String>, Trailing) {
         match self {
             Self::Favorites => (
-                "Edit favorites",
-                Some("Pin, remove, or reorder Home apps"),
+                "Edit favorites".into(),
+                Some("Pin, remove, or reorder Home apps".into()),
                 Trailing::Chevron,
             ),
             Self::Rows => (
-                "Home rows",
-                Some("Choose visibility and discovery order"),
+                "Home rows".into(),
+                Some("Choose visibility and row order".into()),
                 Trailing::Chevron,
             ),
             Self::Sources => (
-                "Sources",
-                Some("TV listings and media refresh"),
+                "Sources".into(),
+                Some("TV listings and media refresh".into()),
                 Trailing::Chevron,
             ),
             Self::Credits => (
-                "Credits",
-                Some("Artwork, fonts, and data providers"),
+                "Credits".into(),
+                Some("Artwork, fonts, and data providers".into()),
                 Trailing::Chevron,
             ),
             Self::HomeButton => (
-                "Home button",
-                Some("Configure remote Home routing"),
+                "Home button".into(),
+                Some("Configure remote Home routing".into()),
                 Trailing::Chevron,
             ),
             Self::Clock => (
-                "Clock format",
-                Some("Displayed in the top-right bar"),
+                "Clock format".into(),
+                Some("Displayed in the top-right bar".into()),
                 Trailing::Pill {
                     label: if preferences.clock24 {
                         "24-hour"
@@ -155,8 +166,8 @@ impl Control {
                 },
             ),
             Self::Scale => (
-                "UI scale",
-                Some("Adjust density across Home and shelves"),
+                "UI scale".into(),
+                Some("Adjust density across Home and shelves".into()),
                 Trailing::Pill {
                     label: if preferences.compact_ui {
                         "Compact"
@@ -167,8 +178,8 @@ impl Control {
                 },
             ),
             Self::Glow => (
-                "Ambient glow",
-                Some("Artwork-adaptive lighting behind shelves"),
+                "Ambient glow".into(),
+                Some("Artwork-adaptive lighting behind shelves".into()),
                 Trailing::Pill {
                     label: if preferences.glow { "On" } else { "Off" },
                     active: preferences.glow,
@@ -177,8 +188,8 @@ impl Control {
             Self::Wallpaper => {
                 let preset = crate::wallpapers::preset(&preferences.wallpaper);
                 (
-                    "Wallpaper",
-                    Some("Choose Home backdrop preset"),
+                    "Wallpaper".into(),
+                    Some("Choose Home backdrop preset".into()),
                     Trailing::Pill {
                         label: preset.name,
                         active: true,
@@ -189,8 +200,8 @@ impl Control {
                 let preset = crate::wallpapers::preset(id);
                 let active = crate::wallpapers::preset(&preferences.wallpaper).id == preset.id;
                 (
-                    preset.name,
-                    Some(preset.set),
+                    preset.name.into(),
+                    Some(preset.set.into()),
                     Trailing::Pill {
                         label: if active { "Active" } else { "Select" },
                         active,
@@ -198,35 +209,53 @@ impl Control {
                 )
             }
             Self::Android => (
-                "Android Settings",
-                Some("Network, display, and device preferences"),
+                "Android Settings".into(),
+                Some("Network, display, and device preferences".into()),
                 Trailing::Chevron,
             ),
-            Self::Row(name) => {
-                let visible = !preferences.hidden_rows.contains(name);
-                let hint = if name == WATCH {
-                    Some("Stremio & Android Watch Next")
+            Self::Row(id) => {
+                if let Some(row) = preferences.rows.iter().find(|r| r.id == *id) {
+                    let hint = match &row.source {
+                        RowSource::System(SystemRow::Favorites) => {
+                            "Pinned Home apps (Left / Right to reorder)"
+                        }
+                        RowSource::System(SystemRow::WatchNext) => {
+                            "Android Watch Next (Left / Right to reorder)"
+                        }
+                        RowSource::AppChannel(_) => "App Channel (Left / Right to reorder)",
+                        RowSource::Tmdb(_) => "TMDB shelf (Left / Right to reorder)",
+                    };
+                    (
+                        row.title.clone(),
+                        Some(hint.into()),
+                        Trailing::Pill {
+                            label: if row.enabled { "Visible" } else { "Hidden" },
+                            active: row.enabled,
+                        },
+                    )
                 } else {
-                    Some("Left / Right to reorder")
-                };
-                (
-                    name,
-                    hint,
-                    Trailing::Pill {
-                        label: if visible { "Visible" } else { "Hidden" },
-                        active: visible,
-                    },
-                )
+                    (
+                        id.clone(),
+                        None,
+                        Trailing::Pill {
+                            label: "Hidden",
+                            active: false,
+                        },
+                    )
+                }
             }
             Self::RestoreHidden => {
                 let has_hidden = !preferences.hidden_listings.is_empty();
                 (
-                    "Restore hidden Continue Watching",
-                    Some(if has_hidden {
-                        "Show entries hidden from Continue Watching again"
-                    } else {
-                        "No hidden Continue Watching entries"
-                    }),
+                    "Restore hidden Continue Watching".into(),
+                    Some(
+                        if has_hidden {
+                            "Show entries hidden from Continue Watching again"
+                        } else {
+                            "No hidden Continue Watching entries"
+                        }
+                        .into(),
+                    ),
                     Trailing::Pill {
                         label: if has_hidden { "Restore" } else { "None" },
                         active: has_hidden,
@@ -234,37 +263,37 @@ impl Control {
                 )
             }
             Self::Listings => (
-                "Allow TV listings",
-                Some("Read Watch Next, Stremio, and SmartTube channels"),
+                "Allow TV listings".into(),
+                Some("Read Watch Next and Android TV app channels".into()),
                 Trailing::Chevron,
             ),
             Self::Refresh => (
-                "Refresh media",
-                Some("Reload TV listings and TMDB trending shelves"),
+                "Refresh media".into(),
+                Some("Reload TV listings and TMDB shelves".into()),
                 Trailing::Chevron,
             ),
             Self::ChooseHome => (
-                "Choose Android Home",
-                Some("Select the system default launcher"),
+                "Choose Android Home".into(),
+                Some("Select the system default launcher".into()),
                 Trailing::Chevron,
             ),
             Self::Overlay => (
-                "Display over other apps",
-                Some("Required for optional Home button fallback"),
+                "Display over other apps".into(),
+                Some("Required for optional Home button fallback".into()),
                 Trailing::Chevron,
             ),
             Self::Accessibility => (
-                "Screenroom accessibility",
-                Some("Optional Home button fallback service"),
+                "Screenroom accessibility".into(),
+                Some("Optional Home button fallback service".into()),
                 Trailing::Chevron,
             ),
         }
     }
 
-    pub fn label(self, preferences: &Preferences) -> String {
+    pub fn label(&self, preferences: &Preferences) -> String {
         let (title, _, trailing) = self.presentation(preferences);
         match trailing {
-            Trailing::Chevron => title.into(),
+            Trailing::Chevron => title,
             Trailing::Pill { label, .. } => format!("{title} · {label}"),
         }
     }
@@ -452,13 +481,13 @@ pub fn dialog_action_row(label: &str, focused: bool, subtitle: Option<&str>) -> 
 
 fn setting(
     control: Control,
-    selected: Control,
+    selected: &Control,
     preferences: &Preferences,
     accent_rgb: [f32; 3],
     cx: &gpui::Context<crate::Home>,
 ) -> impl gpui::IntoElement {
     let label = control.label(preferences);
-    let focused = control == selected;
+    let focused = &control == selected;
     let (title, subtitle, trailing) = control.presentation(preferences);
     let accent = AmbientPalette::to_rgb_u32(accent_rgb);
     let shadow: Hsla = rgba(0x00000066).into();
@@ -540,12 +569,13 @@ fn setting(
         })
         .when(focused, |tile| tile.child(crate::focus_ring(0.625, 1.0)));
 
+    let control_for_click = control.clone();
     crate::modal_button(label, focused, contents, cx, move |home, window, cx| {
         if home
             .settings_controls()
-            .is_some_and(|(_, controls)| controls.contains(&control))
+            .is_some_and(|(_, controls)| controls.contains(&control_for_click))
         {
-            home.settings_select = control;
+            home.settings_select = control_for_click.clone();
             home.settings_key("enter", window, cx);
         }
     })
@@ -577,7 +607,7 @@ fn info_card(lines: impl IntoIterator<Item = String>) -> gpui::Div {
 pub fn element(
     title: &str,
     controls: &[Control],
-    selected: Control,
+    selected: &Control,
     preferences: &Preferences,
     scroll: &gpui::ScrollHandle,
     glow_rgb: [f32; 3],
@@ -640,7 +670,7 @@ pub fn element(
                                     group.get(row),
                                     |column, control| {
                                         column.child(setting(
-                                            *control,
+                                            control.clone(),
                                             selected,
                                             preferences,
                                             accent_rgb,
@@ -662,7 +692,7 @@ pub fn element(
                     .gap(rems(0.6))
                     .children(
                         controls.iter().map(|control| {
-                            setting(*control, selected, preferences, accent_rgb, cx)
+                            setting(control.clone(), selected, preferences, accent_rgb, cx)
                         }),
                     ),
             )
@@ -673,9 +703,7 @@ pub fn element(
                     .mt(rems(0.35))
                     .text_size(rems(0.8125))
                     .text_color(rgb(0x98a3b4))
-                    .child(
-                        "Select to show or hide a shelf. Left and Right reorder discovery shelves.",
-                    ),
+                    .child("Select to show or hide a row. Left and Right reorder rows."),
             )
         })
         .when(title == "Credits", |panel| {
@@ -707,14 +735,15 @@ impl crate::Home {
                 HOME_CONTROLS
                     .iter()
                     .chain(SYSTEM_CONTROLS)
-                    .copied()
+                    .cloned()
                     .collect(),
             ),
             Route::HomeRows => (
                 "Home rows",
-                std::iter::once(WATCH)
-                    .chain(self.preferences.discovery())
-                    .map(Control::Row)
+                self.preferences
+                    .rows
+                    .iter()
+                    .map(|row| Control::Row(row.id.clone()))
                     .chain(std::iter::once(Control::RestoreHidden))
                     .collect(),
             ),
@@ -746,7 +775,7 @@ impl crate::Home {
             Control::WallpaperPreset(crate::wallpapers::preset(&self.preferences.wallpaper).id)
         } else {
             self.settings_controls()
-                .and_then(|(_, controls)| controls.first().copied())
+                .and_then(|(_, controls)| controls.into_iter().next())
                 .unwrap_or(Control::Favorites)
         };
         #[cfg(target_os = "android")]
@@ -845,19 +874,19 @@ impl crate::Home {
                 };
                 let groups = [HOME_CONTROLS, SYSTEM_CONTROLS];
                 let destination = match key {
-                    "left" => groups[0][row.min(groups[0].len() - 1)],
-                    "right" => groups[1][row.min(groups[1].len() - 1)],
-                    "up" => groups[column][row.saturating_sub(1)],
-                    _ => groups[column][(row + 1).min(groups[column].len() - 1)],
+                    "left" => groups[0][row.min(groups[0].len() - 1)].clone(),
+                    "right" => groups[1][row.min(groups[1].len() - 1)].clone(),
+                    "up" => groups[column][row.saturating_sub(1)].clone(),
+                    _ => groups[column][(row + 1).min(groups[column].len() - 1)].clone(),
                 };
                 self.settings_select = destination;
             }
-            "up" => self.settings_select = controls[index.saturating_sub(1)],
-            "down" => self.settings_select = controls[(index + 1).min(controls.len() - 1)],
+            "up" => self.settings_select = controls[index.saturating_sub(1)].clone(),
+            "down" => self.settings_select = controls[(index + 1).min(controls.len() - 1)].clone(),
             "left" | "right" => {
-                if let Control::Row(row) = self.settings_select {
-                    self.preferences.reorder(row, key == "right");
-                    self.apply_settings(cx);
+                if let Control::Row(row_id) = &self.settings_select.clone() {
+                    self.preferences.reorder(row_id, key == "right");
+                    self.apply_settings(window, cx);
                 }
             }
             "escape" => {
@@ -876,7 +905,7 @@ impl crate::Home {
                     self.maybe_match_focused_media(window, cx);
                 }
             }
-            "enter" => match self.settings_select {
+            "enter" => match self.settings_select.clone() {
                 Control::Favorites => self.open_drawer(Route::EditFavorites, window, cx),
                 Control::Rows => self.open_settings(Route::HomeRows, cx),
                 Control::Sources => self.open_settings(Route::Sources, cx),
@@ -885,29 +914,31 @@ impl crate::Home {
                 Control::Credits => self.open_settings(Route::Credits, cx),
                 Control::WallpaperPreset(id) => {
                     self.preferences.wallpaper = id.to_owned();
-                    self.apply_settings(cx);
+                    self.apply_settings(window, cx);
                 }
                 Control::Clock => {
                     self.preferences.clock24 = !self.preferences.clock24;
-                    self.apply_settings(cx);
+                    self.apply_settings(window, cx);
                 }
                 Control::Scale => {
                     self.preferences.compact_ui = !self.preferences.compact_ui;
-                    self.apply_settings(cx);
+                    self.apply_settings(window, cx);
                 }
                 Control::Glow => {
                     self.preferences.glow = !self.preferences.glow;
-                    self.apply_settings(cx);
+                    self.apply_settings(window, cx);
                 }
-                Control::Row(row) => {
-                    if !self.preferences.hidden_rows.remove(row) {
-                        self.preferences.hidden_rows.insert(row.to_owned());
+                Control::Row(row_id) => {
+                    if let Some(row) = self.preferences.rows.iter_mut().find(|r| r.id == row_id)
+                        && !matches!(row.source, RowSource::System(SystemRow::Favorites))
+                    {
+                        row.enabled = !row.enabled;
                     }
-                    self.apply_settings(cx);
+                    self.apply_settings(window, cx);
                 }
                 Control::RestoreHidden => {
                     self.preferences.restore_hidden_listings();
-                    self.apply_settings(cx);
+                    self.apply_settings(window, cx);
                 }
                 #[cfg(target_os = "android")]
                 Control::Android => crate::android::open_settings(),
@@ -916,8 +947,8 @@ impl crate::Home {
                 #[cfg(target_os = "android")]
                 Control::Refresh => {
                     self.refresh_listings(window, cx);
-                    self.catalog.invalidate();
-                    self.refresh_catalog(window, cx);
+                    self.catalog.invalidate_rows();
+                    self.ensure_nearby_tmdb_rows(true, window, cx);
                 }
                 #[cfg(target_os = "android")]
                 control => crate::android::open_home_setting(control),
@@ -942,12 +973,20 @@ impl crate::Home {
         cx.notify();
     }
 
-    pub(crate) fn apply_settings(&mut self, cx: &mut gpui::Context<Self>) {
+    pub(crate) fn apply_settings(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
         #[cfg(target_os = "android")]
         crate::android::save_settings(&self.preferences);
         self.sync_clock(cx);
         self.sync_wallpaper(cx);
         self.sync_shelves();
+        #[cfg(target_os = "android")]
+        self.ensure_nearby_tmdb_rows(false, window, cx);
+        #[cfg(not(target_os = "android"))]
+        let _ = window;
         cx.notify();
     }
 }

@@ -141,6 +141,54 @@ pub fn watch_next_publisher(package: &str) -> Option<&'static str> {
         })
 }
 
+/// Returns the known display label for any provider package in the registry.
+pub fn known_publisher(package: &str) -> Option<&'static str> {
+    PROVIDER_MATCHES
+        .iter()
+        .flat_map(|entry| entry.apps)
+        .chain(STREMIO.iter())
+        .chain(JELLYFIN.iter())
+        .find(|app| app.package == package)
+        .map(|app| app.label)
+}
+
+/// Returns a display label for any Android TV package, falling back to a
+/// humanized segment from the reverse-DNS package identifier.
+pub fn publisher_label(package: &str) -> String {
+    if let Some(label) = known_publisher(package) {
+        return label.to_owned();
+    }
+    const GENERIC: &[&str] = &[
+        "com",
+        "org",
+        "net",
+        "io",
+        "tv",
+        "android",
+        "androidtv",
+        "app",
+        "mobile",
+        "client",
+        "one",
+        "livingroom",
+        "google",
+    ];
+    let candidate = package
+        .split('.')
+        .filter(|seg| !seg.is_empty())
+        .rev()
+        .find(|seg| !GENERIC.contains(&seg.to_ascii_lowercase().as_str()))
+        .or_else(|| package.split('.').rfind(|seg| !seg.is_empty()));
+    let Some(segment) = candidate else {
+        return package.to_owned();
+    };
+    let mut chars = segment.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => package.to_owned(),
+    }
+}
+
 pub fn matching_provider_apps(name: &str) -> Option<&'static [ProviderApp]> {
     let lower = name.to_ascii_lowercase();
     PROVIDER_MATCHES
