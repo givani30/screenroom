@@ -368,18 +368,24 @@ impl Home {
             return Request::new(url, hero);
         }
         let listing = self.listings.get(id)?;
-        let matched = self.catalog.matched_artwork(id).and_then(|entry| {
-            if hero {
-                entry.hero_artwork()
-            } else {
-                entry.tile_artwork()
-            }
-        });
+        let matched = self.catalog.matched_artwork(id);
+        if hero {
+            let hero_url = matched.and_then(|entry| entry.hero_artwork());
+            return Request::new(
+                hero_url
+                    .into_iter()
+                    .chain(Self::publisher_artwork(listing, true)),
+                true,
+            );
+        }
+        let card_match = matched.and_then(|entry| entry.card_tile_artwork());
+        let fallback_match = matched.and_then(|entry| entry.tile_artwork());
         Request::new(
-            matched
+            card_match
                 .into_iter()
-                .chain(Self::publisher_artwork(listing, hero)),
-            hero,
+                .chain(Self::publisher_artwork(listing, false))
+                .chain(fallback_match),
+            false,
         )
     }
 

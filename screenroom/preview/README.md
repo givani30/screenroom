@@ -630,6 +630,40 @@ Xiaomi, Mali-G310 Vulkan, 1920 × 1080) adds:
   new surfaces and pruning unused experimental paths (`retained.rs` foreground
   cache / `adpf.rs` / `SurfaceHomeActivity`) if confirmed unnecessary.
 
+### TV UX refinements & bottom-row scroll alignment (`12230e255fb3a7e231d8cacd440d751989838020b4fd3310f4977518c5f6e83e`)
+
+- **APK SHA-256:** `12230e255fb3a7e231d8cacd440d751989838020b4fd3310f4977518c5f6e83e`
+- **Immediate long-hold triggers (`lib.rs`):** Added a 480 ms `schedule_long_press`
+  timer while `enter` is held (ignoring `event.is_held` auto-repeats) for Home
+  shelf items and All Apps / Edit Favorites tiles, so context actions open on
+  hold instead of waiting for key release.
+- **Clean Continue Watching menu & persistent hide/restore (`lib.rs`, `settings.rs`, `RustHost.kt`):**
+  Removed redundant `Open {publisher}` when `Resume in {publisher}` / `Watch in {publisher}`
+  is present, added `Remove from Continue Watching` (`Preferences::hidden_listings`,
+  auto-restored if `played` advances), and added **Restore hidden Continue Watching**
+  under **Settings → Home rows**.
+- **Distinct Card vs Hero artwork (`tmdb.rs`, `catalog.rs`, `artwork.rs`, `demo.rs`):**
+  Hydrated `Entry::card_backdrop_path` from TMDB `/{kind}/{id}/images`
+  (`select_card_backdrop` prefers distinct localized landscape backdrops for
+  cards while Hero keeps `backdrop_path`), and updated listing artwork
+  resolution to prefer distinct card/publisher art over Hero art.
+- **Remote Apps button mapping (`keyboard.rs`, `AndroidManifest.xml`, `home_override.xml`, `HomeOverride.kt`, `HomeActivity.kt`, `android.rs`, `lib.rs`):**
+  Mapped `AKEYCODE_ALL_APPS` (284) to `"all_apps"` and `Intent.ACTION_ALL_APPS` /
+  `HomeOverride` key & window interception to toggle `Route::AppDrawer`.
+- **Bottom-most row scroll consistency (`lib.rs`):** Added trailing scroll space
+  inside `home-shelves` so the bottom-most row scrolls to the same top focal line
+  under the Hero as every other row without hiding the row above in an
+  intermediate scroll state.
+- **Checks & Xiaomi MiTV (`1920 × 1080`, Vulkan Mali-G310) observations:**
+  - `cargo test --locked --workspace`: 37 tests passing (0 warnings).
+  - Trending TV screenshot confirmed distinct localized title-card artwork on
+    cards vs clean wide backdrops on Hero, and bottom-most row (**Trending TV**)
+    aligned cleanly at the top focal line under the Hero.
+  - `am start -a android.intent.action.ALL_APPS -n local.screenroom.v2/local.screenroom.HomeActivity`
+    opened **All apps** cleanly; `enabled_accessibility_services` was `null` on
+    the test unit so `KEYCODE_ALL_APPS` system interception via `HomeOverride`
+    still requires enabling **Screenroom accessibility** + **Display over other apps**.
+
 ## Media preview
 
 The optimized compatibility APK (`03ac72c4edafade65347628dcb1866bfe4d4feb3f8392c6b3d62da5f542a4df5`) restored Continue Watching above Favorites and SmartTube Recommended on the Xiaomi. Both were absent on the preceding performance build despite TV listings permission already being granted. Restoring the provider's default projection and leaving Watch Next filtering in Rust recovered both rows on cold launch. Trending Movies and Trending TV remained visible. Android Settings opened from Rust Settings and Back returned to the Rust activity.

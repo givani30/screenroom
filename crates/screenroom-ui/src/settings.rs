@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{
     BoxShadow, FontWeight, Hsla, div, linear_color_stop, linear_gradient, prelude::*, px, rems,
@@ -18,6 +18,7 @@ pub struct Preferences {
     pub glow: bool,
     pub hidden_rows: BTreeSet<String>,
     pub discovery_row_order: Vec<String>,
+    pub hidden_listings: BTreeMap<String, i64>,
 }
 
 impl Default for Preferences {
@@ -28,6 +29,7 @@ impl Default for Preferences {
             glow: true,
             hidden_rows: BTreeSet::new(),
             discovery_row_order: DISCOVERY.map(str::to_owned).to_vec(),
+            hidden_listings: BTreeMap::new(),
         }
     }
 }
@@ -64,6 +66,20 @@ impl Preferences {
             }
         }
     }
+
+    pub fn is_listing_hidden(&self, id: &str, played: Option<i64>) -> bool {
+        self.hidden_listings
+            .get(id)
+            .is_some_and(|&hidden_at| played.unwrap_or(0) <= hidden_at)
+    }
+
+    pub fn hide_listing(&mut self, id: String, played: Option<i64>) {
+        self.hidden_listings.insert(id, played.unwrap_or(0));
+    }
+
+    pub fn restore_hidden_listings(&mut self) {
+        self.hidden_listings.clear();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,6 +94,7 @@ pub enum Control {
     Android,
     Credits,
     Row(&'static str),
+    RestoreHidden,
     Listings,
     Refresh,
     TmdbToken,
@@ -161,6 +178,21 @@ impl Control {
                     Trailing::Pill {
                         label: if visible { "Visible" } else { "Hidden" },
                         active: visible,
+                    },
+                )
+            }
+            Self::RestoreHidden => {
+                let has_hidden = !preferences.hidden_listings.is_empty();
+                (
+                    "Restore hidden Continue Watching",
+                    Some(if has_hidden {
+                        "Show entries hidden from Continue Watching again"
+                    } else {
+                        "No hidden Continue Watching entries"
+                    }),
+                    Trailing::Pill {
+                        label: if has_hidden { "Restore" } else { "None" },
+                        active: has_hidden,
                     },
                 )
             }
@@ -611,6 +643,7 @@ impl crate::Home {
                 std::iter::once(WATCH)
                     .chain(self.preferences.discovery())
                     .map(Control::Row)
+                    .chain(std::iter::once(Control::RestoreHidden))
                     .collect(),
             ),
             Route::Sources => ("Sources", SOURCES.to_vec()),
@@ -780,6 +813,10 @@ impl crate::Home {
                     }
                     self.apply_settings(cx);
                 }
+                Control::RestoreHidden => {
+                    self.preferences.restore_hidden_listings();
+                    self.apply_settings(cx);
+                }
                 #[cfg(target_os = "android")]
                 Control::Android => crate::android::open_settings(),
                 #[cfg(target_os = "android")]
@@ -815,10 +852,32 @@ impl crate::Home {
         cx.notify();
     }
 
-    fn apply_settings(&mut self, cx: &mut gpui::Context<Self>) {
+    pub(crate) fn apply_settings(&mut self, cx: &mut gpui::Context<Self>) {
         #[cfg(target_os = "android")]
         crate::android::save_settings(&self.preferences);
         self.sync_shelves();
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Preferences;
+
+    #[test]
+    fn hidden_listings_stay_hidden_until_played_advances_or_restored() {
+        let mut prefs = Preferences::default();
+        prefs.hide_listing("watch-next:1".into(), Some(1_000));
+        assert!(prefs.is_listing_hidden("watch-next:1", Some(1_000)));
+        assert!(prefs.is_listing_hidden("watch-next:1", Some(900)));
+        assert!(prefs.is_listing_hidden("watch-next:1", None));
+        assert!(!prefs.is_listing_hidden("watch-next:1", Some(2_000)));
+
+        prefs.hide_listing("stremio:2".into(), None);
+        assert!(prefs.is_listing_hidden("stremio:2", None));
+
+        prefs.restore_hidden_listings();
+        assert!(!prefs.is_listing_hidden("watch-next:1", Some(1_000)));
+        assert!(!prefs.is_listing_hidden("stremio:2", None));
     }
 }

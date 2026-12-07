@@ -40,6 +40,8 @@ pub struct Entry {
     pub title: String,
     pub overview: Option<String>,
     pub backdrop_path: Option<String>,
+    #[serde(default)]
+    pub card_backdrop_path: Option<String>,
     pub poster_path: Option<String>,
     pub rating: Option<f64>,
     pub year: Option<u16>,
@@ -48,10 +50,19 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub fn tile_artwork(&self) -> Option<String> {
-        self.backdrop_path
+    pub fn card_tile_artwork(&self) -> Option<String> {
+        self.card_backdrop_path
             .as_deref()
             .map(|path| format!("https://image.tmdb.org/t/p/w780{path}"))
+    }
+
+    pub fn tile_artwork(&self) -> Option<String> {
+        self.card_tile_artwork()
+            .or_else(|| {
+                self.backdrop_path
+                    .as_deref()
+                    .map(|path| format!("https://image.tmdb.org/t/p/w780{path}"))
+            })
             .or_else(|| {
                 self.poster_path
                     .as_deref()
@@ -201,7 +212,10 @@ impl Tmdb {
                 .await?;
             matching_titles(results.results, query.kind, query.year, &normalized)
         };
-        let entry = unique_entry(candidates);
+        let mut entry = unique_entry(candidates);
+        if let Some(matched) = entry.as_mut() {
+            matched.card_backdrop_path = self.card_backdrop(matched).await;
+        }
         cache.revision += 1;
         cache.records.retain(|_, record| record.until > now);
         let ttl = if entry.is_some() { MATCH_TTL } else { MISS_TTL };
@@ -233,7 +247,7 @@ impl Tmdb {
     ) -> Result<Vec<Entry>, Error> {
         let titles: Titles = self.get(&["trending", kind.path(), "week"], &[]).await?;
         let mut ids = HashSet::new();
-        let entries = titles
+        let mut entries = titles
             .results
             .into_iter()
             .filter_map(|title| title.entry(kind))
@@ -241,6 +255,7 @@ impl Tmdb {
             .take(20)
             .collect::<Vec<_>>();
         if kind == Kind::Tv {
+            self.hydrate_card_backdrops(&mut entries).await;
             return Ok(entries);
         }
         let outcomes = &cache.outcomes;
@@ -271,11 +286,21 @@ impl Tmdb {
                 .filter_map(|(id, result)| result.map(|result| (id, result))),
         );
         cache.language.clone_from(&self.language);
-        cache.movies = entries
+        let mut available_entries = entries
+            .into_iter()
+            .filter(|entry| {
+                cache
+                    .outcomes
+                    .get(&entry.id)
+                    .is_some_and(|outcome| outcome.available && outcome.fresh(now, MOVIE_SHELF_TTL))
+            })
+            .collect::<Vec<_>>();
+        self.hydrate_card_backdrops(&mut available_entries).await;
+        cache.movies = available_entries
             .into_iter()
             .filter_map(|entry| {
                 let outcome = cache.outcomes.get(&entry.id)?;
-                (outcome.available && outcome.fresh(now, MOVIE_SHELF_TTL)).then_some(CachedMovie {
+                Some(CachedMovie {
                     entry,
                     checked_at: outcome.checked_at,
                 })
@@ -491,6 +516,7 @@ impl Title {
             year,
             overview: self.overview.filter(|text| !text.trim().is_empty()),
             backdrop_path: self.backdrop_path.filter(|path| valid_image(path)),
+            card_backdrop_path: None,
             poster_path: self.poster_path.filter(|path| valid_image(path)),
             rating: self
                 .vote_average
@@ -572,6 +598,98 @@ fn unique_entry(entries: Vec<Entry>) -> Option<Entry> {
         .filter(|entry| ids.insert((entry.kind, entry.id)));
     let first = entries.next()?;
     entries.next().is_none().then_some(first)
+}
+
+#[derive(Deserialize)]
+struct ImagesResponse {
+    #[serde(default)]
+    backdrops: Vec<BackdropImage>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct BackdropImage {
+    file_path: String,
+    iso_639_1: Option<String>,
+    #[serde(default)]
+    vote_average: f64,
+    #[serde(default)]
+    vote_count: u64,
+    #[serde(default)]
+    width: u32,
+    #[serde(default)]
+    height: u32,
+}
+
+fn select_card_backdrop(
+    backdrops: &[BackdropImage],
+    hero_path: Option<&str>,
+    language: &str,
+) -> Option<String> {
+    let lang2 = language.split('-').next().unwrap_or(language);
+    backdrops
+        .iter()
+        .filter(|image| {
+            valid_image(&image.file_path)
+                && Some(image.file_path.as_str()) != hero_path
+                && (image.height == 0 || image.width >= image.height)
+        })
+        .max_by_key(|image| {
+            let tier = match image.iso_639_1.as_deref() {
+                Some(code) if code == lang2 => 2u8,
+                Some("en") => 1u8,
+                _ => 0u8,
+            };
+            (tier, (image.vote_average * 100.0) as i64, image.vote_count)
+        })
+        .map(|image| image.file_path.clone())
+}
+
+impl Tmdb {
+    async fn card_backdrop_for(
+        &self,
+        kind: Kind,
+        id: u64,
+        backdrop_path: Option<&str>,
+    ) -> Option<String> {
+        let lang2 = self.language.split('-').next().unwrap_or(&self.language);
+        let include = format!("{lang2},en,null");
+        let images: ImagesResponse = self
+            .get(
+                &[kind.path(), &id.to_string(), "images"],
+                &[("include_image_language", &include)],
+            )
+            .await
+            .ok()?;
+        select_card_backdrop(&images.backdrops, backdrop_path, &self.language)
+    }
+
+    async fn card_backdrop(&self, entry: &Entry) -> Option<String> {
+        self.card_backdrop_for(entry.kind, entry.id, entry.backdrop_path.as_deref())
+            .await
+    }
+
+    async fn hydrate_card_backdrops(&self, entries: &mut [Entry]) {
+        let targets: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (index, entry.kind, entry.id, entry.backdrop_path.clone()))
+            .collect();
+        let results = stream::iter(targets.into_iter().map(
+            |(index, kind, id, backdrop_path)| async move {
+                (
+                    index,
+                    self.card_backdrop_for(kind, id, backdrop_path.as_deref())
+                        .await,
+                )
+            },
+        ))
+        .buffer_unordered(5)
+        .collect::<Vec<_>>()
+        .await;
+        for (index, path) in results {
+            entries[index].card_backdrop_path = path;
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -746,6 +864,7 @@ mod tests {
             title: "Example Movie".into(),
             overview: Some("An example.".into()),
             backdrop_path: Some("/example.jpg".into()),
+            card_backdrop_path: None,
             poster_path: None,
             rating: Some(7.5),
             year: Some(year),
@@ -908,5 +1027,51 @@ mod tests {
             serde_json::from_str(r#"{"results":{"NL":{"ads":[{"provider_id":42}]}}}"#).unwrap();
         assert!(!empty.has_digital_offer());
         assert!(digital.has_digital_offer());
+    }
+
+    #[test]
+    fn select_card_backdrop_prefers_distinct_localized_landscape_backdrop() {
+        let backdrops = vec![
+            BackdropImage {
+                file_path: "/hero.jpg".into(),
+                iso_639_1: Some("en".into()),
+                vote_average: 9.0,
+                vote_count: 100,
+                width: 1920,
+                height: 1080,
+            },
+            BackdropImage {
+                file_path: "/textless.jpg".into(),
+                iso_639_1: None,
+                vote_average: 8.5,
+                vote_count: 80,
+                width: 1920,
+                height: 1080,
+            },
+            BackdropImage {
+                file_path: "/portrait.jpg".into(),
+                iso_639_1: Some("nl".into()),
+                vote_average: 9.5,
+                vote_count: 50,
+                width: 1000,
+                height: 1500,
+            },
+            BackdropImage {
+                file_path: "/cardEn.jpg".into(),
+                iso_639_1: Some("en".into()),
+                vote_average: 7.0,
+                vote_count: 20,
+                width: 1920,
+                height: 1080,
+            },
+        ];
+        assert_eq!(
+            select_card_backdrop(&backdrops, Some("/hero.jpg"), "en-US").as_deref(),
+            Some("/cardEn.jpg")
+        );
+        assert_eq!(
+            select_card_backdrop(&backdrops[..2], Some("/hero.jpg"), "en-US").as_deref(),
+            Some("/textless.jpg")
+        );
     }
 }
