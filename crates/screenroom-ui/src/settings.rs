@@ -782,6 +782,9 @@ impl crate::Home {
                 self.navigation.back();
                 self.route_transition = Some(std::time::Instant::now());
                 self.settings_select = previous;
+                if self.navigation.route() == &Route::Home {
+                    self.maybe_match_focused_media(window, cx);
+                }
             }
             "enter" => match self.settings_select {
                 Control::Favorites => self.open_drawer(Route::EditFavorites, window, cx),
@@ -847,6 +850,7 @@ impl crate::Home {
     pub(crate) fn apply_settings(&mut self, cx: &mut gpui::Context<Self>) {
         #[cfg(target_os = "android")]
         crate::android::save_settings(&self.preferences);
+        self.sync_clock(cx);
         self.sync_shelves();
         cx.notify();
     }
