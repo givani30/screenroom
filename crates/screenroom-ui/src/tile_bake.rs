@@ -4,6 +4,40 @@
 use crate::layout;
 
 #[cfg(any(target_os = "android", test))]
+fn bake_rounded_corners_bgra(pixels: &mut [u8], width: u32, height: u32, corner_radius_ratio: f32) {
+    let w = width as usize;
+    let h = height as usize;
+    let radius = width as f32 * corner_radius_ratio;
+    let corner_span = (radius.ceil() as usize + 1).min(w / 2).min(h / 2);
+    for cy in 0..corner_span {
+        let dy = radius - (cy as f32 + 0.5);
+        if dy <= 0.0 {
+            continue;
+        }
+        for cx in 0..corner_span {
+            let dx = radius - (cx as f32 + 0.5);
+            if dx <= 0.0 {
+                continue;
+            }
+            let dist = (dx * dx + dy * dy).sqrt() - radius;
+            let cov = (0.5 - dist).clamp(0.0, 1.0);
+            if cov >= 1.0 {
+                continue;
+            }
+            for (x, y) in [
+                (cx, cy),
+                (w - 1 - cx, cy),
+                (cx, h - 1 - cy),
+                (w - 1 - cx, h - 1 - cy),
+            ] {
+                let idx = (y * w + x) * 4 + 3;
+                pixels[idx] = ((f32::from(pixels[idx]) * cov).round() as u32).min(255) as u8;
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
 pub(crate) fn bake_media_tile_bgra(pixels: &mut [u8], width: u32, height: u32) {
     let w = width as usize;
     let h = height as usize;
@@ -36,41 +70,35 @@ pub(crate) fn bake_media_tile_bgra(pixels: &mut [u8], width: u32, height: u32) {
         }
     }
 
-    let radius = width as f32 * layout::MEDIA_CORNER_RADIUS_RATIO;
-    let corner_span = (radius.ceil() as usize + 1).min(w / 2).min(h / 2);
-    for cy in 0..corner_span {
-        let dy = radius - (cy as f32 + 0.5);
-        if dy <= 0.0 {
-            continue;
-        }
-        for cx in 0..corner_span {
-            let dx = radius - (cx as f32 + 0.5);
-            if dx <= 0.0 {
-                continue;
-            }
-            let dist = (dx * dx + dy * dy).sqrt() - radius;
-            let cov = (0.5 - dist).clamp(0.0, 1.0);
-            if cov >= 1.0 {
-                continue;
-            }
-            for (x, y) in [
-                (cx, cy),
-                (w - 1 - cx, cy),
-                (cx, h - 1 - cy),
-                (w - 1 - cx, h - 1 - cy),
-            ] {
-                let idx = (y * w + x) * 4 + 3;
-                pixels[idx] = ((f32::from(pixels[idx]) * cov).round() as u32).min(255) as u8;
-            }
+    bake_rounded_corners_bgra(pixels, width, height, layout::MEDIA_CORNER_RADIUS_RATIO);
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn bake_app_banner_bgra(pixels: &mut [u8], width: u32, height: u32, veil_alpha: f32) {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || pixels.len() != w * h * 4 {
+        return;
+    }
+
+    let alpha = (veil_alpha.clamp(0.0, 1.0) * 256.0).round() as u32;
+    if alpha > 0 {
+        let inv = 256 - alpha;
+        for px in pixels.as_chunks_mut::<4>().0 {
+            px[0] = ((u32::from(px[0]) * inv + 0x13 * alpha + 128) >> 8) as u8;
+            px[1] = ((u32::from(px[1]) * inv + 0x0d * alpha + 128) >> 8) as u8;
+            px[2] = ((u32::from(px[2]) * inv + 0x0a * alpha + 128) >> 8) as u8;
         }
     }
+
+    bake_rounded_corners_bgra(pixels, width, height, layout::APP_CORNER_RADIUS_RATIO);
 }
 
 #[cfg(test)]
 mod tests {
     use crate::layout;
 
-    use super::bake_media_tile_bgra;
+    use super::{bake_app_banner_bgra, bake_media_tile_bgra};
 
     #[test]
     fn bakes_scrim_and_rounded_corners_into_bgra_tile() {
@@ -100,5 +128,36 @@ mod tests {
         assert_eq!(px(w - 1, 0)[3], 0);
         assert_eq!(px(0, h - 1)[3], 0);
         assert_eq!(px(w - 1, h - 1)[3], 0);
+    }
+
+    #[test]
+    fn bakes_app_banner_veil_and_rounded_corners() {
+        let (w, h) = (256u32, 144u32);
+        let mut focused = vec![255u8; (w * h * 4) as usize];
+        let mut unfocused = focused.clone();
+        bake_app_banner_bgra(&mut focused, w, h, 0.0);
+        bake_app_banner_bgra(
+            &mut unfocused,
+            w,
+            h,
+            layout::APP_BANNER_UNFOCUSED_VEIL_ALPHA,
+        );
+
+        let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * w + x) * 4) as usize;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+
+        assert_eq!(px(&focused, 128, 72), [255, 255, 255, 255]);
+        let dimmed = px(&unfocused, 128, 72);
+        assert_eq!(dimmed[3], 255);
+        assert!(dimmed[0] > 200 && dimmed[0] < 220);
+        assert!(dimmed[2] < dimmed[0]);
+        for buf in [&focused, &unfocused] {
+            assert_eq!(px(buf, 0, 0)[3], 0);
+            assert_eq!(px(buf, w - 1, 0)[3], 0);
+            assert_eq!(px(buf, 0, h - 1)[3], 0);
+            assert_eq!(px(buf, w - 1, h - 1)[3], 0);
+        }
     }
 }

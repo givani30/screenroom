@@ -5,10 +5,12 @@
 
 use std::time::Instant;
 
-use gpui::{Context, FontWeight, IntoElement, Render, Window, div, prelude::*, px, rems, rgb, rgba};
+use gpui::{
+    Context, FontWeight, IntoElement, Render, Window, div, prelude::*, px, rems, rgb, rgba,
+};
 use screenroom_core::{
     color::AmbientPalette,
-    motion::{MotionTokens, ease_out_cubic},
+    motion::{ColorLerp, MotionTokens, ease_out_cubic},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -16,9 +18,7 @@ pub(crate) enum HeroContent {
     /// Clean Earth view (Toolbar focused, or Favorites app tile with a banner).
     Empty,
     /// Quiet Apps view (Favorites icon-only tile or "Choose favorites" target): understated app title over Earth.
-    App {
-        title: String,
-    },
+    App { title: String },
     /// Cinematic Media view (Continue Watching, Trending, Recommended).
     Media {
         eyebrow: String,
@@ -55,6 +55,9 @@ pub(crate) struct HeroStage {
     content: HeroContent,
     hero_height_rem: f32,
     started: Option<Instant>,
+    accent: ColorLerp,
+    cached_eyebrow: String,
+    cached_synopsis: Option<String>,
 }
 
 impl HeroStage {
@@ -63,6 +66,12 @@ impl HeroStage {
             content: HeroContent::Empty,
             hero_height_rem: 14.0,
             started: None,
+            accent: ColorLerp::new(
+                AmbientPalette::neutral().accent,
+                MotionTokens::AMBIENT_COLOR,
+            ),
+            cached_eyebrow: String::new(),
+            cached_synopsis: None,
         }
     }
 
@@ -70,16 +79,43 @@ impl HeroStage {
         let identity_changed = !self.content.same_identity(&content);
         let content_changed = self.content != content;
         let height_changed = (self.hero_height_rem - hero_height_rem).abs() > 0.05;
-        if !content_changed && !height_changed {
+        let now = Instant::now();
+        let reduce_motion = cx.reduce_motion();
+        if let HeroContent::Media { accent_rgb, .. } = &content {
+            self.accent
+                .retarget(*accent_rgb, now, MotionTokens::FRAME_LEAD, reduce_motion);
+        }
+        if !content_changed && !height_changed && self.accent.is_settled() {
             return;
         }
         if identity_changed && !matches!(content, HeroContent::Empty) {
-            self.started = Some(Instant::now());
+            self.started = Some(now);
         } else if matches!(content, HeroContent::Empty) {
             self.started = None;
         }
-        self.content = content;
-        self.hero_height_rem = hero_height_rem;
+        if content_changed || height_changed {
+            match &content {
+                HeroContent::Media {
+                    eyebrow,
+                    title,
+                    synopsis,
+                    ..
+                } => {
+                    let long_title = title.chars().count() > 24;
+                    let synopsis_chars = if long_title { 64 } else { 118 };
+                    self.cached_eyebrow = eyebrow.to_uppercase();
+                    self.cached_synopsis = synopsis
+                        .as_deref()
+                        .map(|text| truncate_words(text, synopsis_chars));
+                }
+                _ => {
+                    self.cached_eyebrow.clear();
+                    self.cached_synopsis = None;
+                }
+            }
+            self.content = content;
+            self.hero_height_rem = hero_height_rem;
+        }
         cx.notify();
     }
 }
@@ -90,17 +126,16 @@ impl Render for HeroStage {
             return div().into_any_element();
         }
 
+        let now = Instant::now();
         let reduce_motion = cx.reduce_motion();
         let progress = match self.started {
             Some(started) if !reduce_motion => {
-                let elapsed = (Instant::now() + MotionTokens::FRAME_LEAD)
-                    .saturating_duration_since(started);
+                let elapsed = (now + MotionTokens::FRAME_LEAD).saturating_duration_since(started);
                 let raw = elapsed.as_secs_f32() / MotionTokens::HERO_COPY.as_secs_f32();
                 if raw >= 1.0 {
                     self.started = None;
                     1.0
                 } else {
-                    window.request_animation_frame();
                     ease_out_cubic(raw)
                 }
             }
@@ -109,6 +144,12 @@ impl Render for HeroStage {
                 1.0
             }
         };
+        let live_accent = self
+            .accent
+            .sample(now, MotionTokens::FRAME_LEAD, reduce_motion);
+        if self.started.is_some() || !self.accent.is_settled() {
+            window.request_animation_frame();
+        }
 
         let opacity = 0.14 + 0.86 * progress;
         let slide_y = 6.0 * (1.0 - progress);
@@ -129,11 +170,7 @@ impl Render for HeroStage {
                     .child(title.clone())
             }
             HeroContent::Media {
-                eyebrow,
-                title,
-                metadata,
-                synopsis,
-                accent_rgb,
+                title, metadata, ..
             } => {
                 let long_title = title.chars().count() > 24;
                 let title_rem = if self.hero_height_rem < 11.0 {
@@ -147,11 +184,7 @@ impl Render for HeroStage {
                 };
                 let title_lines = if self.hero_height_rem < 11.0 { 1 } else { 2 };
                 let synopsis_lines = if long_title { 1 } else { 2 };
-                let synopsis_chars = if long_title { 64 } else { 118 };
-                let accent = AmbientPalette::to_rgb_u32(*accent_rgb);
-                let trimmed_synopsis = synopsis
-                    .as_deref()
-                    .map(|text| truncate_words(text, synopsis_chars));
+                let accent = AmbientPalette::to_rgb_u32(live_accent);
                 div()
                     .overflow_hidden()
                     .flex()
@@ -166,7 +199,7 @@ impl Render for HeroStage {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(accent))
                             .truncate()
-                            .child(eyebrow.to_uppercase()),
+                            .child(self.cached_eyebrow.clone()),
                     )
                     .child(
                         div()
@@ -189,7 +222,7 @@ impl Render for HeroStage {
                         )
                     })
                     .when(show_synopsis, |stage| {
-                        stage.when_some(trimmed_synopsis, |stage, text| {
+                        stage.when_some(self.cached_synopsis.as_ref(), |stage, text| {
                             stage.child(
                                 div()
                                     .max_w(rems(30.0))
@@ -198,7 +231,7 @@ impl Render for HeroStage {
                                     .font_weight(FontWeight::NORMAL)
                                     .text_color(rgba(0xc8d2e0b8))
                                     .line_clamp(synopsis_lines)
-                                    .child(text),
+                                    .child(text.clone()),
                             )
                         })
                     })

@@ -108,7 +108,10 @@ enum Trailing {
 }
 
 impl Control {
-    fn presentation(self, preferences: &Preferences) -> (&'static str, Option<&'static str>, Trailing) {
+    fn presentation(
+        self,
+        preferences: &Preferences,
+    ) -> (&'static str, Option<&'static str>, Trailing) {
         match self {
             Self::Favorites => (
                 "Edit favorites",
@@ -139,7 +142,11 @@ impl Control {
                 "Clock format",
                 Some("Displayed in the top-right bar"),
                 Trailing::Pill {
-                    label: if preferences.clock24 { "24-hour" } else { "12-hour" },
+                    label: if preferences.clock24 {
+                        "24-hour"
+                    } else {
+                        "12-hour"
+                    },
                     active: preferences.clock24,
                 },
             ),
@@ -147,7 +154,11 @@ impl Control {
                 "UI scale",
                 Some("Adjust density across Home and shelves"),
                 Trailing::Pill {
-                    label: if preferences.compact_ui { "Compact" } else { "Standard" },
+                    label: if preferences.compact_ui {
+                        "Compact"
+                    } else {
+                        "Standard"
+                    },
                     active: preferences.compact_ui,
                 },
             ),
@@ -253,29 +264,64 @@ pub const HOME_BUTTON: &[Control] = &[
     Control::Accessibility,
 ];
 
+fn composite_over_rgba(under_rgb: [f32; 3], under_a: f32, over_rgb: [f32; 3], over_a: f32) -> u32 {
+    let ua = under_a.clamp(0.0, 1.0);
+    let oa = over_a.clamp(0.0, 1.0);
+    let out_a = oa + ua * (1.0 - oa);
+    if out_a <= 1e-6 {
+        return 0;
+    }
+    let mix_c = |u: f32, o: f32| (o * oa + u * ua * (1.0 - oa)) / out_a;
+    let rgb = [
+        mix_c(under_rgb[0], over_rgb[0]),
+        mix_c(under_rgb[1], over_rgb[1]),
+        mix_c(under_rgb[2], over_rgb[2]),
+    ];
+    AmbientPalette::to_rgba_u32(rgb, out_a)
+}
+
 /// Layered dark-glass surface used by Settings, All Apps, and Edit Favorites,
 /// allowing the underlying Home backdrop to softly breathe through.
 pub fn panel_surface(glow_rgb: [f32; 3], glow_enabled: bool, entrance: f32) -> gpui::Div {
     let t = entrance.clamp(0.0, 1.0);
+    let overlay_rgb = [
+        0x08 as f32 / 255.0,
+        0x0b as f32 / 255.0,
+        0x10 as f32 / 255.0,
+    ];
+    let overlay_a = 0x7a as f32 / 255.0;
     let top_color = if glow_enabled {
-        rgba(AmbientPalette::to_rgba_u32(glow_rgb, 0.86))
+        rgba(composite_over_rgba(glow_rgb, 0.86, overlay_rgb, overlay_a))
     } else {
-        rgba(0x10151ee8)
+        rgba(composite_over_rgba(
+            [
+                0x10 as f32 / 255.0,
+                0x15 as f32 / 255.0,
+                0x1e as f32 / 255.0,
+            ],
+            0xe8 as f32 / 255.0,
+            overlay_rgb,
+            overlay_a,
+        ))
     };
+    let bottom_color = rgba(composite_over_rgba(
+        [
+            0x09 as f32 / 255.0,
+            0x0c as f32 / 255.0,
+            0x12 as f32 / 255.0,
+        ],
+        0xf4 as f32 / 255.0,
+        overlay_rgb,
+        overlay_a,
+    ));
     div()
         .absolute()
         .inset_0()
         .bg(linear_gradient(
             180.0,
             linear_color_stop(top_color, 0.0),
-            linear_color_stop(rgba(0x090c12f4), 0.55),
+            linear_color_stop(bottom_color, 0.55),
         ))
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .bg(rgba(0x080b107a)),
-        )
         .px(rems(2.75))
         .pb(rems(1.75))
         .opacity(0.20 + 0.80 * t)
@@ -454,13 +500,7 @@ fn setting(
                     rgba(0x0b0f16aa)
                 })
                 .when(active, |pill| {
-                    pill.child(
-                        div()
-                            .w(px(6.0))
-                            .h(px(6.0))
-                            .rounded_full()
-                            .bg(rgb(accent)),
-                    )
+                    pill.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(accent)))
                 })
                 .child(
                     div()
@@ -592,9 +632,11 @@ pub fn element(
                     .flex()
                     .flex_col()
                     .gap(rems(0.6))
-                    .children(controls.iter().map(|control| {
-                        setting(*control, selected, preferences, accent_rgb, cx)
-                    })),
+                    .children(
+                        controls.iter().map(|control| {
+                            setting(*control, selected, preferences, accent_rgb, cx)
+                        }),
+                    ),
             )
         })
         .when(title == "Home rows", |panel| {
@@ -603,7 +645,9 @@ pub fn element(
                     .mt(rems(0.35))
                     .text_size(rems(0.8125))
                     .text_color(rgb(0x98a3b4))
-                    .child("Select to show or hide a shelf. Left and Right reorder discovery shelves."),
+                    .child(
+                        "Select to show or hide a shelf. Left and Right reorder discovery shelves.",
+                    ),
             )
         })
         .when(title == "Credits", |panel| {
@@ -858,7 +902,18 @@ impl crate::Home {
 
 #[cfg(test)]
 mod tests {
-    use super::Preferences;
+    use super::{Preferences, composite_over_rgba};
+
+    #[test]
+    fn composite_over_rgba_precomposites_panel_overlay() {
+        let out = composite_over_rgba([0.0, 0.0, 0.0], 1.0, [1.0, 1.0, 1.0], 0.5);
+        assert_eq!(out & 0xff, 255);
+        let r = (out >> 24) & 0xff;
+        assert!((127..=128).contains(&r), "unexpected red channel: {r}");
+
+        let transparent_under = composite_over_rgba([1.0, 0.0, 0.0], 0.0, [0.0, 1.0, 0.0], 0.5);
+        assert_eq!(transparent_under, 0x00ff0080);
+    }
 
     #[test]
     fn hidden_listings_stay_hidden_until_played_advances_or_restored() {

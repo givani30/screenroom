@@ -9,6 +9,7 @@ pub struct ScreenroomBackdropStyle {
     pub glow_strength: f32,
     pub left_scrim_strength: f32,
     pub left_scrim_width: f32,
+    pub details_mode: bool,
 }
 
 thread_local! {
@@ -19,6 +20,7 @@ thread_local! {
             glow_strength: 0.0,
             left_scrim_strength: 0.0,
             left_scrim_width: 0.62,
+            details_mode: false,
         })
     };
 }
@@ -48,6 +50,7 @@ impl Composition {
         if !HOME.get() || core.adapter_info.backend != wgpu::Backend::Vulkan || skipped == 0 {
             return None;
         }
+        let style = STYLE.get();
         // Home paints the backdrop immediately above the root. Only replace
         // its exact gradient and one or two covering, unrounded image sprites.
         let (tint_index, tint, alpha) =
@@ -66,14 +69,24 @@ impl Composition {
                     {
                         return None;
                     }
-                    let alpha = [0x33u32, 0xa6].into_iter().find(|alpha| {
-                        quad.background
+                    let alpha = if style.details_mode {
+                        (quad.background
                             == linear_gradient(
                                 180.0,
-                                linear_color_stop(rgba(0x0a0d1300 | alpha), 0.0),
+                                linear_color_stop(rgba(0x0a0d1300), 0.30),
                                 linear_color_stop(rgb(0x0a0d13), 1.0),
-                            )
-                    })?;
+                            ))
+                        .then_some(0x00u32)?
+                    } else {
+                        [0x33u32, 0xa6].into_iter().find(|alpha| {
+                            quad.background
+                                == linear_gradient(
+                                    180.0,
+                                    linear_color_stop(rgba(0x0a0d1300 | alpha), 0.0),
+                                    linear_color_stop(rgb(0x0a0d13), 1.0),
+                                )
+                        })?
+                    };
                     Some((index, quad, alpha))
                 })?;
         let bounds = tint.bounds;
@@ -102,8 +115,16 @@ impl Composition {
             return None;
         }
         let textures = [first.tile.texture_id, last.tile.texture_id];
-        let base_size = core.resources.atlas_texture_bind_groups.get(&textures[0])?.size;
-        let next_size = core.resources.atlas_texture_bind_groups.get(&textures[1])?.size;
+        let base_size = core
+            .resources
+            .atlas_texture_bind_groups
+            .get(&textures[0])?
+            .size;
+        let next_size = core
+            .resources
+            .atlas_texture_bind_groups
+            .get(&textures[1])?
+            .size;
         let uv = |s: &gpui::PolychromeSprite| {
             let tile = s.tile.bounds;
             let x = tile.size.width.0 as f32 / s.bounds.size.width.0;
@@ -116,7 +137,6 @@ impl Composition {
             ]
         };
         let height = bounds.size.height.0;
-        let style = STYLE.get();
         Some(Self {
             tint_index,
             sprite_indices,
@@ -152,7 +172,7 @@ impl Composition {
                 [
                     style.left_scrim_strength,
                     style.left_scrim_width,
-                    0.0,
+                    if style.details_mode { 1.0 } else { 0.0 },
                     0.0,
                 ],
             ],
@@ -286,9 +306,6 @@ impl Pipeline {
             );
         }
         pass.draw(0..4, 0..1);
-        FrameTrace::counter(
-            c"Home backdrop images fused",
-            count as i64,
-        );
+        FrameTrace::counter(c"Home backdrop images fused", count as i64);
     }
 }

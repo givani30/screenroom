@@ -206,8 +206,9 @@ impl Home {
                 }
                 "enter" => {
                     if !event.is_held {
-                        self.select_press
-                            .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
+                        self.select_press.get_or_insert_with(|| {
+                            (Instant::now(), self.navigation.focus().clone())
+                        });
                     }
                 }
                 "escape" => {
@@ -239,8 +240,9 @@ impl Home {
                 }
                 "enter" => {
                     if !event.is_held {
-                        self.select_press
-                            .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
+                        self.select_press.get_or_insert_with(|| {
+                            (Instant::now(), self.navigation.focus().clone())
+                        });
                     }
                 }
                 "escape" => {
@@ -280,8 +282,9 @@ impl Home {
                 }
                 "enter" => {
                     if !event.is_held {
-                        self.select_press
-                            .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
+                        self.select_press.get_or_insert_with(|| {
+                            (Instant::now(), self.navigation.focus().clone())
+                        });
                     }
                 }
                 "escape" => {
@@ -363,8 +366,7 @@ impl Home {
         }
         if let Route::MoveFavorite(_) = self.navigation.route() {
             if self.select_press.take().is_some()
-                && let OverlayState::MoveFavorite { draft, .. } =
-                    std::mem::take(&mut self.overlay)
+                && let OverlayState::MoveFavorite { draft, .. } = std::mem::take(&mut self.overlay)
             {
                 self.launcher.restore_favorites(draft.ids().to_vec());
                 self.save_favorites(cx);
@@ -388,6 +390,7 @@ impl Home {
         live_accent: [f32; 3],
         live_shadow: [f32; 3],
         route_entrance: f32,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Option<gpui::Div> {
         match self.navigation.route() {
@@ -419,7 +422,9 @@ impl Home {
                                         div()
                                             .text_size(rems(0.7))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(AmbientPalette::to_rgb_u32(live_accent)))
+                                            .text_color(rgb(AmbientPalette::to_rgb_u32(
+                                                live_accent,
+                                            )))
                                             .child("APP OPTIONS"),
                                     )
                                     .child(settings::panel_heading(&title)),
@@ -460,9 +465,7 @@ impl Home {
                 let origin = origin.clone();
                 let options = self.media_context_actions(&origin);
                 let (eyebrow, title) = match &origin {
-                    Focus::Shelf {
-                        item: Some(id), ..
-                    } => {
+                    Focus::Shelf { item: Some(id), .. } => {
                         if let Some(listing) = self.listings.get(id) {
                             (listing.publisher.to_uppercase(), listing.title.clone())
                         } else {
@@ -489,7 +492,9 @@ impl Home {
                                         div()
                                             .text_size(rems(0.7))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(AmbientPalette::to_rgb_u32(live_accent)))
+                                            .text_color(rgb(AmbientPalette::to_rgb_u32(
+                                                live_accent,
+                                            )))
                                             .child(eyebrow),
                                     )
                                     .child(settings::panel_heading(&title)),
@@ -551,7 +556,9 @@ impl Home {
                                         div()
                                             .text_size(rems(0.7))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(AmbientPalette::to_rgb_u32(live_accent)))
+                                            .text_color(rgb(AmbientPalette::to_rgb_u32(
+                                                live_accent,
+                                            )))
                                             .child("REORDER FAVORITES"),
                                     )
                                     .child(settings::panel_heading(&label))
@@ -579,8 +586,7 @@ impl Home {
                                         } else {
                                             CardKind::App
                                         };
-                                        let icon =
-                                            art.map(|a| ImageSource::Image(a.image.clone()));
+                                        let icon = art.map(|a| ImageSource::Image(a.image.clone()));
                                         card(
                                             &app.label,
                                             highlighted,
@@ -590,6 +596,8 @@ impl Home {
                                             None,
                                             if highlighted { 1.0 } else { 0.0 },
                                             live_shadow,
+                                            window.rem_size().as_f32(),
+                                            window.scale_factor().max(1.0),
                                         )
                                     })),
                             )
@@ -608,10 +616,8 @@ impl Home {
                                         .child("Save order"),
                                     cx,
                                     |home, window, cx| {
-                                        if matches!(
-                                            home.navigation.route(),
-                                            Route::MoveFavorite(_)
-                                        ) {
+                                        if matches!(home.navigation.route(), Route::MoveFavorite(_))
+                                        {
                                             home.select_press = Some((
                                                 Instant::now(),
                                                 home.navigation.focus().clone(),

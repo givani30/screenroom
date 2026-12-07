@@ -34,15 +34,27 @@ fn vs_main(@builtin(vertex_index) i: u32) -> Varying {
     out.position = vec4<f32>(vec2<f32>(-1.0, 1.0) + corner * p.extent.xy, 0.0, 1.0);
     out.uv_base = (p.base_uv.xy + pixel * p.base_uv.zw) * p.inv_tex_sizes.xy;
     out.uv_next = (p.next_uv.xy + pixel * p.next_uv.zw) * p.inv_tex_sizes.zw;
-    out.tint_alpha = mix(p.tint.a, 1.0, corner.y);
-    let glow_ramp = (corner.y * 0.72 + (1.0 - corner.x) * 0.28) * p.ambient_glow.a;
-    let scrim_w = max(p.scrim.y, 0.001);
-    let scrim_ramp = (1.0 - corner.x / scrim_w) * p.scrim.x;
-    out.ramps = vec2<f32>(glow_ramp, scrim_ramp);
+    if (p.scrim.z >= 0.5) {
+        out.tint_alpha = (corner.y - 0.30) / 0.70;
+        let glow_ramp = ((corner.y - 0.25) / 0.60) * p.ambient_glow.a;
+        let scrim_ramp = mix(245.0 / 255.0, 82.0 / 255.0, (corner.x - 0.12) / 0.76);
+        out.ramps = vec2<f32>(glow_ramp, scrim_ramp);
+    } else {
+        out.tint_alpha = mix(p.tint.a, 1.0, corner.y);
+        let glow_ramp = (corner.y * 0.72 + (1.0 - corner.x) * 0.28) * p.ambient_glow.a;
+        let scrim_w = max(p.scrim.y, 0.001);
+        let scrim_ramp = (1.0 - corner.x / scrim_w) * p.scrim.x;
+        out.ramps = vec2<f32>(glow_ramp, scrim_ramp);
+    }
     return out;
 }
 
 fn finish_backdrop(color: vec3<f32>, in: Varying) -> vec4<f32> {
+    if (p.scrim.z >= 0.5) {
+        let scrimmed = mix(color, p.tint.rgb, clamp(in.ramps.y, 82.0 / 255.0, 245.0 / 255.0));
+        let lit = mix(scrimmed, p.ambient_glow.rgb, clamp(in.ramps.x, 0.0, p.ambient_glow.a));
+        return vec4<f32>(mix(lit, p.tint.rgb, clamp(in.tint_alpha, 0.0, 1.0)), 1.0);
+    }
     let lit = mix(color, p.ambient_glow.rgb, clamp(in.ramps.x, 0.0, 0.55));
     let scrimmed = mix(lit, p.tint.rgb, clamp(in.ramps.y, 0.0, 0.78));
     return vec4<f32>(mix(scrimmed, p.tint.rgb, in.tint_alpha), 1.0);

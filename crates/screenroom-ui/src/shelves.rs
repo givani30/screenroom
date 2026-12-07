@@ -66,7 +66,7 @@ pub(crate) struct ShelfCard {
 }
 
 impl Render for ShelfCard {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         card(
             &self.label,
             false,
@@ -76,6 +76,8 @@ impl Render for ShelfCard {
             None,
             0.0,
             AmbientPalette::neutral().shadow,
+            window.rem_size().as_f32(),
+            window.scale_factor().max(1.0),
         )
     }
 }
@@ -95,6 +97,8 @@ pub(crate) fn card(
     source_badge: Option<&str>,
     elevation: f32,
     shadow_rgb: [f32; 3],
+    rem_px: f32,
+    scale_factor: f32,
 ) -> impl IntoElement {
     let (width, media) = match kind {
         CardKind::App | CardKind::AppBanner | CardKind::Action => {
@@ -111,8 +115,9 @@ pub(crate) fn card(
     } else {
         1.0
     };
-    let baked_media =
-        cfg!(target_os = "android") && media && matches!(artwork, Some(ImageSource::Render(_)));
+    let baked_tile = cfg!(target_os = "android")
+        && (media || matches!(kind, CardKind::AppBanner))
+        && matches!(artwork, Some(ImageSource::Render(_)));
     let unfocused = (1.0 - t.clamp(0.0, 1.0)).clamp(0.0, 1.0);
 
     let face = div()
@@ -125,7 +130,7 @@ pub(crate) fn card(
         .when(matches!(kind, CardKind::Action), |card| {
             card.h(rems(2.5)).px_3().flex_none()
         })
-        .when(!baked_media, |card| {
+        .when(!baked_tile, |card| {
             card.rounded(rems(layout::CARD_CORNER_RADIUS_REM))
                 .bg(rgb(if focused { 0x262d38 } else { 0x181d26 }))
         })
@@ -141,7 +146,7 @@ pub(crate) fn card(
                         .absolute()
                         .inset_0()
                         .size_full()
-                        .when(!baked_media, |img| {
+                        .when(!baked_tile, |img| {
                             img.rounded(rems(layout::CARD_CORNER_RADIUS_REM))
                         })
                         .object_fit(fit),
@@ -150,17 +155,21 @@ pub(crate) fn card(
                 card.child(img(artwork).size(rems(2.5)))
             }
         })
-        .when(matches!(kind, CardKind::AppBanner) && unfocused > 0.01, |card| {
-            let veil_alpha = (0.18 * unfocused * 255.0).round() as u32;
-            card.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(rems(layout::CARD_CORNER_RADIUS_REM))
-                    .bg(rgba(0x0a0d1300 + veil_alpha)),
-            )
-        })
-        .when(media && !baked_media, |card| {
+        .when(
+            matches!(kind, CardKind::AppBanner) && unfocused > 0.01 && !(baked_tile && t <= 0.002),
+            |card| {
+                let veil_alpha =
+                    (layout::APP_BANNER_UNFOCUSED_VEIL_ALPHA * unfocused * 255.0).round() as u32;
+                card.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(rems(layout::CARD_CORNER_RADIUS_REM))
+                        .bg(rgba(0x0a0d1300 + veil_alpha)),
+                )
+            },
+        )
+        .when(media && !baked_tile, |card| {
             card.child(
                 div()
                     .absolute()
@@ -256,11 +265,14 @@ pub(crate) fn card(
             .into_any_element();
     }
 
+    let scale = scale_factor.max(1.0);
+    let snap_rem = |val_rem: f32| px((val_rem * rem_px * scale).round() / scale);
     let expand_x = width * 0.025 * t;
     let expand_y = height * 0.025 * t;
     let lift_y = 0.14 * t;
     let shadow_alpha = ((t - 0.18) / 0.82).clamp(0.0, 1.0);
-    let card_shadow: Hsla = rgba(AmbientPalette::to_rgba_u32(shadow_rgb, 0.72 * shadow_alpha)).into();
+    let card_shadow: Hsla =
+        rgba(AmbientPalette::to_rgba_u32(shadow_rgb, 0.72 * shadow_alpha)).into();
 
     div()
         .relative()
@@ -270,10 +282,10 @@ pub(crate) fn card(
         .child(
             div()
                 .absolute()
-                .left(rems(-expand_x))
-                .right(rems(-expand_x))
-                .top(rems(-expand_y - lift_y))
-                .bottom(rems(-expand_y + lift_y))
+                .left(snap_rem(-expand_x))
+                .right(snap_rem(-expand_x))
+                .top(snap_rem(-expand_y - lift_y))
+                .bottom(snap_rem(-expand_y + lift_y))
                 .rounded(rems(layout::CARD_CORNER_RADIUS_REM))
                 .when(shadow_alpha > 0.01, |el| {
                     el.shadow(vec![
@@ -315,6 +327,8 @@ impl Home {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let rem_px = window.rem_size().as_f32();
+        let scale_factor = window.scale_factor().max(1.0);
         let focus = self.navigation.focus().clone();
         let trailing_space = self
             .shelves
@@ -435,9 +449,8 @@ impl Home {
                                     row: shelf.id.clone(),
                                     item: None,
                                 };
-                                let elevation =
-                                    focus_elevation(&self.focus_springs, &empty_target)
-                                        .unwrap_or(0.0);
+                                let elevation = focus_elevation(&self.focus_springs, &empty_target)
+                                    .unwrap_or(0.0);
                                 row.child(Self::home_button(
                                     "Choose favorites",
                                     empty_target,
@@ -451,6 +464,8 @@ impl Home {
                                         None,
                                         elevation,
                                         live_shadow,
+                                        rem_px,
+                                        scale_factor,
                                     ),
                                     cx,
                                 ))
@@ -461,8 +476,7 @@ impl Home {
                                     row: shelf.id.clone(),
                                     item: Some(item.clone()),
                                 };
-                                let elevation =
-                                    focus_elevation(&self.focus_springs, &item_target);
+                                let elevation = focus_elevation(&self.focus_springs, &item_target);
                                 let animating_card = focused || elevation.is_some();
                                 if !animating_card && !visible_cards.contains(&index) {
                                     // ScrollHandle addresses row children by index.
@@ -490,11 +504,8 @@ impl Home {
                                 let icon = app_artwork
                                     .map(|artwork| ImageSource::Image(artwork.image.clone()));
                                 #[cfg(target_os = "android")]
-                                let icon = tiles
-                                    .get(item)
-                                    .cloned()
-                                    .map(ImageSource::Render)
-                                    .or(icon);
+                                let icon =
+                                    tiles.get(item).cloned().map(ImageSource::Render).or(icon);
                                 #[cfg(target_os = "linux")]
                                 let icon = self.demo_tiles.get(item).cloned().or(icon);
                                 let listing_item = self.listings.get(item);
@@ -511,6 +522,19 @@ impl Home {
                                     "favorites" => CardKind::App,
                                     _ => CardKind::Media,
                                 };
+                                #[cfg(target_os = "android")]
+                                let icon = if matches!(kind, CardKind::AppBanner) {
+                                    let baked = if animating_card {
+                                        app_artwork
+                                            .and_then(|artwork| artwork.banner_focused.clone())
+                                    } else {
+                                        app_artwork
+                                            .and_then(|artwork| artwork.banner_unfocused.clone())
+                                    };
+                                    baked.map(ImageSource::Render).or(icon)
+                                } else {
+                                    icon
+                                };
                                 let contents = if animating_card {
                                     if let Some(cached) = cached_cards.get_mut(item) {
                                         cached.frame = shelf_card_frame;
@@ -524,6 +548,8 @@ impl Home {
                                         source_badge,
                                         elevation.unwrap_or(0.0),
                                         live_shadow,
+                                        rem_px,
+                                        scale_factor,
                                     )
                                     .into_any_element()
                                 } else {

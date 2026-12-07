@@ -16,8 +16,11 @@ pub const SHELF_CARDS_BOTTOM_PAD_REM: f32 = 1.05;
 
 pub const MEDIA_SCRIM_START_FRACTION: f32 = 0.42;
 pub const MEDIA_SCRIM_MAX_ALPHA: u8 = 0xd8;
+pub const APP_BANNER_UNFOCUSED_VEIL_ALPHA: f32 = 0.18;
 #[cfg(any(target_os = "android", test))]
 pub const MEDIA_CORNER_RADIUS_RATIO: f32 = CARD_CORNER_RADIUS_REM / MEDIA_CARD_WIDTH_REM;
+#[cfg(any(target_os = "android", test))]
+pub const APP_CORNER_RADIUS_RATIO: f32 = CARD_CORNER_RADIUS_REM / APP_CARD_WIDTH_REM;
 
 pub const DRAWER_HORIZONTAL_CHROME_REM: f32 = 6.2;
 pub const DRAWER_COLUMN_GAP_REM: f32 = 0.95;

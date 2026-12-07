@@ -16,15 +16,9 @@ use crate::Home;
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DetailsAction {
-    ResumeListing {
-        id: String,
-        publisher: &'static str,
-    },
+    ResumeListing { id: String, publisher: &'static str },
     PlayStremio,
-    LaunchProvider {
-        label: String,
-        package: String,
-    },
+    LaunchProvider { label: String, package: String },
     Back,
 }
 
@@ -80,7 +74,16 @@ pub(crate) fn render(
     let glow_rgb = model.palette.glow_tint;
     let shadow_hsla: Hsla = rgba(AmbientPalette::to_rgba_u32(model.palette.shadow, 0.72)).into();
 
-    div()
+    #[cfg(target_os = "android")]
+    gpui_wgpu::set_screenroom_backdrop_style(gpui_wgpu::ScreenroomBackdropStyle {
+        glow_rgb,
+        glow_strength: if model.glow_enabled { 0.40 } else { 0.0 },
+        left_scrim_strength: 0.0,
+        left_scrim_width: 0.62,
+        details_mode: true,
+    });
+
+    let root = div()
         .absolute()
         .inset_0()
         .bg(rgb(0x0a0d13))
@@ -91,21 +94,27 @@ pub(crate) fn render(
                 .inset_0()
                 .size_full()
                 .object_fit(ObjectFit::Cover),
-        )
-        // Left editorial readability vignette
+        );
+
+    // On Linux (non-Android), paint the left editorial readability vignette and
+    // ambient bottom wash as GPUI gradients; on Android Vulkan they are fused
+    // into the single opaque backdrop.wgsl pass along with the bottom dissolve.
+    #[cfg(not(target_os = "android"))]
+    let root = root
         .child(div().absolute().inset_0().bg(linear_gradient(
             90.0,
             linear_color_stop(rgba(0x0a0d13f5), 0.12),
             linear_color_stop(rgba(0x0a0d1352), 0.88),
         )))
-        // Subtle ambient bottom wash when Glow is enabled
         .when(model.glow_enabled, |view| {
             view.child(div().absolute().inset_0().bg(linear_gradient(
                 180.0,
                 linear_color_stop(rgba(AmbientPalette::to_rgba_u32(glow_rgb, 0.0)), 0.25),
                 linear_color_stop(rgba(AmbientPalette::to_rgba_u32(glow_rgb, 0.40)), 0.85),
             )))
-        })
+        });
+
+    root
         // Bottom dissolve into canvas
         .child(div().absolute().inset_0().bg(linear_gradient(
             180.0,
@@ -195,26 +204,24 @@ pub(crate) fn render(
                                 .flex_wrap()
                                 .items_center()
                                 .gap(rems(0.75))
-                                .children(model.actions.iter().enumerate().map(|(index, action)| {
-                                    let focused = index == model.selected_action;
-                                    let label = action.label();
-                                    let primary = action.is_primary();
-                                    let button = action_pill(
-                                        &label,
-                                        primary,
-                                        focused,
-                                        shadow_hsla,
-                                    );
-                                    crate::modal_button(
-                                        label,
-                                        focused,
-                                        button,
-                                        cx,
-                                        move |home, window, cx| {
-                                            home.activate_details_action(index, window, cx);
-                                        },
-                                    )
-                                }))
+                                .children(model.actions.iter().enumerate().map(
+                                    |(index, action)| {
+                                        let focused = index == model.selected_action;
+                                        let label = action.label();
+                                        let primary = action.is_primary();
+                                        let button =
+                                            action_pill(&label, primary, focused, shadow_hsla);
+                                        crate::modal_button(
+                                            label,
+                                            focused,
+                                            button,
+                                            cx,
+                                            move |home, window, cx| {
+                                                home.activate_details_action(index, window, cx);
+                                            },
+                                        )
+                                    },
+                                ))
                                 .when(model.loading && model.actions.len() <= 1, |row| {
                                     row.child(
                                         div()

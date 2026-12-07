@@ -1,10 +1,11 @@
 use std::{
     collections::BTreeMap,
+    io::Cursor,
     sync::{Arc, LazyLock},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use gpui::{Image, ImageFormat};
+use gpui::{Image, ImageFormat, RenderImage};
 use gpui_mobile::android::jni::{activity, with_env};
 use jni::{jni_sig, jni_str, objects::JValue};
 use screenroom_core::launcher::TvApp;
@@ -96,11 +97,18 @@ pub fn launcher_snapshot() -> Result<Snapshot, String> {
             } else {
                 ImageFormat::Png
             };
+            let (banner_focused, banner_unfocused) = if app.banner {
+                bake_app_banner(&bytes)
+            } else {
+                (None, None)
+            };
             artwork.insert(
                 app.id.clone(),
                 crate::AppArtwork {
                     image: Arc::new(Image::from_bytes(format, bytes)),
                     banner: app.banner,
+                    banner_focused,
+                    banner_unfocused,
                 },
             );
         }
@@ -116,6 +124,36 @@ pub fn launcher_snapshot() -> Result<Snapshot, String> {
         favorites: snapshot.favorites,
         settings: snapshot.settings,
     })
+}
+
+fn bake_app_banner(bytes: &[u8]) -> (Option<Arc<RenderImage>>, Option<Arc<RenderImage>>) {
+    let Ok(reader) = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format() else {
+        return (None, None);
+    };
+    let Ok(decoded) = reader.decode() else {
+        return (None, None);
+    };
+    let mut focused = decoded.into_rgba8();
+    for pixel in focused.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    let (width, height) = focused.dimensions();
+    let mut unfocused = focused.clone();
+    crate::tile_bake::bake_app_banner_bgra(focused.as_mut(), width, height, 0.0);
+    crate::tile_bake::bake_app_banner_bgra(
+        unfocused.as_mut(),
+        width,
+        height,
+        crate::layout::APP_BANNER_UNFOCUSED_VEIL_ALPHA,
+    );
+    (
+        Some(Arc::new(RenderImage::new(smallvec::smallvec![
+            image::Frame::new(focused)
+        ]))),
+        Some(Arc::new(RenderImage::new(smallvec::smallvec![
+            image::Frame::new(unfocused)
+        ]))),
+    )
 }
 
 pub enum ListingsResult {

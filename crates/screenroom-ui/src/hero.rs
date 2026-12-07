@@ -98,8 +98,8 @@ impl HeroBackdrop {
             parallax_target.1.clamp(-PARALLAX_MAX_Y, PARALLAX_MAX_Y),
         );
         let prev_parallax = self.parallax.target();
-        let parallax_changed =
-            (prev_parallax.0 - px_target.0).abs() > 0.1 || (prev_parallax.1 - px_target.1).abs() > 0.1;
+        let parallax_changed = (prev_parallax.0 - px_target.0).abs() > 0.1
+            || (prev_parallax.1 - px_target.1).abs() > 0.1;
         let glow_target = if glow_enabled {
             palette.glow_tint
         } else {
@@ -115,7 +115,12 @@ impl HeroBackdrop {
             self.parallax.retarget(px_target.0, px_target.1, now);
         }
 
-        if size_changed || image_changed || mode_changed || parallax_changed || !self.ambient_glow.is_settled() {
+        if size_changed
+            || image_changed
+            || mode_changed
+            || parallax_changed
+            || !self.ambient_glow.is_settled()
+        {
             self.size = size;
             self.glow_enabled = glow_enabled;
             self.media_mode = media_mode;
@@ -134,12 +139,9 @@ impl Render for HeroBackdrop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
         let reduce_motion = cx.reduce_motion();
-        let (previous, opacity) = self.fade.update_with_lead(
-            self.target.clone(),
-            reduce_motion,
-            now,
-            FIRST_FRAME_LEAD,
-        );
+        let (previous, opacity) =
+            self.fade
+                .update_with_lead(self.target.clone(), reduce_motion, now, FIRST_FRAME_LEAD);
         let (ox, oy) = if reduce_motion {
             self.parallax.snap(0.0, 0.0);
             (0.0, 0.0)
@@ -169,6 +171,7 @@ impl Render for HeroBackdrop {
                 glow_strength,
                 left_scrim_strength,
                 left_scrim_width: 0.62,
+                details_mode: false,
             });
         }
 

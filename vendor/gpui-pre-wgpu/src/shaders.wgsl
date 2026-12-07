@@ -316,11 +316,6 @@ fn over(below: vec4<f32>, above: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(color, alpha);
 }
 
-// A standard gaussian function, used for weighting samples
-fn gaussian(x: f32, sigma: f32) -> f32{
-    return exp(-(x * x) / (2.0 * sigma * sigma)) / (sqrt(2.0 * M_PI_F) * sigma);
-}
-
 // This approximates the error function, needed for the gaussian integral
 fn erf(v: vec2<f32>) -> vec2<f32> {
     let s = sign(v);
@@ -328,13 +323,6 @@ fn erf(v: vec2<f32>) -> vec2<f32> {
     let r1 = 1.0 + (0.278393 + (0.230389 + (0.000972 + 0.078108 * a) * a) * a) * a;
     let r2 = r1 * r1;
     return s - s / (r2 * r2);
-}
-
-fn blur_along_x(x: f32, y: f32, sigma: f32, corner: f32, half_size: vec2<f32>) -> f32 {
-  let delta = min(half_size.y - corner - abs(y), 0.0);
-  let curved = half_size.x - corner + sqrt(max(0.0, corner * corner - delta * delta));
-  let integral = 0.5 + 0.5 * erf((x + vec2<f32>(-curved, curved)) * (sqrt(0.5) / sigma));
-  return integral.y - integral.x;
 }
 
 // Selects corner radius based on quadrant.
@@ -1014,8 +1002,13 @@ struct ShadowVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) color: vec4<f32>,
     @location(1) @interpolate(flat) shadow_id: u32,
+    @location(2) @interpolate(flat) half_size: vec2<f32>,
     //TODO: use `clip_distance` once Naga supports it
     @location(3) clip_distances: vec4<f32>,
+    @location(4) @interpolate(flat) corner_radii: vec4<f32>,
+    @location(5) @interpolate(flat) blur_params: vec4<f32>,
+    @location(6) @interpolate(flat) inset: u32,
+    @location(7) center_to_point: vec2<f32>,
 }
 
 @vertex
@@ -1034,11 +1027,35 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
         geometry.size += 2.0 * vec2<f32>(margin);
     }
 
+    let half_size = shadow.bounds.size * 0.5;
+    let center = shadow.bounds.origin + half_size;
+    let point = geometry.origin + unit_vertex * geometry.size;
+
     var out = ShadowVarying();
     out.position = to_device_position(unit_vertex, geometry);
     out.color = hsla_to_rgba(shadow.color);
     out.shadow_id = instance_id;
+    out.half_size = half_size;
     out.clip_distances = distance_from_clip_rect(unit_vertex, geometry, shadow.content_mask);
+    out.corner_radii = vec4<f32>(
+        shadow.corner_radii.top_left,
+        shadow.corner_radii.top_right,
+        shadow.corner_radii.bottom_right,
+        shadow.corner_radii.bottom_left,
+    );
+    if (shadow.blur_radius > 0.0) {
+        let inv_sigma = 1.0 / shadow.blur_radius;
+        out.blur_params = vec4<f32>(
+            shadow.blur_radius,
+            0.70710678 * inv_sigma,
+            0.5 * inv_sigma * inv_sigma,
+            0.39894228 * inv_sigma,
+        );
+    } else {
+        out.blur_params = vec4<f32>(0.0);
+    }
+    out.inset = shadow.inset;
+    out.center_to_point = point - center;
     return out;
 }
 
@@ -1049,39 +1066,69 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let shadow = load_shadow(input.shadow_id);
-    let half_size = shadow.bounds.size / 2.0;
-    let center = shadow.bounds.origin + half_size;
-    let center_to_point = input.position.xy - center;
+    let half_size = input.half_size;
+    let ctp = input.center_to_point;
+    let corner_radius = select(
+        select(input.corner_radii.y, input.corner_radii.z, ctp.y >= 0.0),
+        select(input.corner_radii.x, input.corner_radii.w, ctp.y >= 0.0),
+        ctp.x < 0.0,
+    );
 
-    let corner_radius = pick_corner_radius(center_to_point, shadow.corner_radii);
-
+    let blur = input.blur_params.x;
     var alpha: f32;
-    if (shadow.blur_radius == 0.0) {
-        let distance = quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
+    if (blur == 0.0) {
+        let corner_center_to_point = abs(ctp) - half_size + corner_radius;
+        let distance = quad_sdf_impl(corner_center_to_point, corner_radius);
         alpha = saturate(0.5 - distance);
     } else {
-        // The signal is only non-zero in a limited range, so don't waste samples
-        let low = center_to_point.y - half_size.y;
-        let high = center_to_point.y + half_size.y;
-        let start = clamp(-3.0 * shadow.blur_radius, low, high);
-        let end = clamp(3.0 * shadow.blur_radius, low, high);
+        let inv_sqrt2_sigma = input.blur_params.y;
+        let max_corner = max(
+            max(input.corner_radii.x, input.corner_radii.y),
+            max(input.corner_radii.z, input.corner_radii.w),
+        );
+        let margin = 3.0 * blur;
+        let abs_p = abs(ctp);
+        let inner_x = half_size.x - max_corner - margin;
+        let inner_y = half_size.y - max_corner - margin;
 
-        // Accumulate samples (we can get away with surprisingly few samples)
-        let step = (end - start) / 4.0;
-        var y = start + step * 0.5;
-        alpha = 0.0;
-        for (var i = 0; i < 4; i += 1) {
-            let blur = blur_along_x(center_to_point.x, center_to_point.y - y,
-                shadow.blur_radius, corner_radius, half_size);
-            alpha +=  blur * gaussian(y, shadow.blur_radius) * step;
-            y += step;
+        if (abs_p.x <= half_size.x - margin && abs_p.y <= half_size.y - margin &&
+            (abs_p.x <= inner_x || abs_p.y <= inner_y)) {
+            alpha = 1.0;
+        } else if (abs_p.x <= inner_x) {
+            let iy = 0.5 * erf((ctp.y + vec2<f32>(-half_size.y, half_size.y)) * inv_sqrt2_sigma);
+            alpha = iy.y - iy.x;
+        } else if (abs_p.y <= inner_y) {
+            let ix = 0.5 * erf((ctp.x + vec2<f32>(-half_size.x, half_size.x)) * inv_sqrt2_sigma);
+            alpha = ix.y - ix.x;
+        } else {
+            let inv_2sigma2 = input.blur_params.z;
+            let low = ctp.y - half_size.y;
+            let high = ctp.y + half_size.y;
+            let start = clamp(-margin, low, high);
+            let end = clamp(margin, low, high);
+
+            let step = (end - start) / 4.0;
+            let weight_scale = input.blur_params.w * step;
+            let corner_sq = corner_radius * corner_radius;
+            let straight_x = half_size.x - corner_radius;
+            let straight_y = half_size.y - corner_radius;
+
+            var y = start + step * 0.5;
+            alpha = 0.0;
+            for (var i = 0; i < 4; i += 1) {
+                let delta = min(straight_y - abs(ctp.y - y), 0.0);
+                let curved = straight_x + sqrt(max(0.0, corner_sq - delta * delta));
+                let integral = 0.5 * erf((ctp.x + vec2<f32>(-curved, curved)) * inv_sqrt2_sigma);
+                alpha += (integral.y - integral.x) * exp(-(y * y) * inv_2sigma2) * weight_scale;
+                y += step;
+            }
         }
     }
 
-    if (shadow.inset != 0u) {
+    if (input.inset != 0u) {
         // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
         // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
+        let shadow = load_shadow(input.shadow_id);
         alpha = 1.0 - alpha;
         let element_distance = quad_sdf(input.position.xy, shadow.element_bounds,
                                         shadow.element_corner_radii);

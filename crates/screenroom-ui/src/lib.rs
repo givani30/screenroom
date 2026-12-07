@@ -51,6 +51,10 @@ pub(crate) static MEDIA_RUNTIME: std::sync::LazyLock<
 pub(crate) struct AppArtwork {
     image: Arc<Image>,
     banner: bool,
+    #[cfg(target_os = "android")]
+    banner_focused: Option<Arc<gpui::RenderImage>>,
+    #[cfg(target_os = "android")]
+    banner_unfocused: Option<Arc<gpui::RenderImage>>,
 }
 
 /// Continuously retargetable scroll spring attached to a shelf or vertical list.
@@ -289,7 +293,7 @@ impl Home {
             focus_springs: Vec::new(),
             earth_palette,
             ambient_accent: ColorLerp::new(earth_palette.accent, MotionTokens::AMBIENT_COLOR),
-            ambient_shadow: ColorLerp::new(earth_palette.shadow, MotionTokens::AMBIENT_COLOR),
+            ambient_shadow: ColorLerp::new(earth_palette.shadow, MotionTokens::HERO_FADE),
             artwork: fallback_artwork,
             hero_backdrop,
             hero_stage,
@@ -398,19 +402,31 @@ impl Home {
         self.refresh = Some(
             cx.spawn_in(window, async move |home, cx| match snapshot.await {
                 Ok(snapshot) => {
-                    let _ = home.update(cx, |home, cx| {
-                        home.refresh = None;
-                        home.launcher.replace_apps(snapshot.apps);
-                        home.app_artwork = snapshot.artwork;
-                        if !home.loaded_preferences {
-                            let favorites = snapshot.favorites.unwrap_or_else(default_favorites);
-                            home.launcher.restore_favorites(favorites);
-                            home.preferences = snapshot.settings;
-                            home.sync_clock(cx);
-                            home.loaded_preferences = true;
-                        }
-                        home.sync_shelves();
-                        cx.notify();
+                    let _ = cx.update(|window, cx| {
+                        let _ = home.update(cx, |home, cx| {
+                            home.refresh = None;
+                            home.launcher.replace_apps(snapshot.apps);
+                            let old_artwork =
+                                std::mem::replace(&mut home.app_artwork, snapshot.artwork);
+                            for (_, art) in old_artwork {
+                                if let Some(image) = art.banner_focused {
+                                    let _ = window.drop_image(image);
+                                }
+                                if let Some(image) = art.banner_unfocused {
+                                    let _ = window.drop_image(image);
+                                }
+                            }
+                            if !home.loaded_preferences {
+                                let favorites =
+                                    snapshot.favorites.unwrap_or_else(default_favorites);
+                                home.launcher.restore_favorites(favorites);
+                                home.preferences = snapshot.settings;
+                                home.sync_clock(cx);
+                                home.loaded_preferences = true;
+                            }
+                            home.sync_shelves();
+                            cx.notify();
+                        });
                     });
                 }
                 Err(error) => {
@@ -621,8 +637,7 @@ impl Home {
             && matches!(key, "up" | "down" | "left" | "right")
         {
             self.select_press = None;
-            self.catalog
-                .move_details_focus(key, self.launcher.apps());
+            self.catalog.move_details_focus(key, self.launcher.apps());
             cx.stop_propagation();
             cx.notify();
             return;
@@ -631,7 +646,8 @@ impl Home {
             if !event.is_held && self.select_press.is_none() {
                 let origin = self.navigation.focus().clone();
                 self.select_press = Some((Instant::now(), origin.clone()));
-                if self.navigation.route() == &Route::Home && matches!(origin, Focus::Shelf { .. }) {
+                if self.navigation.route() == &Route::Home && matches!(origin, Focus::Shelf { .. })
+                {
                     self.schedule_long_press(window, cx, move |home, window, cx| {
                         if home
                             .select_press
@@ -768,9 +784,7 @@ impl Home {
                 spring: Spring2D::scroll(current.x.as_f32(), current.y.as_f32()),
             });
         entry.handle = handle;
-        entry
-            .spring
-            .retarget(to.x.as_f32(), to.y.as_f32(), now);
+        entry.spring.retarget(to.x.as_f32(), to.y.as_f32(), now);
     }
 
     /// Advances active scroll springs, focus elevation springs, and ambient
@@ -781,15 +795,18 @@ impl Home {
         home_focus: Option<&Focus>,
         target_palette: AmbientPalette,
         reduce_motion: bool,
+        scale_factor: f32,
     ) -> bool {
         let mut animating = false;
+        let scale = scale_factor.max(1.0);
+        let snap = |v: f32| (v * scale).round() / scale;
 
         // 1. Retargetable shelf & vertical scroll springs.
         self.scroll_springs.retain(|_, scroll| {
             let (x, y) = scroll
                 .spring
                 .sample(now, MotionTokens::FRAME_LEAD, reduce_motion);
-            scroll.handle.set_offset(point(px(x), px(y)));
+            scroll.handle.set_offset(point(px(snap(x)), px(snap(y))));
             let active = !scroll.spring.is_settled();
             animating |= active;
             active
@@ -831,15 +848,25 @@ impl Home {
         } else {
             AmbientPalette::neutral()
         };
-        self.ambient_accent
-            .retarget(effective.accent, now, MotionTokens::FRAME_LEAD, reduce_motion);
-        self.ambient_shadow
-            .retarget(effective.shadow, now, MotionTokens::FRAME_LEAD, reduce_motion);
+        self.ambient_accent.retarget(
+            effective.accent,
+            now,
+            MotionTokens::FRAME_LEAD,
+            reduce_motion,
+        );
+        self.ambient_shadow.retarget(
+            effective.shadow,
+            now,
+            MotionTokens::FRAME_LEAD,
+            reduce_motion,
+        );
         self.ambient_accent
             .sample(now, MotionTokens::FRAME_LEAD, reduce_motion);
         self.ambient_shadow
             .sample(now, MotionTokens::FRAME_LEAD, reduce_motion);
-        if !self.ambient_accent.is_settled() || !self.ambient_shadow.is_settled() {
+        if (home_focus.is_none() && !self.ambient_accent.is_settled())
+            || !self.ambient_shadow.is_settled()
+        {
             animating = true;
         }
 
@@ -894,8 +921,9 @@ impl Home {
                     let matched = self.catalog.matched_artwork(id);
                     #[cfg(target_os = "android")]
                     {
-                        if let Some(year) =
-                            listing.release_year.or_else(|| matched.and_then(|m| m.year))
+                        if let Some(year) = listing
+                            .release_year
+                            .or_else(|| matched.and_then(|m| m.year))
                         {
                             parts.push(year.to_string());
                         }
@@ -1218,7 +1246,10 @@ impl Render for Home {
         };
         #[cfg(target_os = "android")]
         let (hero, hero_palette) = {
-            gpui_wgpu::set_screenroom_home(self.navigation.route() == &Route::Home);
+            gpui_wgpu::set_screenroom_home(matches!(
+                self.navigation.route(),
+                Route::Home | Route::Details(_)
+            ));
             let palette = self
                 .media_artwork
                 .displayed_hero_palette()
@@ -1239,12 +1270,18 @@ impl Render for Home {
         let details_artwork = matches!(self.navigation.route(), Route::Details(_))
             .then(|| self.details_artwork(window, cx));
 
-        let home_focus = (self.navigation.route() == &Route::Home)
-            .then(|| self.navigation.focus().clone());
+        let home_focus =
+            (self.navigation.route() == &Route::Home).then(|| self.navigation.focus().clone());
         let reduce_motion = cx.reduce_motion();
         let now = Instant::now();
-        let mut animating =
-            self.advance_home_motion(now, home_focus.as_ref(), hero_palette, reduce_motion);
+        let scale_factor = window.scale_factor().max(1.0);
+        let mut animating = self.advance_home_motion(
+            now,
+            home_focus.as_ref(),
+            hero_palette,
+            reduce_motion,
+            scale_factor,
+        );
         let route_entrance = match self.route_transition {
             Some(started) if !reduce_motion => {
                 let elapsed = (now + MotionTokens::FRAME_LEAD).saturating_duration_since(started);
@@ -1269,8 +1306,13 @@ impl Render for Home {
         let live_accent = self.ambient_accent.current();
         let live_shadow = self.ambient_shadow.current();
         let live_glow = hero_palette.glow_tint;
+        let effective_accent = if self.preferences.glow {
+            hero_palette.accent
+        } else {
+            AmbientPalette::neutral().accent
+        };
         let focus = self.navigation.focus();
-        let hero_content = self.build_hero_content(focus, live_accent);
+        let hero_content = self.build_hero_content(focus, effective_accent);
         let media_mode = matches!(hero_content, hero_stage::HeroContent::Media { .. });
 
         let viewport = window.viewport_size();
@@ -1463,7 +1505,7 @@ impl Render for Home {
                 view.child(self.render_drawer(live_accent, live_glow, route_entrance, window, cx))
             });
         let view = view.when_some(
-            self.render_overlay(live_accent, live_shadow, route_entrance, cx),
+            self.render_overlay(live_accent, live_shadow, route_entrance, window, cx),
             |view, overlay| view.child(overlay),
         );
         if show_home {
