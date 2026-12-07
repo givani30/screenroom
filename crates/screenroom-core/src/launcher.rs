@@ -156,6 +156,10 @@ impl Launcher {
         self.favorites.iter().filter_map(|id| self.app(id))
     }
 
+    pub fn apps(&self) -> &[TvApp] {
+        &self.apps
+    }
+
     pub fn app(&self, id: &str) -> Option<&TvApp> {
         self.apps.get(*self.app_indices.get(id)?)
     }

@@ -1,11 +1,15 @@
-// Device-pixel geometry and atlas-texel coordinates, including Cover crop.
+// Device-pixel geometry and atlas-texel coordinates, including Cover crop,
+// vertex-interpolated parallax UVs, artwork-adaptive ambient edge glow, and
+// left-side editorial readability scrim in a single opaque pass.
 struct Params {
-    extent: vec4<f32>, // clip width and height in NDC, output width and height in pixels
+    extent: vec4<f32>,        // clip width and height in NDC, output width and height in pixels
     base_uv: vec4<f32>,
     next_uv: vec4<f32>,
-    tint: vec4<f32>,
-    fade: vec4<f32>,
+    tint: vec4<f32>,          // canvas color (#0a0d13) + top vertical tint alpha
+    fade: vec4<f32>,          // x = crossfade alpha
     inv_tex_sizes: vec4<f32>, // 1/base.xy, 1/next.xy
+    ambient_glow: vec4<f32>,  // rgb = extracted ambient glow tint, a = glow strength (0..0.45)
+    scrim: vec4<f32>,         // x = left editorial scrim strength (0..0.78), y = falloff width (0.55..0.70)
 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(1) @binding(0) var base: texture_2d<f32>;
@@ -18,6 +22,8 @@ struct Varying {
     @location(0) uv_base: vec2<f32>,
     @location(1) uv_next: vec2<f32>,
     @location(2) tint_alpha: f32,
+    // x = unclamped ambient glow factor, y = unclamped left scrim factor
+    @location(3) ramps: vec2<f32>,
 }
 
 @vertex
@@ -29,14 +35,24 @@ fn vs_main(@builtin(vertex_index) i: u32) -> Varying {
     out.uv_base = (p.base_uv.xy + pixel * p.base_uv.zw) * p.inv_tex_sizes.xy;
     out.uv_next = (p.next_uv.xy + pixel * p.next_uv.zw) * p.inv_tex_sizes.zw;
     out.tint_alpha = mix(p.tint.a, 1.0, corner.y);
+    let glow_ramp = (corner.y * 0.72 + (1.0 - corner.x) * 0.28) * p.ambient_glow.a;
+    let scrim_w = max(p.scrim.y, 0.001);
+    let scrim_ramp = (1.0 - corner.x / scrim_w) * p.scrim.x;
+    out.ramps = vec2<f32>(glow_ramp, scrim_ramp);
     return out;
+}
+
+fn finish_backdrop(color: vec3<f32>, in: Varying) -> vec4<f32> {
+    let lit = mix(color, p.ambient_glow.rgb, clamp(in.ramps.x, 0.0, 0.55));
+    let scrimmed = mix(lit, p.tint.rgb, clamp(in.ramps.y, 0.0, 0.78));
+    return vec4<f32>(mix(scrimmed, p.tint.rgb, in.tint_alpha), 1.0);
 }
 
 @fragment
 fn fs_single(in: Varying) -> @location(0) vec4<f32> {
     let a = textureSampleLevel(base, base_sampler, in.uv_base, 0.0);
     let color = a.rgb * a.a;
-    return vec4<f32>(mix(color, p.tint.rgb, in.tint_alpha), 1.0);
+    return finish_backdrop(color, in);
 }
 
 @fragment
@@ -44,5 +60,5 @@ fn fs_crossfade(in: Varying) -> @location(0) vec4<f32> {
     let a = textureSampleLevel(base, base_sampler, in.uv_base, 0.0);
     let b = textureSampleLevel(next, next_sampler, in.uv_next, 0.0);
     let color = mix(a.rgb * a.a, b.rgb, b.a * p.fade.x);
-    return vec4<f32>(mix(color, p.tint.rgb, in.tint_alpha), 1.0);
+    return finish_backdrop(color, in);
 }
