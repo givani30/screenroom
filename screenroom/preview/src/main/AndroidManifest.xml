@@ -27,8 +27,6 @@
                 <category android:name="android.intent.category.DEFAULT"/>
             </intent-filter>
         </activity>
-        <activity android:name="local.screenroom.SurfaceHomeActivity" android:exported="true"
-            android:launchMode="singleTask" android:configChanges="orientation|screenSize|keyboardHidden"/>
         <activity-alias android:name="local.screenroom.MainActivity"
             android:targetActivity="local.screenroom.HomeActivity" android:exported="true">
             <intent-filter>

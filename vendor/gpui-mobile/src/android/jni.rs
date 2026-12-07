@@ -639,10 +639,6 @@ fn process_input_events(app: &AndroidApp) {
                             let key_code: u32 = key_event.key_code().into();
                             let meta_state: u32 = key_event.meta_state().0;
 
-                            if action == 0 {
-                                super::adpf::on_input();
-                            }
-
                             let unicode_char = if is_non_character_keycode(key_code as i32) {
                                 0
                             } else {

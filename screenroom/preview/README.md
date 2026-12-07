@@ -626,9 +626,6 @@ Xiaomi, Mali-G310 Vulkan, 1920 × 1080) adds:
   and long-press media `Route::ContextActions` menus (Resume, View Details for
   TMDB-matched listings, Open publisher app).
 - Workspace tests (`cargo test --locked --workspace`): 35 tests passing.
-  Remaining work for Sprint 5: full end-to-end benchmark & soak pass across all
-  new surfaces and pruning unused experimental paths (`retained.rs` foreground
-  cache / `adpf.rs` / `SurfaceHomeActivity`) if confirmed unnecessary.
 
 ### TV UX refinements & bottom-row scroll alignment (`12230e255fb3a7e231d8cacd440d751989838020b4fd3310f4977518c5f6e83e`)
 
@@ -663,6 +660,51 @@ Xiaomi, Mali-G310 Vulkan, 1920 × 1080) adds:
     opened **All apps** cleanly; `enabled_accessibility_services` was `null` on
     the test unit so `KEYCODE_ALL_APPS` system interception via `HomeOverride`
     still requires enabling **Screenroom accessibility** + **Display over other apps**.
+
+### Visual Pass — Sprint 5
+
+The ARMv7 API 29 release APK
+`98072ccee25825ee2a6838ba04693fecedfcd316227c8022dd55d35bb2c02718`
+(`19,727,736` byte `libscreenroom_ui.so`) matched the installed APK on the
+Xiaomi MiTV AFMU0 (Android SDK 34, Mali-G310 Vulkan).
+
+- Vertical D-pad movement between shelves picks the card closest to the
+  focused card's horizontal center, accounting for card width and each shelf's
+  scroll offset. Toolbar and route restoration continue to use logical focus.
+- A long Select opens app or media actions during the hold and consumes the
+  release. A separate Select activates the highlighted menu action.
+- Removed the experimental retained foreground cache, Android ADPF hints, and
+  alternate SurfaceView activity. The release uses the NativeActivity host
+  and retains the fused Home backdrop pipeline.
+- All 38 workspace tests passed. The vendored renderer's test target requires
+  upstream fixtures and dev dependencies absent from this snapshot. Its
+  backdrop WGSL test passed in isolation against the workspace's Naga build.
+
+On the Xiaomi at 59.94 Hz, both APKs ran the traced Favorites and Trending
+Movies workloads. Values are previous APK → Sprint 5, with one run per
+workload. The previous APK is the TV UX build listed above.
+
+| Workload | Active p95 (ms) | Missed refreshes | GPU p95 (ms) | Input-to-display p90 (ms) | Frames in 3 s idle |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Favorites | 33.4 → 33.4 | 13 → 13 | 26.3 → 26.3 | 94.5 → 89.2 | 0 → 0 |
+| Paced hero | 33.4 → 33.4 | 12 → 10 | 34.5 → 32.7 | 78.1 → 74.6 | 0 → 1 |
+| Rapid hero | 16.7 → 16.7 | 0 → 0 | 12.3 → 12.3 | 71.6 → 64.3 | 1 → 0 |
+
+The previous renderer recorded 68 retained-cache hits in paced hero and 15
+in rapid hero. Presentation p95 stayed the same across all three workloads
+after removal. The 12 ms GPU p95 target remains open.
+
+ADB-injected D-pad input confirmed that App Options stayed open through
+Select release on Home and in All Apps, and that a media context menu waited
+for a separate Select before opening Details. A down-and-up move between
+Trending Movies and SmartTube Recommended returned to the horizontally aligned
+card. Ten cycles through Settings, Edit Favorites, Home Rows, All Apps,
+App Options, and Media Details kept the same process. End-of-cycle PSS ranged
+from 160,175 to 169,141 KiB and settled at 157,965 KiB. Device logs showed no
+preview crashes during the run. Separate checks opened Reorder Favorites,
+Sources, TMDB access token, Credits, and Home button on the same APK.
+Physical remote and full release parity remain tracked in
+[the execution plan](../../rust_execution.md).
 
 ## Media preview
 
