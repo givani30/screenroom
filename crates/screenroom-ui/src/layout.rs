@@ -19,7 +19,7 @@ pub const MEDIA_SCRIM_MAX_ALPHA: u8 = 0xd8;
 #[cfg(any(target_os = "android", test))]
 pub const MEDIA_CORNER_RADIUS_RATIO: f32 = CARD_CORNER_RADIUS_REM / MEDIA_CARD_WIDTH_REM;
 
-pub const DRAWER_HORIZONTAL_CHROME_REM: f32 = 5.5;
+pub const DRAWER_HORIZONTAL_CHROME_REM: f32 = 6.2;
 pub const DRAWER_COLUMN_GAP_REM: f32 = 0.95;
 pub const DRAWER_TILE_MAX_WIDTH_REM: f32 = 9.8;
 
@@ -49,9 +49,7 @@ pub fn drawer_tile_max_width_px(viewport_width_px: f32, rem_px: f32, columns: us
     let columns = columns.max(1);
     let gaps_rem =
         DRAWER_HORIZONTAL_CHROME_REM + DRAWER_COLUMN_GAP_REM * columns.saturating_sub(1) as f32;
-    ((viewport_width_px - rem_px.max(1.0) * gaps_rem) / columns as f32)
-        .max(0.0)
-        .min(DRAWER_TILE_MAX_WIDTH_REM * rem_px.max(1.0))
+    ((viewport_width_px - rem_px.max(1.0) * gaps_rem) / columns as f32).max(0.0)
 }
 
 #[cfg(test)]
@@ -69,7 +67,7 @@ mod tests {
             let columns = drawer_columns(width, rem);
             let tile_width = drawer_tile_max_width_px(width, rem, columns);
             assert!(columns >= 1);
-            assert!(tile_width <= DRAWER_TILE_MAX_WIDTH_REM * rem + 0.01);
+            assert!(tile_width >= DRAWER_TILE_MAX_WIDTH_REM * rem - 0.01);
             let next_width = drawer_tile_max_width_px(width, rem, columns + 1);
             assert!(next_width <= tile_width);
         }

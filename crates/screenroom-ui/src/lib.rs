@@ -611,8 +611,10 @@ impl Home {
         if self.overlay_key_down(event, window, cx) {
             return;
         }
-        if self.drawer_open() && self.drawer_key_down(event, window, cx) {
-            cx.stop_propagation();
+        if self.drawer_open() {
+            if self.drawer_key_down(event, window, cx) {
+                cx.stop_propagation();
+            }
             return;
         }
         if matches!(self.navigation.route(), Route::Details(_))
