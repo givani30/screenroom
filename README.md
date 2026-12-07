@@ -6,7 +6,7 @@ Screenroom is a remote-first Android TV launcher built with Rust and GPUI. It in
 
 *Rust preview screenshot with Continue Watching rows hidden.*
 
-The default preview installs alongside an existing launcher as `local.screenroom.v2`. It has been tested on a Xiaomi MiTV AFMU0 running Android 14 with an ARMv7 Vulkan build. See the [TV setup guide](screenroom/README.md) before changing Home behavior.
+The default development preview installs alongside an existing launcher as `local.screenroom.v2`. The Rust launcher has also been installed as `local.screenroom` on a Xiaomi MiTV AFMU0 running Android 14 with an ARMv7 Vulkan build. See the [TV setup guide](screenroom/README.md) before changing Home behavior.
 
 ## Build and try it
 
