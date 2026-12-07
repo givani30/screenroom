@@ -106,17 +106,20 @@ class RustHost(private val activity: Activity) {
         .put("glow", preferences.getBoolean("glow", true))
         .put("hiddenRows", JSONArray(preferences.getStringSet("hiddenRows", emptySet()).orEmpty()))
         .put("discoveryRowOrder", JSONArray(preferences.getString("discoveryRowOrder", "").orEmpty().split('|')))
+        .put("hiddenListings", JSONObject(preferences.getString("hiddenListings", "{}") ?: "{}"))
 
     fun saveLauncherSettings(payload: String) {
         val settings = JSONObject(payload)
         val hidden = settings.getJSONArray("hiddenRows")
         val order = settings.getJSONArray("discoveryRowOrder")
+        val hiddenListings = settings.optJSONObject("hiddenListings")?.toString() ?: "{}"
         preferences.edit()
             .putBoolean("compactUi", settings.getBoolean("compactUi"))
             .putBoolean("clock24", settings.getBoolean("clock24"))
             .putBoolean("glow", settings.getBoolean("glow"))
             .putStringSet("hiddenRows", (0 until hidden.length()).map(hidden::getString).toSet())
             .putString("discoveryRowOrder", (0 until order.length()).map(order::getString).joinToString("|"))
+            .putString("hiddenListings", hiddenListings)
             .apply()
     }
 

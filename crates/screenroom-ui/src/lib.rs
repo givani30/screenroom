@@ -83,9 +83,9 @@ enum MediaContextAction {
     ViewDetails {
         id: String,
     },
-    OpenPublisherApp {
-        package: String,
-        publisher: &'static str,
+    HideFromContinueWatching {
+        id: String,
+        played: Option<i64>,
     },
 }
 
@@ -103,7 +103,7 @@ impl MediaContextAction {
                 ..
             } => format!("Watch in {publisher}"),
             Self::ViewDetails { .. } => "View details".into(),
-            Self::OpenPublisherApp { publisher, .. } => format!("Open {publisher}"),
+            Self::HideFromContinueWatching { .. } => "Remove from Continue Watching".into(),
         }
     }
 }
@@ -191,6 +191,7 @@ struct Home {
     settings_scroll: ScrollHandle,
     clock: Entity<Clock>,
     select_press: Option<(Instant, Focus)>,
+    long_press_task: Option<gpui::Task<()>>,
     search: Entity<InputState>,
     launcher: Launcher,
     app_artwork: BTreeMap<String, AppArtwork>,
@@ -260,6 +261,7 @@ impl Home {
         });
         let activation = cx.observe_window_activation(window, |home, window, _cx| {
             if !window.is_window_active() {
+                home.cancel_long_press();
                 home.select_press = None;
                 home.drawer_press = None;
             } else {
@@ -284,12 +286,14 @@ impl Home {
                                 home.catalog.close();
                                 home.close_tmdb_token(window, cx);
                                 home.navigation.home();
+                                home.cancel_long_press();
                                 home.select_press = None;
                                 home.drawer_press = None;
                                 home.keyboard_focus.focus(window, cx);
                                 home.scroll_to_focus();
                                 cx.notify();
                             }
+                            android::HostEvent::AllApps => home.toggle_all_apps(window, cx),
                             android::HostEvent::PackagesChanged => home.refresh_apps(window, cx),
                             android::HostEvent::ListingsChanged => {
                                 home.refresh_listings(window, cx)
@@ -361,6 +365,7 @@ impl Home {
             settings_scroll: ScrollHandle::new(),
             clock: cx.new(Clock::new),
             select_press: None,
+            long_press_task: None,
             search,
             launcher: Launcher::default(),
             app_artwork: BTreeMap::new(),
@@ -405,6 +410,9 @@ impl Home {
             home.refresh_apps(window, cx);
             home.refresh_listings(window, cx);
             home.refresh_catalog(window, cx);
+            if android::consume_pending_all_apps() {
+                home.open_drawer(Route::AppDrawer, window, cx);
+            }
         }
         #[cfg(target_os = "linux")]
         {
@@ -543,6 +551,7 @@ impl Home {
             .filter_map(|id| {
                 self.listings
                     .get(id)
+                    .filter(|item| !self.preferences.is_listing_hidden(&item.id, item.played))
                     .and_then(|item| item.played.map(|time| (id, time)))
             })
             .collect::<Vec<_>>();
@@ -576,11 +585,25 @@ impl Home {
                 };
                 discovery.iter().find(|row| row.id == id).cloned()
             });
-        self.shelves = self
-            .listing_shelves
-            .iter()
-            .filter(|row| row.id == "stremio")
-            .cloned()
+        let stremio = self.listing_shelves.iter().filter(|row| row.id == "stremio").filter_map(|row| {
+            let items: Vec<String> = row
+                .items
+                .iter()
+                .filter(|id| {
+                    self.listings.get(*id).is_some_and(|item| {
+                        !self.preferences.is_listing_hidden(&item.id, item.played)
+                    })
+                })
+                .cloned()
+                .collect();
+            (!items.is_empty()).then(|| Shelf {
+                id: row.id.clone(),
+                items,
+                visible: row.visible,
+                show_empty_target: row.show_empty_target,
+            })
+        });
+        self.shelves = stremio
             .chain(watched)
             .filter(|_| !self.preferences.hidden_rows.contains(settings::WATCH))
             .chain([favorites])
@@ -681,8 +704,35 @@ impl Home {
         }
     }
 
+    fn toggle_all_apps(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_long_press();
+        self.select_press = None;
+        self.drawer_press = None;
+        if self.navigation.route() == &Route::AppDrawer {
+            self.navigation.home();
+            self.keyboard_focus.focus(window, cx);
+            self.scroll_to_focus();
+            cx.notify();
+            return;
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.catalog.close();
+            self.close_tmdb_token(window, cx);
+        }
+        self.navigation.home();
+        self.open_drawer(Route::AppDrawer, window, cx);
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        if key == "all_apps" {
+            if !event.is_held {
+                self.toggle_all_apps(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         #[cfg(target_os = "android")]
         if self.navigation.route() == &Route::TmdbToken {
             if self.token_key(key, window, cx) {
@@ -766,6 +816,7 @@ impl Home {
                     {
                         return;
                     }
+                    self.cancel_long_press();
                     self.drawer_press = None;
                     let direction = match key {
                         "up" => Direction::Up,
@@ -780,13 +831,29 @@ impl Home {
                         return;
                     }
                     if !event.is_held
-                        && let Some(id) = self.drawer_selection.as_ref()
+                        && self.drawer_press.is_none()
+                        && let Some(id) = self.drawer_selection.clone()
                     {
-                        self.drawer_press
-                            .get_or_insert_with(|| (Instant::now(), id.clone()));
+                        self.drawer_press = Some((Instant::now(), id.clone()));
+                        self.schedule_long_press(window, cx, move |home, _window, cx| {
+                            if home
+                                .drawer_press
+                                .take()
+                                .is_some_and(|(_, pressed)| pressed == id)
+                                && home.drawer_open()
+                                && home.drawer_selection.as_ref() == Some(&id)
+                                && home.launcher.matches(&home.search.read(cx).value(), &id)
+                            {
+                                home.navigation.open(Route::AppActions(id));
+                                home.route_transition = Some(Instant::now());
+                                home.app_action = 0;
+                                cx.notify();
+                            }
+                        });
                     }
                 }
                 "escape" => {
+                    self.cancel_long_press();
                     self.drawer_press = None;
                     if self.search.read(cx).focus_handle(cx).is_focused(window) {
                         self.move_drawer_focus(Direction::Down, window, cx);
@@ -847,8 +914,23 @@ impl Home {
             return;
         }
         if key == "enter" {
-            self.select_press
-                .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
+            if !event.is_held && self.select_press.is_none() {
+                let origin = self.navigation.focus().clone();
+                self.select_press = Some((Instant::now(), origin.clone()));
+                if self.navigation.route() == &Route::Home && matches!(origin, Focus::Shelf { .. }) {
+                    self.schedule_long_press(window, cx, move |home, window, cx| {
+                        if home
+                            .select_press
+                            .take()
+                            .is_some_and(|(_, pressed)| pressed == origin)
+                            && home.navigation.route() == &Route::Home
+                            && home.navigation.focus() == &origin
+                        {
+                            home.activate_home_target(origin, true, window, cx);
+                        }
+                    });
+                }
+            }
             cx.stop_propagation();
             return;
         }
@@ -856,6 +938,7 @@ impl Home {
             self.scroll_to_focus();
             #[cfg(target_os = "android")]
             self.catalog.close();
+            self.cancel_long_press();
             self.select_press = None;
             self.keyboard_focus.focus(window, cx);
             cx.stop_propagation();
@@ -873,6 +956,8 @@ impl Home {
             "right" => Direction::Right,
             _ => return,
         };
+        self.cancel_long_press();
+        self.select_press = None;
         let previous = self.navigation.focus().clone();
         self.navigation.move_focus(direction);
         if self.navigation.focus() != &previous {
@@ -1193,10 +1278,34 @@ impl Home {
         (x, y)
     }
 
+    fn cancel_long_press(&mut self) {
+        self.long_press_task = None;
+    }
+
+    fn schedule_long_press(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self.long_press_task = Some(cx.spawn_in(window, async move |home, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(480))
+                .await;
+            let _ = cx.update(|window, cx| {
+                let _ = home.update(cx, |home, cx| {
+                    home.long_press_task = None;
+                    action(home, window, cx);
+                });
+            });
+        }));
+    }
+
     fn key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key != "enter" {
             return;
         }
+        self.cancel_long_press();
         self.activate_pressed(window, cx);
     }
 
@@ -1270,24 +1379,17 @@ impl Home {
             return;
         }
         if self.drawer_open() {
-            if let Some((started, id)) = self.drawer_press.take()
+            if let Some((_, id)) = self.drawer_press.take()
                 && self.drawer_selection.as_ref() == Some(&id)
                 && self.launcher.matches(&self.search.read(cx).value(), &id)
             {
-                if started.elapsed().as_millis() >= 500 {
-                    self.navigation.open(Route::AppActions(id));
-                    self.route_transition = Some(Instant::now());
-                    self.app_action = 0;
-                    cx.notify();
-                } else {
-                    self.activate_drawer_selection(cx);
-                }
+                self.activate_drawer_selection(cx);
                 cx.stop_propagation();
             }
             return;
         }
         cx.stop_propagation();
-        let Some((started, origin)) = self.select_press.take() else {
+        let Some((_, origin)) = self.select_press.take() else {
             return;
         };
         if &origin != self.navigation.focus() {
@@ -1303,7 +1405,7 @@ impl Home {
             self.activate_details_action(index, window, cx);
             return;
         }
-        self.activate_home_target(origin, started.elapsed().as_millis() >= 500, window, cx);
+        self.activate_home_target(origin, false, window, cx);
     }
 
     pub(crate) fn activate_details_action(
@@ -1365,19 +1467,22 @@ impl Home {
         };
         let mut actions = Vec::new();
         if let Some(listing) = self.listings.get(id) {
+            let is_continue = row == "stremio" || row == "watch-next";
             actions.push(MediaContextAction::Resume {
                 id: id.clone(),
                 publisher: listing.publisher,
-                is_continue: row == "stremio" || row == "watch-next",
+                is_continue,
             });
             #[cfg(target_os = "android")]
             if self.catalog.matched_artwork(id).is_some() {
                 actions.push(MediaContextAction::ViewDetails { id: id.clone() });
             }
-            actions.push(MediaContextAction::OpenPublisherApp {
-                package: listing.package.clone(),
-                publisher: listing.publisher,
-            });
+            if is_continue {
+                actions.push(MediaContextAction::HideFromContinueWatching {
+                    id: id.clone(),
+                    played: listing.played,
+                });
+            }
             return actions;
         }
         #[cfg(target_os = "android")]
@@ -1434,11 +1539,9 @@ impl Home {
                     let _ = window;
                 }
             }
-            MediaContextAction::OpenPublisherApp { package, .. } => {
-                #[cfg(target_os = "android")]
-                android::launch_app(&package);
-                #[cfg(target_os = "linux")]
-                log::info!("Open publisher app {package}");
+            MediaContextAction::HideFromContinueWatching { id, played } => {
+                self.preferences.hide_listing(id, played);
+                self.apply_settings(cx);
             }
         }
         cx.notify();
@@ -2192,7 +2295,18 @@ impl Render for Home {
                             header.child(self.hero_stage.clone())
                         }),
                 )
-                .child(
+                .child({
+                    let trailing_space = self
+                        .shelves
+                        .len()
+                        .checked_sub(1)
+                        .and_then(|last| {
+                            let viewport_h = self.scroll.bounds().size.height;
+                            let last_h = self.scroll.bounds_for_item(last)?.size.height;
+                            (viewport_h > px(0.0) && last_h > px(0.0))
+                                .then(|| (viewport_h - last_h).max(px(0.0)))
+                        })
+                        .unwrap_or(window.rem_size() * 12.0);
                     div()
                         .id("home-shelves")
                         .when(hero::omitted_layer() == hero::OmitLayer::Foreground, |shelves| shelves.invisible())
@@ -2441,8 +2555,9 @@ impl Render for Home {
                                             ).into_any_element()
                                         })),
                                 )
-                        })),
-                )
+                        }))
+                        .child(div().flex_none().h(trailing_space))
+                })
                 .child(
                     // Soft bottom floor vignette so cards peeking at the bottom
                     // edge of the screen fade gently into the canvas.

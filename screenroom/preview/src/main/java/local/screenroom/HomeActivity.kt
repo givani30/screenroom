@@ -17,8 +17,10 @@ import dev.gpui.mobile.GpuiInputActivity
 class HomeActivity : GpuiInputActivity() {
     private val rustHost by lazy { RustHost(this) }
     private external fun nativeHomeRequested()
+    private external fun nativeAllAppsRequested()
     private external fun nativePackagesChanged()
     private external fun nativeListingsChanged()
+    private var pendingAllApps = false
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_PACKAGE_REMOVED &&
@@ -30,6 +32,7 @@ class HomeActivity : GpuiInputActivity() {
     @Suppress("DEPRECATION")
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        if (isAllAppsIntent(intent)) pendingAllApps = true
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_PACKAGE_ADDED)
             addAction(Intent.ACTION_PACKAGE_REMOVED)
@@ -43,8 +46,18 @@ class HomeActivity : GpuiInputActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        nativeHomeRequested()
+        if (isAllAppsIntent(intent)) nativeAllAppsRequested() else nativeHomeRequested()
     }
+
+    fun consumePendingAllApps(): Boolean {
+        val pending = pendingAllApps
+        pendingAllApps = false
+        return pending
+    }
+
+    private fun isAllAppsIntent(intent: Intent?): Boolean =
+        intent?.action == Intent.ACTION_ALL_APPS ||
+            intent?.getBooleanExtra("open_apps", false) == true
 
     override fun onDestroy() {
         unregisterReceiver(packageReceiver)
