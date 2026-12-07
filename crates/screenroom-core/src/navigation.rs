@@ -214,6 +214,75 @@ impl HomeNavigation {
         }
     }
 
+    pub fn move_focus_vertical_spatial<F>(&mut self, direction: Direction, item_center_x: F)
+    where
+        F: Fn(&str, usize) -> f32,
+    {
+        if !matches!(direction, Direction::Up | Direction::Down) {
+            self.move_focus(direction);
+            return;
+        }
+        let Focus::Shelf { row, item } = &self.focus else {
+            self.move_focus(direction);
+            return;
+        };
+        let Some(index) = self.shelves.iter().position(|shelf| shelf.id == *row) else {
+            return;
+        };
+        let dest = match direction {
+            Direction::Up => self.shelves[..index]
+                .iter()
+                .rev()
+                .find(|shelf| shelf.focusable()),
+            Direction::Down => self.shelves[index + 1..]
+                .iter()
+                .find(|shelf| shelf.focusable()),
+            _ => unreachable!(),
+        };
+        let next = match dest {
+            None if direction == Direction::Up => Some(self.last_toolbar.clone()),
+            None => None,
+            Some(dest) if dest.items.is_empty() => Some(Focus::Shelf {
+                row: dest.id.clone(),
+                item: None,
+            }),
+            Some(dest) => {
+                let best_item = item
+                    .as_ref()
+                    .and_then(|id| {
+                        self.shelves[index]
+                            .items
+                            .iter()
+                            .position(|candidate| candidate == id)
+                    })
+                    .map(|cur_idx| {
+                        let target_x = item_center_x(row, cur_idx);
+                        (0..dest.items.len())
+                            .min_by(|&a, &b| {
+                                let da = (item_center_x(&dest.id, a) - target_x).abs();
+                                let db = (item_center_x(&dest.id, b) - target_x).abs();
+                                da.total_cmp(&db).then_with(|| a.cmp(&b))
+                            })
+                            .unwrap_or(0)
+                    })
+                    .and_then(|best_idx| dest.items.get(best_idx))
+                    .or_else(|| dest.items.first())
+                    .cloned();
+                Some(Focus::Shelf {
+                    row: dest.id.clone(),
+                    item: best_item,
+                })
+            }
+        };
+        if let Some(next) = next {
+            self.focus = next;
+            if matches!(self.focus, Focus::Toolbar | Focus::ToolbarSettings) {
+                self.last_toolbar = self.focus.clone();
+            }
+            self.remember_focus();
+        }
+    }
+
     fn remember_focus(&mut self) {
         if let Focus::Shelf {
             row,
@@ -498,5 +567,51 @@ mod tests {
         home.home();
         assert_eq!(home.focus(), &target("favorites", Some("a")));
         assert!(!home.back());
+    }
+
+    #[test]
+    fn spatial_vertical_navigation_picks_visually_aligned_item() {
+        let mut home = HomeNavigation::new(vec![
+            shelf("favorites", &["f0", "f1", "f2", "f3", "f4", "f5"]),
+            shelf("row_a", &["a0", "a1", "a2", "a3", "a4", "a5"]),
+            shelf("row_b", &["b0", "b1", "b2", "b3"]),
+        ]);
+        // Remember b0 in row_b, then move back up to row_a and scroll/move right to a2.
+        home.move_focus(Direction::Down); // row_a: a0
+        home.move_focus(Direction::Down); // row_b: b0
+        home.move_focus(Direction::Up); // row_a: a0
+        home.move_focus(Direction::Right); // a1
+        home.move_focus(Direction::Right); // a2
+
+        // Same-width unscrolled: Down from a2 picks b2 instead of remembered b0.
+        home.move_focus_vertical_spatial(Direction::Down, |_, idx| idx as f32 * 13.25 + 6.1875);
+        assert_eq!(home.focus(), &target("row_b", Some("b2")));
+
+        // Shorter destination row clamps to its rightmost item (b3 -> row_b has 4 items).
+        home.move_focus_vertical_spatial(Direction::Up, |_, idx| idx as f32 * 13.25 + 6.1875);
+        home.move_focus(Direction::Right); // a3
+        home.move_focus(Direction::Right); // a4
+        home.move_focus(Direction::Right); // a5
+        home.move_focus_vertical_spatial(Direction::Down, |_, idx| idx as f32 * 13.25 + 6.1875);
+        assert_eq!(home.focus(), &target("row_b", Some("b3")));
+
+        // After scrolling row_a left by four slots, a5 aligns with b1.
+        home.restore(&target("row_a", Some("a5")));
+        home.move_focus_vertical_spatial(Direction::Down, |row, idx| {
+            let offset = if row == "row_a" { -4.0 * 13.25 } else { 0.0 };
+            idx as f32 * 13.25 + 6.1875 + offset
+        });
+        assert_eq!(home.focus(), &target("row_b", Some("b1")));
+
+        // Mixed card widths: favorites (7.875 + 0.875 = 8.75) vs row_a (12.375 + 0.875 = 13.25).
+        // f2 center = 2*8.75 + 3.9375 = 21.4375. row_a: a0=6.1875, a1=19.4375, a2=32.6875 -> picks a1!
+        home.home();
+        home.move_focus(Direction::Right); // f1
+        home.move_focus(Direction::Right); // f2
+        home.move_focus_vertical_spatial(Direction::Down, |row, idx| {
+            let w = if row == "favorites" { 7.875 } else { 12.375 };
+            idx as f32 * (w + 0.875) + w * 0.5
+        });
+        assert_eq!(home.focus(), &target("row_a", Some("a1")));
     }
 }

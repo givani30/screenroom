@@ -9,10 +9,8 @@ import android.os.Bundle
 import dev.gpui.mobile.GpuiInputActivity
 
 /**
- * NativeActivity control. The renderer attaches to the activity window's
- * buffer queue, exactly as before the SurfaceView preview existed; all
- * host-side JNI methods live in [RustHost], shared with the opt-in
- * [SurfaceHomeActivity].
+ * NativeActivity host for the Screenroom Rust preview. All host-side JNI
+ * methods live in [RustHost].
  */
 class HomeActivity : GpuiInputActivity() {
     private val rustHost by lazy { RustHost(this) }
