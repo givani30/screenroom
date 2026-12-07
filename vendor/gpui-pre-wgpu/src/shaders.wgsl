@@ -189,6 +189,13 @@ fn to_tile_position(unit_vertex: vec2<f32>, tile: AtlasTile) -> vec2<f32> {
   return (vec2<f32>(tile.bounds.origin) + unit_vertex * vec2<f32>(tile.bounds.size)) / atlas_size;
 }
 
+fn clip_bounds_to_mask(bounds: Bounds, mask: Bounds) -> Bounds {
+    let min_p = max(bounds.origin, mask.origin);
+    let max_p = min(bounds.origin + bounds.size, mask.origin + mask.size);
+    let size = max(max_p - min_p, vec2<f32>(0.0));
+    return Bounds(min_p, size);
+}
+
 fn distance_from_clip_rect_impl(position: vec2<f32>, clip_bounds: Bounds) -> vec4<f32> {
     let tl = position - clip_bounds.origin;
     let br = clip_bounds.origin + clip_bounds.size - position;
@@ -316,6 +323,14 @@ fn over(below: vec4<f32>, above: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(color, alpha);
 }
 
+fn over_cf(below: vec4<cf>, above: vec4<cf>) -> vec4<cf> {
+    let one = cf(1.0);
+    let inv_a = one - above.a;
+    let alpha = above.a + below.a * inv_a;
+    let color = (above.rgb * above.a + below.rgb * (below.a * inv_a)) / max(alpha, cf(1e-4));
+    return vec4<cf>(color, alpha);
+}
+
 // This approximates the error function, needed for the gaussian integral
 fn erf(v: vec2<f32>) -> vec2<f32> {
     let s = sign(v);
@@ -380,6 +395,12 @@ fn blend_color(color: vec4<f32>, alpha_factor: f32) -> vec4<f32> {
     let alpha = color.a * alpha_factor;
     let multiplier = select(1.0, alpha, globals.premultiplied_alpha != 0u);
     return vec4<f32>(color.rgb * multiplier, alpha);
+}
+
+fn blend_color_cf(color: vec4<cf>, alpha_factor: cf) -> vec4<f32> {
+    let alpha = color.a * alpha_factor;
+    let multiplier = select(cf(1.0), alpha, globals.premultiplied_alpha != 0u);
+    return vec4<f32>(vec3<f32>(color.rgb * multiplier), f32(alpha));
 }
 
 
@@ -511,6 +532,182 @@ struct Quad {
     border_color: Hsla,
     corner_radii: Corners,
     border_widths: Edges,
+}
+
+struct SimpleQuadVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) color0: vec4<f32>,
+    @location(1) @interpolate(flat) color1: vec4<f32>,
+    @location(2) @interpolate(flat) stops_and_mode: vec3<f32>,
+    @location(3) gradient_progress: f32,
+}
+
+@vertex
+fn vs_simple_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> SimpleQuadVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let quad = load_quad(instance_id);
+    let clipped = clip_bounds_to_mask(quad.bounds, quad.content_mask);
+    let pos = clipped.origin + unit_vertex * clipped.size;
+
+    var out = SimpleQuadVarying();
+    out.position = to_device_position_impl(pos);
+
+    let gradient = prepare_gradient_color(
+        quad.background.tag,
+        quad.background.color_space,
+        quad.background.solid,
+        quad.background.colors,
+    );
+    if (quad.background.tag == 0u) {
+        out.color0 = gradient.solid;
+        out.stops_and_mode = vec3<f32>(0.0, 1.0, 0.0);
+    } else {
+        out.gradient_progress = linear_gradient_progress(quad.background, pos, quad.bounds);
+        let stop0 = quad.background.colors[0].percentage;
+        let stop1 = quad.background.colors[1].percentage;
+        if (all(gradient.color0.rgb == gradient.color1.rgb)) {
+            let c0 = linear_gradient_color(
+                quad.background.color_space,
+                gradient.color0,
+                gradient.color1,
+                0.0,
+                vec2<f32>(0.0, 1.0),
+            );
+            out.color0 = c0;
+            out.color1 = vec4<f32>(c0.rgb, gradient.color1.a);
+            out.stops_and_mode = vec3<f32>(stop0, stop1, 1.0);
+        } else {
+            out.color0 = gradient.color0;
+            out.color1 = gradient.color1;
+            out.stops_and_mode = vec3<f32>(stop0, stop1, 2.0 + f32(quad.background.color_space));
+        }
+    }
+    return out;
+}
+
+@fragment
+fn fs_simple_quad(input: SimpleQuadVarying) -> @location(0) vec4<f32> {
+    let mode = input.stops_and_mode.z;
+    if (mode < 0.5) {
+        return blend_color_cf(vec4<cf>(input.color0), cf(1.0));
+    }
+    if (mode < 1.5) {
+        let t = cf(gradient_stop_fraction(input.gradient_progress, input.stops_and_mode.xy));
+        let alpha = mix(cf(input.color0.a), cf(input.color1.a), t);
+        return blend_color_cf(vec4<cf>(vec3<cf>(input.color0.rgb), alpha), cf(1.0));
+    }
+    let color_space = select(0u, 1u, mode >= 2.5);
+    let color = linear_gradient_color(
+        color_space,
+        input.color0,
+        input.color1,
+        input.gradient_progress,
+        input.stops_and_mode.xy,
+    );
+    return blend_color_cf(vec4<cf>(color), cf(1.0));
+}
+
+struct RoundedQuadVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) color0: vec4<f32>,
+    @location(1) @interpolate(flat) color1: vec4<f32>,
+    @location(2) @interpolate(flat) border_color: vec4<f32>,
+    @location(3) @interpolate(flat) stops_and_mode: vec4<f32>,
+    @location(4) @interpolate(flat) half_size_and_radius: vec3<f32>,
+    @location(5) center_to_point: vec2<f32>,
+    @location(6) gradient_progress: f32,
+}
+
+@vertex
+fn vs_rounded_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> RoundedQuadVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let quad = load_quad(instance_id);
+    let clipped = clip_bounds_to_mask(quad.bounds, quad.content_mask);
+    let pos = clipped.origin + unit_vertex * clipped.size;
+    let half_size = quad.bounds.size * 0.5;
+
+    var out = RoundedQuadVarying();
+    out.position = to_device_position_impl(pos);
+    out.border_color = hsla_to_rgba(quad.border_color);
+    out.half_size_and_radius = vec3<f32>(half_size.x, half_size.y, quad.corner_radii.top_left);
+    out.center_to_point = pos - (quad.bounds.origin + half_size);
+
+    let gradient = prepare_gradient_color(
+        quad.background.tag,
+        quad.background.color_space,
+        quad.background.solid,
+        quad.background.colors,
+    );
+    let border_w = quad.border_widths.top;
+    if (quad.background.tag == 0u) {
+        out.color0 = gradient.solid;
+        out.stops_and_mode = vec4<f32>(0.0, 1.0, 0.0, border_w);
+    } else {
+        out.gradient_progress = linear_gradient_progress(quad.background, pos, quad.bounds);
+        let stop0 = quad.background.colors[0].percentage;
+        let stop1 = quad.background.colors[1].percentage;
+        if (all(gradient.color0.rgb == gradient.color1.rgb)) {
+            let c0 = linear_gradient_color(
+                quad.background.color_space,
+                gradient.color0,
+                gradient.color1,
+                0.0,
+                vec2<f32>(0.0, 1.0),
+            );
+            out.color0 = c0;
+            out.color1 = vec4<f32>(c0.rgb, gradient.color1.a);
+            out.stops_and_mode = vec4<f32>(stop0, stop1, 1.0, border_w);
+        } else {
+            out.color0 = gradient.color0;
+            out.color1 = gradient.color1;
+            out.stops_and_mode = vec4<f32>(stop0, stop1, 2.0 + f32(quad.background.color_space), border_w);
+        }
+    }
+    return out;
+}
+
+@fragment
+fn fs_rounded_quad(input: RoundedQuadVarying) -> @location(0) vec4<f32> {
+    let mode = input.stops_and_mode.z;
+    var background_color: vec4<cf>;
+    if (mode < 0.5) {
+        background_color = vec4<cf>(input.color0);
+    } else if (mode < 1.5) {
+        let t = cf(gradient_stop_fraction(input.gradient_progress, input.stops_and_mode.xy));
+        let alpha = mix(cf(input.color0.a), cf(input.color1.a), t);
+        background_color = vec4<cf>(vec3<cf>(input.color0.rgb), alpha);
+    } else {
+        let color_space = select(0u, 1u, mode >= 2.5);
+        background_color = vec4<cf>(linear_gradient_color(
+            color_space,
+            input.color0,
+            input.color1,
+            input.gradient_progress,
+            input.stops_and_mode.xy,
+        ));
+    }
+
+    let half_size = input.half_size_and_radius.xy;
+    let corner_radius = input.half_size_and_radius.z;
+    let border_width = input.stops_and_mode.w;
+    let reduced_border = select(border_width, -0.5, border_width == 0.0);
+    let corner_to_point = abs(input.center_to_point) - half_size;
+    let corner_center_to_point = corner_to_point + corner_radius;
+
+    let outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+    let inner_sdf = select(
+        -(outer_sdf + reduced_border),
+        -max(corner_to_point.x + reduced_border, corner_to_point.y + reduced_border),
+        corner_center_to_point.x <= 0.0 || corner_center_to_point.y <= 0.0,
+    );
+    let border_sdf = max(inner_sdf, outer_sdf);
+
+    var color = background_color;
+    if (border_sdf < 0.5 && border_width > 0.0) {
+        let blended_border = over_cf(background_color, vec4<cf>(input.border_color));
+        color = mix(background_color, blended_border, saturate(cf(0.5) - cf(inner_sdf)));
+    }
+    return blend_color_cf(color, saturate(cf(0.5) - cf(outer_sdf)));
 }
 
 struct QuadVarying {
@@ -1003,8 +1200,6 @@ struct ShadowVarying {
     @location(0) @interpolate(flat) color: vec4<f32>,
     @location(1) @interpolate(flat) shadow_id: u32,
     @location(2) @interpolate(flat) half_size: vec2<f32>,
-    //TODO: use `clip_distance` once Naga supports it
-    @location(3) clip_distances: vec4<f32>,
     @location(4) @interpolate(flat) corner_radii: vec4<f32>,
     @location(5) @interpolate(flat) blur_params: vec4<f32>,
     @location(6) @interpolate(flat) inset: u32,
@@ -1027,16 +1222,16 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
         geometry.size += 2.0 * vec2<f32>(margin);
     }
 
+    let clipped = clip_bounds_to_mask(geometry, shadow.content_mask);
     let half_size = shadow.bounds.size * 0.5;
     let center = shadow.bounds.origin + half_size;
-    let point = geometry.origin + unit_vertex * geometry.size;
+    let point = clipped.origin + unit_vertex * clipped.size;
 
     var out = ShadowVarying();
-    out.position = to_device_position(unit_vertex, geometry);
+    out.position = to_device_position_impl(point);
     out.color = hsla_to_rgba(shadow.color);
     out.shadow_id = instance_id;
     out.half_size = half_size;
-    out.clip_distances = distance_from_clip_rect(unit_vertex, geometry, shadow.content_mask);
     out.corner_radii = vec4<f32>(
         shadow.corner_radii.top_left,
         shadow.corner_radii.top_right,
@@ -1061,10 +1256,6 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
 
 @fragment
 fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
-    // Alpha clip first, since we don't have `clip_distance`.
-    if (any(input.clip_distances < vec4<f32>(0.0))) {
-        return vec4<f32>(0.0);
-    }
 
     let half_size = input.half_size;
     let ctp = input.center_to_point;
@@ -1324,6 +1515,7 @@ struct MonoSpriteVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
     @location(1) @interpolate(flat) color: vec4<f32>,
+    @location(2) @interpolate(flat) text_params: vec3<f32>,
     @location(3) clip_distances: vec4<f32>,
 }
 
@@ -1333,25 +1525,49 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     let sprite = load_mono_sprite(instance_id);
 
     var out = MonoSpriteVarying();
-    out.position = to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
+    let is_identity = all(sprite.transformation.rotation_scale[0] == vec2<f32>(1.0, 0.0)) &&
+        all(sprite.transformation.rotation_scale[1] == vec2<f32>(0.0, 1.0));
+    if (is_identity) {
+        let translated = Bounds(sprite.bounds.origin + sprite.transformation.translation, sprite.bounds.size);
+        let clipped = clip_bounds_to_mask(translated, sprite.content_mask);
+        let pos = clipped.origin + unit_vertex * clipped.size;
+        let frac = select(
+            vec2<f32>(0.0),
+            (pos - translated.origin) / translated.size,
+            translated.size > vec2<f32>(0.0),
+        );
+        out.position = to_device_position_impl(pos);
+        out.tile_position = to_tile_position(frac, sprite.tile);
+        out.clip_distances = vec4<f32>(1.0);
+    } else {
+        out.position = to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
+        out.tile_position = to_tile_position(unit_vertex, sprite.tile);
+        out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
+    }
 
-    out.tile_position = to_tile_position(unit_vertex, sprite.tile);
-    out.color = hsla_to_rgba(sprite.color);
-    out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
+    let color = hsla_to_rgba(sprite.color);
+    let k = light_on_dark_contrast(gamma_params.grayscale_enhanced_contrast, color.rgb);
+    let b = color_brightness(color.rgb);
+    let adj = gamma_params.gamma_ratios.x * b + gamma_params.gamma_ratios.y;
+    let bias = gamma_params.gamma_ratios.z * b + gamma_params.gamma_ratios.w;
+    out.color = color;
+    out.text_params = vec3<f32>(k, adj, bias);
     return out;
 }
 
 @fragment
 fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
-    let sample = textureSample(t_sprite, s_sprite, input.tile_position).r;
-    let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, gamma_params.grayscale_enhanced_contrast, gamma_params.gamma_ratios);
-
-    // Alpha clip after using the derivatives.
     if (any(input.clip_distances < vec4<f32>(0.0))) {
         return vec4<f32>(0.0);
     }
 
-    return blend_color(input.color, alpha_corrected);
+    let sample = cf(textureSampleLevel(t_sprite, s_sprite, input.tile_position, 0.0).r);
+    let k = cf(input.text_params.x);
+    let contrasted = sample * (k + cf(1.0)) / (sample * k + cf(1.0));
+    let correction = cf(input.text_params.y) * contrasted + cf(input.text_params.z);
+    let alpha_corrected = contrasted + contrasted * (cf(1.0) - contrasted) * correction;
+
+    return blend_color_cf(vec4<cf>(input.color), alpha_corrected);
 }
 
 // --- polychrome sprites --- //
@@ -1372,7 +1588,6 @@ struct PolySpriteVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
     @location(1) @interpolate(flat) sprite_id: u32,
-    @location(3) clip_distances: vec4<f32>,
     @location(4) edge_distances: vec4<f32>,
     @location(5) @interpolate(flat) sprite_flags: u32,
     @location(6) @interpolate(flat) opacity: f32,
@@ -1382,41 +1597,42 @@ struct PolySpriteVarying {
 fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> PolySpriteVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
     let sprite = load_poly_sprite(instance_id);
+    let clipped = clip_bounds_to_mask(sprite.bounds, sprite.content_mask);
+    let pos = clipped.origin + unit_vertex * clipped.size;
+    let frac = select(
+        vec2<f32>(0.0),
+        (pos - sprite.bounds.origin) / sprite.bounds.size,
+        sprite.bounds.size > vec2<f32>(0.0),
+    );
 
     var out = PolySpriteVarying();
-    out.position = to_device_position(unit_vertex, sprite.bounds);
-    out.tile_position = to_tile_position(unit_vertex, sprite.tile);
+    out.position = to_device_position_impl(pos);
+    out.tile_position = to_tile_position(frac, sprite.tile);
     out.sprite_id = instance_id;
-    let position = unit_vertex * sprite.bounds.size;
-    out.edge_distances = vec4<f32>(position, sprite.bounds.size - position);
+    let local_pos = pos - sprite.bounds.origin;
+    out.edge_distances = vec4<f32>(local_pos, sprite.bounds.size - local_pos);
     let unrounded = sprite.corner_radii.top_left == 0.0 &&
         sprite.corner_radii.bottom_left == 0.0 &&
         sprite.corner_radii.top_right == 0.0 &&
         sprite.corner_radii.bottom_right == 0.0;
     // At pixel-aligned edges every covered sample already has full coverage.
-    // The usual clip and antialias calculations are redundant for this case.
+    // Vertex clipping already enforces content_mask, so even edge-clipped
+    // pixel-aligned sprites can use the plain fast path.
     let end = sprite.bounds.origin + sprite.bounds.size;
     let pixel_aligned = all(sprite.bounds.origin == floor(sprite.bounds.origin)) &&
         all(end == floor(end));
-    let unclipped = all(sprite.bounds.origin >= sprite.content_mask.origin) &&
-        all(end <= sprite.content_mask.origin + sprite.content_mask.size);
-    let plain = unrounded && pixel_aligned && unclipped && sprite.grayscale == 0u;
+    let plain = unrounded && pixel_aligned && sprite.grayscale == 0u;
     out.sprite_flags = select(0u, 1u, sprite.grayscale != 0u) |
         select(0u, 2u, unrounded) | select(0u, 4u, plain);
     out.opacity = sprite.opacity;
-    out.clip_distances = distance_from_clip_rect(unit_vertex, sprite.bounds, sprite.content_mask);
     return out;
 }
 
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
-    let sample = textureSample(t_sprite, s_sprite, input.tile_position);
+    let sample = textureSampleLevel(t_sprite, s_sprite, input.tile_position, 0.0);
     if ((input.sprite_flags & 4u) != 0u) {
-        return blend_color(sample, input.opacity);
-    }
-    // Alpha clip after using the derivatives.
-    if (any(input.clip_distances < vec4<f32>(0.0))) {
-        return vec4<f32>(0.0);
+        return blend_color_cf(vec4<cf>(sample), cf(input.opacity));
     }
 
     var distance: f32;
@@ -1428,12 +1644,12 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
         distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
     }
 
-    var color = sample;
+    var color = vec4<cf>(sample);
     if ((input.sprite_flags & 1u) != 0u) {
-        let grayscale = dot(color.rgb, GRAYSCALE_FACTORS);
-        color = vec4<f32>(vec3<f32>(grayscale), sample.a);
+        let grayscale = dot(color.rgb, vec3<cf>(GRAYSCALE_FACTORS));
+        color = vec4<cf>(vec3<cf>(grayscale), color.a);
     }
-    return blend_color(color, input.opacity * saturate(0.5 - distance));
+    return blend_color_cf(color, cf(input.opacity) * saturate(cf(0.5) - cf(distance)));
 }
 
 // --- surfaces --- //

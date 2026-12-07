@@ -205,9 +205,14 @@ impl Pipeline {
             }],
         });
         let texture = &resources.bind_group_layouts.texture;
+        let shader_source = if device.features().contains(wgpu::Features::SHADER_F16) {
+            include_str!("backdrop_f16.wgsl")
+        } else {
+            include_str!("backdrop.wgsl")
+        };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Home backdrop"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("backdrop.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
         });
         let build = |label: &str, entry_point: &str, layouts: &[Option<&wgpu::BindGroupLayout>]| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

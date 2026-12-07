@@ -440,6 +440,10 @@ impl WgpuContext {
             );
         }
 
+        if adapter.get_info().backend != wgpu::Backend::Gl {
+            required_features |= adapter.features() & wgpu::Features::SHADER_F16;
+        }
+
         #[cfg(target_os = "android")]
         if adapter.get_info().backend == wgpu::Backend::Vulkan {
             required_features |= adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
