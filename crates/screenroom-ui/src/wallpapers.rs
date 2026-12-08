@@ -2,6 +2,45 @@ use gpui::ImageFormat;
 use screenroom_core::color::AmbientPalette;
 
 pub const DEFAULT_WALLPAPER_ID: &str = "earth";
+pub const SETS: &[(&str, &str)] = &[
+    ("earth", "Earth"),
+    ("alpine", "Alpine"),
+    ("oceanic", "Oceanic"),
+    ("flow", "Flow"),
+    ("cosmos", "Cosmos"),
+    ("monolith", "Monolith"),
+];
+
+/// Old preferences contain individual image IDs. Keep them mapped to their set.
+pub fn set(id: &str) -> (&'static str, &'static str) {
+    SETS.iter()
+        .copied()
+        .find(|(key, name)| {
+            *key == id
+                || PRESETS
+                    .iter()
+                    .any(|image| image.id == id && image.set == *name)
+        })
+        .unwrap_or(SETS[0])
+}
+
+pub fn image_for_set(id: &str, rotation: u64) -> &'static WallpaperPreset {
+    let (_, name) = set(id);
+    let count = PRESETS.iter().filter(|image| image.set == name).count();
+    PRESETS
+        .iter()
+        .filter(|image| image.set == name)
+        .nth((rotation % count as u64) as usize)
+        .unwrap_or_else(default_preset)
+}
+
+pub fn current_rotation() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / 300
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct WallpaperPreset {
@@ -173,16 +212,9 @@ pub fn default_preset() -> &'static WallpaperPreset {
     &PRESETS[0]
 }
 
-pub fn preset(id: &str) -> &'static WallpaperPreset {
-    PRESETS
-        .iter()
-        .find(|preset| preset.id == id)
-        .unwrap_or_else(default_preset)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_WALLPAPER_ID, PRESETS, preset};
+    use super::{DEFAULT_WALLPAPER_ID, PRESETS, SETS, image_for_set, set};
     use std::collections::HashSet;
 
     #[test]
@@ -193,7 +225,21 @@ mod tests {
             assert!(!item.bytes.is_empty());
             assert!(ids.insert(item.id), "duplicate wallpaper id: {}", item.id);
         }
-        assert_eq!(preset(DEFAULT_WALLPAPER_ID).id, DEFAULT_WALLPAPER_ID);
-        assert_eq!(preset("unknown-id").id, DEFAULT_WALLPAPER_ID);
+        assert_eq!(set(DEFAULT_WALLPAPER_ID).0, DEFAULT_WALLPAPER_ID);
+        assert_eq!(set("unknown-id").0, DEFAULT_WALLPAPER_ID);
+    }
+
+    #[test]
+    fn sets_rotate_and_existing_image_preferences_migrate() {
+        for (id, name) in SETS {
+            let images: Vec<_> = PRESETS.iter().filter(|image| image.set == *name).collect();
+            assert!(!images.is_empty());
+            for (index, image) in images.iter().enumerate() {
+                assert_eq!(set(image.id).0, *id);
+                assert_eq!(image_for_set(id, index as u64).id, image.id);
+                assert_eq!(image_for_set(image.id, index as u64).id, image.id);
+            }
+            assert_eq!(image_for_set(id, images.len() as u64).id, images[0].id);
+        }
     }
 }

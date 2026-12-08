@@ -146,22 +146,34 @@ impl Control {
                 },
             ),
             Self::Wallpaper => {
-                let preset = crate::wallpapers::preset(&preferences.wallpaper);
+                let (_, name) = crate::wallpapers::set(&preferences.wallpaper);
                 (
                     "Wallpaper".into(),
                     Some("Choose Home backdrop preset".into()),
                     Trailing::Pill {
-                        label: preset.name,
+                        label: name,
                         active: true,
                     },
                 )
             }
             Self::WallpaperPreset(id) => {
-                let preset = crate::wallpapers::preset(id);
-                let active = crate::wallpapers::preset(&preferences.wallpaper).id == preset.id;
+                let (set_id, name) = crate::wallpapers::set(id);
+                let active = crate::wallpapers::set(&preferences.wallpaper).0 == set_id;
                 (
-                    preset.name.into(),
-                    Some(preset.set.into()),
+                    name.into(),
+                    Some(
+                        if set_id == "earth" || set_id == "cosmos" || set_id == "monolith" {
+                            "1 wallpaper".into()
+                        } else {
+                            format!(
+                                "{} wallpapers · changes every 5 minutes",
+                                crate::wallpapers::PRESETS
+                                    .iter()
+                                    .filter(|image| image.set == name)
+                                    .count()
+                            )
+                        },
+                    ),
                     Trailing::Pill {
                         label: if active { "Active" } else { "Select" },
                         active,
@@ -588,6 +600,7 @@ pub fn element(
     selected: &Control,
     preferences: &Preferences,
     scroll: &gpui::ScrollHandle,
+    previews: &BTreeMap<&'static str, gpui::ImageSource>,
     glow_rgb: [f32; 3],
     accent_rgb: [f32; 3],
     entrance: f32,
@@ -596,6 +609,72 @@ pub fn element(
 ) -> gpui::Stateful<gpui::Div> {
     let accent = AmbientPalette::to_rgb_u32(accent_rgb);
     let is_root = title == "Settings";
+
+    if title == "Wallpaper" {
+        let id = match selected {
+            Control::WallpaperPreset(id) => *id,
+            _ => crate::wallpapers::DEFAULT_WALLPAPER_ID,
+        };
+        let image = crate::wallpapers::image_for_set(id, crate::wallpapers::current_rotation());
+        return panel_surface(glow_rgb, preferences.glow, entrance)
+            .id("settings-panel")
+            .flex()
+            .flex_col()
+            .gap(rems(1.0))
+            .child(panel_heading(title))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap(rems(1.5))
+                    .child(
+                        div()
+                            .id("wallpaper-list")
+                            .w(gpui::relative(0.42))
+                            .flex_none()
+                            .overflow_y_scroll()
+                            .track_scroll(scroll)
+                            .flex()
+                            .flex_col()
+                            .gap(rems(0.6))
+                            .children(controls.iter().map(|control| {
+                                div().flex_none().child(setting(
+                                    control.clone(),
+                                    selected,
+                                    preferences,
+                                    accent_rgb,
+                                    cx,
+                                ))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .relative()
+                            .overflow_hidden()
+                            .rounded(rems(0.75))
+                            .child(
+                                gpui::img(previews[image.id].clone())
+                                    .size_full()
+                                    .object_fit(gpui::ObjectFit::Cover),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left_0()
+                                    .right_0()
+                                    .bg(rgba(0x080c14bb))
+                                    .px(rems(1.0))
+                                    .py(rems(0.7))
+                                    .text_size(rems(0.85))
+                                    .child(format!("{} · {}", image.set, image.name)),
+                            ),
+                    ),
+            );
+    }
 
     panel_surface(glow_rgb, preferences.glow, entrance)
         .id("settings-panel")
@@ -662,18 +741,11 @@ pub fn element(
                 )
         })
         .when(!is_root && !controls.is_empty(), |panel| {
-            panel.child(
-                div()
-                    .max_w(rems(42.0))
-                    .flex()
-                    .flex_col()
-                    .gap(rems(0.6))
-                    .children(
-                        controls.iter().map(|control| {
-                            setting(control.clone(), selected, preferences, accent_rgb, cx)
-                        }),
-                    ),
-            )
+            panel.children(controls.iter().map(|control| {
+                div().flex_none().max_w(rems(42.0)).child(
+                    setting(control.clone(), selected, preferences, accent_rgb, cx)
+                )
+            }))
         })
         .when(title == "Home rows", |panel| {
             panel.child(
@@ -729,9 +801,9 @@ impl crate::Home {
             Route::HomeButton => ("Home button", HOME_BUTTON.to_vec()),
             Route::Wallpaper => (
                 "Wallpaper",
-                crate::wallpapers::PRESETS
+                crate::wallpapers::SETS
                     .iter()
-                    .map(|preset| Control::WallpaperPreset(preset.id))
+                    .map(|(id, _)| Control::WallpaperPreset(id))
                     .collect(),
             ),
             Route::Credits => ("Credits", Vec::new()),
@@ -750,7 +822,7 @@ impl crate::Home {
         self.navigation.open(route);
         self.route_transition = Some(std::time::Instant::now());
         self.settings_select = if is_wallpaper {
-            Control::WallpaperPreset(crate::wallpapers::preset(&self.preferences.wallpaper).id)
+            Control::WallpaperPreset(crate::wallpapers::set(&self.preferences.wallpaper).0)
         } else {
             self.settings_controls()
                 .and_then(|(_, controls)| controls.into_iter().next())
@@ -760,7 +832,16 @@ impl crate::Home {
         if inspect_home {
             self.refresh_home_status(cx);
         }
-        self.settings_scroll.scroll_to_item(0);
+        let index = self
+            .settings_controls()
+            .and_then(|(_, controls)| {
+                controls
+                    .iter()
+                    .position(|control| *control == self.settings_select)
+            })
+            .unwrap_or(0);
+        self.settings_scroll
+            .scroll_to_item(if is_wallpaper { index } else { 0 });
         cx.notify();
     }
 
@@ -829,6 +910,15 @@ impl crate::Home {
             return;
         };
         if controls.is_empty() {
+            let mut offset = self.settings_scroll.offset();
+            match key {
+                "up" => offset.y = (offset.y + px(64.0)).min(px(0.0)),
+                "down" => {
+                    offset.y = (offset.y - px(64.0)).max(-self.settings_scroll.max_offset().y)
+                }
+                _ => {}
+            }
+            self.settings_scroll.set_offset(offset);
             if key == "escape" {
                 self.navigation.back();
                 self.route_transition = Some(std::time::Instant::now());
@@ -836,6 +926,7 @@ impl crate::Home {
                 self.settings_scroll.scroll_to_item(0);
                 cx.notify();
             }
+            cx.notify();
             return;
         }
         let index = controls
@@ -943,6 +1034,8 @@ impl crate::Home {
             let scroll_index = if self.navigation.route() == &Route::Settings {
                 let row = index.checked_sub(HOME_CONTROLS.len()).unwrap_or(index);
                 if row == 0 { 0 } else { row + 2 }
+            } else if self.navigation.route() == &Route::Wallpaper {
+                index
             } else {
                 index + 1
             };

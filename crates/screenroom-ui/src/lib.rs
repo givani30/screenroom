@@ -150,6 +150,8 @@ pub(crate) struct Home {
     ambient_shadow: ColorLerp,
     artwork: ImageSource,
     active_wallpaper: String,
+    wallpaper_previews: BTreeMap<&'static str, ImageSource>,
+    _wallpaper_timer: gpui::Task<()>,
     hero_backdrop: Entity<hero::HeroBackdrop>,
     hero_stage: Entity<hero_stage::HeroStage>,
     #[cfg(target_os = "linux")]
@@ -278,6 +280,22 @@ impl Home {
         let hero_backdrop =
             cx.new(|_| hero::HeroBackdrop::new(fallback_artwork.clone(), earth_palette));
         let hero_stage = cx.new(|_| hero_stage::HeroStage::new());
+        let wallpaper_timer = cx.spawn(async move |home, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(30))
+                    .await;
+                if home
+                    .update(cx, |home, cx| {
+                        home.sync_wallpaper(cx);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let mut home = Self {
             keyboard_focus: cx.focus_handle(),
             navigation: HomeNavigation::with_preferred_row(
@@ -294,6 +312,19 @@ impl Home {
             ambient_shadow: ColorLerp::new(earth_palette.shadow, MotionTokens::HERO_FADE),
             artwork: fallback_artwork,
             active_wallpaper: default_wallpaper.id.to_owned(),
+            wallpaper_previews: wallpapers::PRESETS
+                .iter()
+                .map(|image| {
+                    (
+                        image.id,
+                        ImageSource::Image(Arc::new(Image::from_bytes(
+                            image.format,
+                            image.bytes.to_vec(),
+                        ))),
+                    )
+                })
+                .collect(),
+            _wallpaper_timer: wallpaper_timer,
             hero_backdrop,
             hero_stage,
             #[cfg(target_os = "linux")]
@@ -676,7 +707,8 @@ impl Home {
     }
 
     pub(crate) fn sync_wallpaper(&mut self, cx: &mut Context<Self>) {
-        let preset = wallpapers::preset(&self.preferences.wallpaper);
+        let preset =
+            wallpapers::image_for_set(&self.preferences.wallpaper, wallpapers::current_rotation());
         if self.active_wallpaper == preset.id {
             return;
         }
@@ -1642,6 +1674,7 @@ impl Render for Home {
                 &self.settings_select,
                 &self.preferences,
                 &self.settings_scroll,
+                &self.wallpaper_previews,
                 live_glow,
                 live_accent,
                 route_entrance,
