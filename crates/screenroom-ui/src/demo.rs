@@ -13,6 +13,7 @@ use std::{
 use gpui::{Image, ImageFormat, ImageSource};
 use screenroom_core::{
     color::{AmbientPalette, extract_ambient_bgra},
+    library::{LibraryState, MediaKey, WatchlistItem},
     rows::{
         ChannelKey, RowSource, TmdbMediaType, TmdbPreset, TmdbRowSpec, TmdbSortOrder,
         tmdb_genres_for_media_type,
@@ -65,6 +66,28 @@ fn listing(
         episode_title: episode_title.map(str::to_owned),
         content_rating: None,
     }
+}
+
+fn demo_library_state(smarttube_snapshot: &Listing) -> LibraryState {
+    let mut library = LibraryState::default();
+    library.add_to_watchlist(WatchlistItem::Tmdb {
+        kind: CatalogKind::Movie,
+        tmdb_id: 693134,
+        title: "Dune: Part Two".into(),
+        year: Some(2024),
+        backdrop_path: Some("/dune-part-two-demo.jpg".into()),
+        card_backdrop_path: Some("/dune-part-two-demo.jpg".into()),
+        poster_path: None,
+        overview: Some("A cached demo entry for offline Watchlist testing.".into()),
+        saved_at: 1_733_600_000,
+    });
+    library.add_to_watchlist(WatchlistItem::from_listing(
+        smarttube_snapshot,
+        1_733_600_001,
+        None,
+    ));
+    library.hide_media(MediaKey::tmdb(CatalogKind::Movie, 335984));
+    library
 }
 
 /// Builds a lightweight 160x90 scenic gradient BMP and extracts its real
@@ -522,6 +545,15 @@ pub fn install(home: &mut Home) {
         .into_iter()
         .map(|item| (item.id.clone(), item))
         .collect();
+
+    if let Some(video) = home.listings.get_mut("tv:smarttube:preview:1") {
+        video.intent = Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".into());
+        video.artwork = Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".into());
+        video.hero_artwork = vec!["https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg".into()];
+    }
+    if let Some(video) = home.listings.get("tv:smarttube:preview:1") {
+        home.preferences.library = demo_library_state(video);
+    }
 
     let movies_data = [
         (
@@ -988,5 +1020,56 @@ pub fn sync_demo_tmdb_rows(home: &mut Home) {
     for (row_id, spec) in specs {
         home.catalog
             .set_demo_row(row_id, entries_for_tmdb_spec(&spec));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{demo_library_state, listing};
+    use screenroom_core::{
+        library::{MediaKey, WatchlistItem},
+        rows::ChannelKey,
+        tv_listings::{CatalogKind, Listing, ListingSource},
+    };
+
+    #[test]
+    fn linux_library_fixture_covers_tmdb_smarttube_and_hidden_media() {
+        let channel = listing(
+            "tv:smarttube:fixture",
+            ListingSource::Channel(ChannelKey::by_display_name(
+                "org.smarttube.stable",
+                "Recommended",
+            )),
+            "org.smarttube.stable",
+            "SmartTube",
+            "Fixture video",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("Saved channel snapshot"),
+        );
+        let channel = Listing {
+            intent: Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".into()),
+            artwork: Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".into()),
+            ..channel
+        };
+        let library = demo_library_state(&channel);
+        assert_eq!(library.watchlist.len(), 2);
+        assert!(matches!(
+            library.watchlist[0],
+            WatchlistItem::Channel { .. }
+        ));
+        assert!(matches!(
+            library.watchlist[1],
+            WatchlistItem::Tmdb {
+                tmdb_id: 693134,
+                ..
+            }
+        ));
+        assert!(library.is_in_watchlist(&MediaKey::youtube("dQw4w9WgXcQ").unwrap()));
+        assert!(library.is_media_hidden(&MediaKey::tmdb(CatalogKind::Movie, 335984)));
     }
 }

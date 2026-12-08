@@ -10,7 +10,8 @@ use gpui_mobile::android::jni::{activity, with_env};
 use jni::{jni_sig, jni_str, objects::JValue};
 use screenroom_core::launcher::TvApp;
 use screenroom_core::rows::{
-    DEFAULT_INITIAL_ROW, RowDefinition, default_rows, ensure_favorites_row, migrate_legacy_rows,
+    DEFAULT_INITIAL_ROW, ROWS_SCHEMA_VERSION, RowDefinition, default_rows, ensure_favorites_row,
+    ensure_watchlist_row_above_continue_watching, migrate_legacy_rows,
 };
 use screenroom_core::tv_listings::{Listing, ListingsSnapshot, ParsedListings};
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 pub enum HostEvent {
     Home,
     AllApps,
+    Search,
     PackagesChanged,
     ListingsChanged,
 }
@@ -45,6 +47,14 @@ extern "system" fn Java_local_screenroom_HomeActivity_nativeAllAppsRequested(
     _activity: *mut std::ffi::c_void,
 ) {
     let _ = HOST_EVENTS.0.try_send(HostEvent::AllApps);
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_local_screenroom_HomeActivity_nativeSearchRequested(
+    _env: *mut std::ffi::c_void,
+    _activity: *mut std::ffi::c_void,
+) {
+    let _ = HOST_EVENTS.0.try_send(HostEvent::Search);
 }
 
 #[unsafe(no_mangle)]
@@ -85,6 +95,8 @@ struct StoredPreferences {
     hidden_rows: BTreeSet<String>,
     #[serde(default, skip_serializing)]
     discovery_row_order: Vec<String>,
+    #[serde(default)]
+    rows_schema_version: u32,
     hidden_listings: BTreeMap<String, i64>,
 }
 
@@ -99,6 +111,7 @@ impl Default for StoredPreferences {
             preferred_initial_row: Some(DEFAULT_INITIAL_ROW.to_owned()),
             hidden_rows: BTreeSet::new(),
             discovery_row_order: Vec::new(),
+            rows_schema_version: 0,
             hidden_listings: BTreeMap::new(),
         }
     }
@@ -113,7 +126,11 @@ impl StoredPreferences {
                 default_rows()
             }
         } else {
-            self.rows
+            let mut rows = self.rows;
+            if self.rows_schema_version < ROWS_SCHEMA_VERSION {
+                ensure_watchlist_row_above_continue_watching(&mut rows);
+            }
+            rows
         };
         ensure_favorites_row(&mut rows);
         let preferred_initial_row = match self.preferred_initial_row {
@@ -128,6 +145,7 @@ impl StoredPreferences {
             rows,
             preferred_initial_row,
             hidden_listings: self.hidden_listings,
+            library: screenroom_core::library::LibraryState::default(),
         }
     }
 
@@ -141,6 +159,7 @@ impl StoredPreferences {
             preferred_initial_row: prefs.preferred_initial_row.clone(),
             hidden_rows: BTreeSet::new(),
             discovery_row_order: Vec::new(),
+            rows_schema_version: ROWS_SCHEMA_VERSION,
             hidden_listings: prefs.hidden_listings.clone(),
         }
     }
@@ -196,7 +215,9 @@ pub fn launcher_snapshot() -> Result<Snapshot, String> {
         });
     }
     apps.sort_by_cached_key(|app| (app.label.to_lowercase(), app.id.clone()));
-    let settings = snapshot.settings.into_preferences();
+    let mut settings = snapshot.settings.into_preferences();
+    settings.library =
+        serde_json::from_str(&read_string(jni_str!("librarySnapshot"))?).unwrap_or_default();
     Ok(Snapshot {
         apps,
         artwork,
@@ -414,6 +435,10 @@ pub fn save_settings(settings: &crate::settings::Preferences) {
     match serde_json::to_string(&StoredPreferences::from_preferences(settings)) {
         Ok(payload) => send_string(jni_str!("saveLauncherSettings"), &payload),
         Err(error) => log::error!("Could not encode launcher settings: {error}"),
+    }
+    match serde_json::to_string(&settings.library) {
+        Ok(payload) => send_string(jni_str!("saveLibrarySnapshot"), &payload),
+        Err(error) => log::error!("Could not encode Watchlist data: {error}"),
     }
 }
 

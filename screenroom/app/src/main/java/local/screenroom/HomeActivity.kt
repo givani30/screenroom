@@ -16,6 +16,7 @@ class HomeActivity : GpuiInputActivity() {
     private val rustHost by lazy { RustHost(this) }
     private external fun nativeHomeRequested()
     private external fun nativeAllAppsRequested()
+    private external fun nativeSearchRequested()
     private external fun nativePackagesChanged()
     private external fun nativeListingsChanged()
     private var pendingAllApps = false
@@ -47,6 +48,14 @@ class HomeActivity : GpuiInputActivity() {
         if (isAllAppsIntent(intent)) nativeAllAppsRequested() else nativeHomeRequested()
     }
 
+    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent): Boolean {
+        if (keyCode == android.view.KeyEvent.KEYCODE_SEARCH && event.repeatCount == 0) {
+            nativeSearchRequested()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     fun consumePendingAllApps(): Boolean {
         val pending = pendingAllApps
         pendingAllApps = false
@@ -66,6 +75,10 @@ class HomeActivity : GpuiInputActivity() {
         findViewById<android.view.ViewGroup>(android.R.id.content)?.getChildAt(0)
 
     fun requestedGraphicsBackend(): String = rustHost.requestedGraphicsBackend()
+
+    fun librarySnapshot(): String = rustHost.librarySnapshot()
+
+    fun saveLibrarySnapshot(payload: String) = rustHost.saveLibrarySnapshot(payload)
 
     fun launcherSnapshot(): String = rustHost.launcherSnapshot()
 

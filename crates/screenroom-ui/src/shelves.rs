@@ -363,6 +363,7 @@ impl Home {
                 let provider = meta.and_then(|m| m.subtitle.clone());
                 let is_favorites = meta.is_some_and(|m| m.kind == ShelfRowKind::Favorites);
                 let is_watch_next = meta.is_some_and(|m| m.kind == ShelfRowKind::WatchNext);
+                let is_watchlist = meta.is_some_and(|m| m.kind == ShelfRowKind::Watchlist);
                 let empty_message = meta.and_then(|m| m.empty_message.clone());
                 let row_focus = match &focus {
                     Focus::Shelf { row, item } if row == &shelf.id => Some(item.as_deref()),
@@ -513,6 +514,14 @@ impl Home {
                                             .get(item)
                                             .map(|listing| listing.title.as_str())
                                     })
+                                    .or_else(|| {
+                                        crate::find_watchlist_item(
+                                            &self.preferences,
+                                            &self.launcher,
+                                            item,
+                                        )
+                                        .map(screenroom_core::library::WatchlistItem::title)
+                                    })
                                     .unwrap_or(item);
                                 let label = self
                                     .catalog
@@ -525,12 +534,36 @@ impl Home {
                                 let icon =
                                     tiles.get(item).cloned().map(ImageSource::Render).or(icon);
                                 #[cfg(target_os = "linux")]
-                                let icon = self.demo_tiles.get(item).cloned().or(icon);
+                                let icon = crate::find_demo_tile(
+                                    &self.demo_tiles,
+                                    &self.listings,
+                                    &self.preferences,
+                                    &self.launcher,
+                                    item,
+                                )
+                                .or(icon);
                                 let listing_item = self.listings.get(item);
                                 let progress = listing_item.and_then(|listing| listing.progress);
-                                let source_badge = is_watch_next
-                                    .then(|| listing_item.map(|listing| listing.publisher.as_str()))
-                                    .flatten();
+                                let source_badge = if is_watch_next {
+                                    listing_item.map(|listing| listing.publisher.as_str())
+                                } else if is_watchlist {
+                                    crate::find_watchlist_item(
+                                        &self.preferences,
+                                        &self.launcher,
+                                        item,
+                                    )
+                                    .and_then(|wl| match wl {
+                                        screenroom_core::library::WatchlistItem::Channel {
+                                            publisher,
+                                            ..
+                                        } => Some(publisher.as_str()),
+                                        screenroom_core::library::WatchlistItem::Tmdb {
+                                            ..
+                                        } => None,
+                                    })
+                                } else {
+                                    None
+                                };
                                 let kind = if is_favorites {
                                     if app_artwork.is_some_and(|artwork| artwork.banner) {
                                         CardKind::AppBanner

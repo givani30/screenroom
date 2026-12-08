@@ -16,6 +16,7 @@ impl Shelf {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Focus {
+    ToolbarSearch,
     Toolbar,
     ToolbarSettings,
     Shelf { row: String, item: Option<String> },
@@ -33,6 +34,7 @@ pub enum Direction {
 pub enum Route {
     #[default]
     Home,
+    Search,
     AppDrawer,
     AppActions(String),
     MoveFavorite(String),
@@ -188,14 +190,19 @@ impl HomeNavigation {
     pub fn move_focus(&mut self, direction: Direction) {
         self.remember_focus();
         let next = match &self.focus {
-            Focus::Toolbar | Focus::ToolbarSettings if direction == Direction::Down => self
-                .shelves
-                .iter()
-                .find(|row| row.focusable())
-                .map(|row| self.target(row)),
+            Focus::ToolbarSearch | Focus::Toolbar | Focus::ToolbarSettings
+                if direction == Direction::Down =>
+            {
+                self.shelves
+                    .iter()
+                    .find(|row| row.focusable())
+                    .map(|row| self.target(row))
+            }
+            Focus::ToolbarSearch if direction == Direction::Right => Some(Focus::Toolbar),
+            Focus::Toolbar if direction == Direction::Left => Some(Focus::ToolbarSearch),
             Focus::Toolbar if direction == Direction::Right => Some(Focus::ToolbarSettings),
             Focus::ToolbarSettings if direction == Direction::Left => Some(Focus::Toolbar),
-            Focus::Toolbar | Focus::ToolbarSettings => None,
+            Focus::ToolbarSearch | Focus::Toolbar | Focus::ToolbarSettings => None,
             Focus::Shelf { row, item } => {
                 let Some(index) = self.shelves.iter().position(|shelf| shelf.id == *row) else {
                     return;
@@ -231,7 +238,10 @@ impl HomeNavigation {
         };
         if let Some(next) = next {
             self.focus = next;
-            if matches!(self.focus, Focus::Toolbar | Focus::ToolbarSettings) {
+            if matches!(
+                self.focus,
+                Focus::ToolbarSearch | Focus::Toolbar | Focus::ToolbarSettings
+            ) {
                 self.last_toolbar = self.focus.clone();
             }
             self.remember_focus();
@@ -300,7 +310,10 @@ impl HomeNavigation {
         };
         if let Some(next) = next {
             self.focus = next;
-            if matches!(self.focus, Focus::Toolbar | Focus::ToolbarSettings) {
+            if matches!(
+                self.focus,
+                Focus::ToolbarSearch | Focus::Toolbar | Focus::ToolbarSettings
+            ) {
                 self.last_toolbar = self.focus.clone();
             }
             self.remember_focus();
@@ -408,6 +421,16 @@ mod tests {
     }
 
     #[test]
+    fn search_route_back_restores_the_home_focus_origin() {
+        let mut home = HomeNavigation::new(vec![shelf("favorites", &["a"])]);
+        let origin = home.focus().clone();
+        home.open(Route::Search);
+        assert_eq!(home.route(), &Route::Search);
+        assert!(home.back());
+        assert_eq!(home.focus(), &origin);
+    }
+
+    #[test]
     fn repeats_clamp_and_refresh_preserves_row_memory_and_stable_ids() {
         let mut home = HomeNavigation::new(vec![
             shelf("favorites", &["a", "b"]),
@@ -460,7 +483,7 @@ mod tests {
 
     fn assert_valid(navigation: &HomeNavigation) {
         match navigation.focus() {
-            Focus::Toolbar | Focus::ToolbarSettings => {}
+            Focus::ToolbarSearch | Focus::Toolbar | Focus::ToolbarSettings => {}
             Focus::Shelf { row, item } => {
                 let shelf = navigation
                     .shelves
@@ -665,5 +688,27 @@ mod tests {
         ]);
         home.home();
         assert_eq!(home.focus(), &target("watch-next", Some("wn1")));
+    }
+
+    #[test]
+    fn toolbar_search_navigates_and_remembers_last_toolbar_pill() {
+        let mut home = HomeNavigation::new(vec![shelf("favorites", &["a"])]);
+        home.move_focus(Direction::Up);
+        assert_eq!(home.focus(), &Focus::Toolbar);
+
+        home.move_focus(Direction::Left);
+        assert_eq!(home.focus(), &Focus::ToolbarSearch);
+        home.move_focus(Direction::Left);
+        assert_eq!(home.focus(), &Focus::ToolbarSearch);
+
+        home.move_focus(Direction::Down);
+        assert_eq!(home.focus(), &target("favorites", Some("a")));
+        home.move_focus(Direction::Up);
+        assert_eq!(home.focus(), &Focus::ToolbarSearch);
+
+        home.move_focus(Direction::Right);
+        assert_eq!(home.focus(), &Focus::Toolbar);
+        home.move_focus(Direction::Right);
+        assert_eq!(home.focus(), &Focus::ToolbarSettings);
     }
 }

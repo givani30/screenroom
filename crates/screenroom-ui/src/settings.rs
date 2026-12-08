@@ -6,7 +6,9 @@ use gpui::{
 };
 use screenroom_core::{
     color::AmbientPalette,
+    library::{LibraryState, MediaKey, WatchlistItem},
     rows::{DEFAULT_INITIAL_ROW, RowDefinition, default_rows, reorder_row},
+    tv_listings::{CatalogKind, Listing},
 };
 
 #[derive(Clone, Debug)]
@@ -18,6 +20,7 @@ pub struct Preferences {
     pub rows: Vec<RowDefinition>,
     pub preferred_initial_row: Option<String>,
     pub hidden_listings: BTreeMap<String, i64>,
+    pub library: LibraryState,
 }
 
 impl Default for Preferences {
@@ -30,6 +33,7 @@ impl Default for Preferences {
             rows: default_rows(),
             preferred_initial_row: Some(DEFAULT_INITIAL_ROW.to_owned()),
             hidden_listings: BTreeMap::new(),
+            library: LibraryState::default(),
         }
     }
 }
@@ -52,6 +56,61 @@ impl Preferences {
     pub fn restore_hidden_listings(&mut self) {
         self.hidden_listings.clear();
     }
+
+    pub fn add_to_watchlist(&mut self, item: WatchlistItem) -> bool {
+        self.library.add_to_watchlist(item)
+    }
+
+    pub fn remove_from_watchlist(&mut self, key: &MediaKey) -> bool {
+        self.library.remove_from_watchlist(key)
+    }
+
+    pub fn is_in_watchlist(&self, key: &MediaKey) -> bool {
+        self.library.is_in_watchlist(key)
+    }
+
+    pub fn is_listing_in_watchlist(
+        &self,
+        listing: &Listing,
+        matched_tmdb: Option<(CatalogKind, u64)>,
+    ) -> bool {
+        self.library.is_listing_in_watchlist(listing, matched_tmdb)
+    }
+
+    pub fn hide_media(&mut self, key: MediaKey) -> bool {
+        self.library.hide_media(key)
+    }
+
+    pub fn unhide_media(&mut self, key: &MediaKey) -> bool {
+        self.library.unhide_media(key)
+    }
+
+    pub fn is_media_hidden(&self, key: &MediaKey) -> bool {
+        self.library.is_media_hidden(key)
+    }
+
+    pub fn is_listing_media_hidden(
+        &self,
+        listing: &Listing,
+        matched_tmdb: Option<(CatalogKind, u64)>,
+    ) -> bool {
+        self.library.is_listing_media_hidden(listing, matched_tmdb)
+    }
+
+    pub fn restore_hidden_media(&mut self) -> usize {
+        self.library.restore_hidden_media()
+    }
+
+    pub fn hidden_media_count(&self) -> usize {
+        self.library.hidden_media_count()
+    }
+
+    pub fn visible_watchlist<'a>(
+        &'a self,
+        is_package_installed: impl Fn(&str) -> bool + 'a,
+    ) -> impl Iterator<Item = &'a WatchlistItem> {
+        self.library.visible_watchlist(is_package_installed)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -69,6 +128,8 @@ pub enum Control {
     WallpaperPreset(&'static str),
     Listings,
     Refresh,
+    RestoreHiddenMedia,
+    RestoreHiddenListings,
     ChooseHome,
     Overlay,
     Accessibility,
@@ -76,7 +137,10 @@ pub enum Control {
 
 enum Trailing {
     Chevron,
-    Pill { label: &'static str, active: bool },
+    Pill {
+        label: std::borrow::Cow<'static, str>,
+        active: bool,
+    },
 }
 
 impl Control {
@@ -112,9 +176,9 @@ impl Control {
                 Some("Displayed in the top-right bar".into()),
                 Trailing::Pill {
                     label: if preferences.clock24 {
-                        "24-hour"
+                        "24-hour".into()
                     } else {
-                        "12-hour"
+                        "12-hour".into()
                     },
                     active: preferences.clock24,
                 },
@@ -124,9 +188,9 @@ impl Control {
                 Some("Adjust density across Home and shelves".into()),
                 Trailing::Pill {
                     label: if preferences.compact_ui {
-                        "Compact"
+                        "Compact".into()
                     } else {
-                        "Standard"
+                        "Standard".into()
                     },
                     active: preferences.compact_ui,
                 },
@@ -135,7 +199,11 @@ impl Control {
                 "Ambient glow".into(),
                 Some("Artwork-adaptive lighting behind shelves".into()),
                 Trailing::Pill {
-                    label: if preferences.glow { "On" } else { "Off" },
+                    label: if preferences.glow {
+                        "On".into()
+                    } else {
+                        "Off".into()
+                    },
                     active: preferences.glow,
                 },
             ),
@@ -145,7 +213,7 @@ impl Control {
                     "Wallpaper".into(),
                     Some("Choose Home backdrop preset".into()),
                     Trailing::Pill {
-                        label: name,
+                        label: name.into(),
                         active: true,
                     },
                 )
@@ -169,7 +237,11 @@ impl Control {
                         },
                     ),
                     Trailing::Pill {
-                        label: if active { "Active" } else { "Select" },
+                        label: if active {
+                            "Active".into()
+                        } else {
+                            "Select".into()
+                        },
                         active,
                     },
                 )
@@ -189,6 +261,36 @@ impl Control {
                 Some("Reload TV listings and TMDB shelves".into()),
                 Trailing::Chevron,
             ),
+            Self::RestoreHiddenMedia => {
+                let count = preferences.hidden_media_count();
+                (
+                    "Restore hidden recommendations".into(),
+                    Some("Show hidden TMDB and channel items again".into()),
+                    Trailing::Pill {
+                        label: if count > 0 {
+                            format!("{count} hidden").into()
+                        } else {
+                            "None".into()
+                        },
+                        active: count > 0,
+                    },
+                )
+            }
+            Self::RestoreHiddenListings => {
+                let count = preferences.hidden_listings.len();
+                (
+                    "Restore Continue Watching".into(),
+                    Some("Show dismissed Continue Watching items again".into()),
+                    Trailing::Pill {
+                        label: if count > 0 {
+                            format!("{count} hidden").into()
+                        } else {
+                            "None".into()
+                        },
+                        active: count > 0,
+                    },
+                )
+            }
             Self::ChooseHome => (
                 "Choose Android Home".into(),
                 Some("Select the system default launcher".into()),
@@ -231,7 +333,12 @@ const SYSTEM_CONTROLS: &[Control] = &[
     Control::Android,
 ];
 
-pub const SOURCES: &[Control] = &[Control::Listings, Control::Refresh];
+pub const SOURCES: &[Control] = &[
+    Control::Listings,
+    Control::Refresh,
+    Control::RestoreHiddenMedia,
+    Control::RestoreHiddenListings,
+];
 pub const HOME_BUTTON: &[Control] = &[
     Control::ChooseHome,
     Control::Overlay,
@@ -900,6 +1007,17 @@ impl crate::Home {
                     self.preferences.glow = !self.preferences.glow;
                     self.apply_settings(window, cx);
                 }
+                Control::RestoreHiddenMedia => {
+                    if self.preferences.restore_hidden_media() > 0 {
+                        self.apply_settings(window, cx);
+                    }
+                }
+                Control::RestoreHiddenListings => {
+                    if !self.preferences.hidden_listings.is_empty() {
+                        self.preferences.restore_hidden_listings();
+                        self.apply_settings(window, cx);
+                    }
+                }
                 #[cfg(target_os = "android")]
                 Control::Android => crate::android::open_settings(),
                 #[cfg(target_os = "android")]
@@ -983,5 +1101,39 @@ mod tests {
         prefs.restore_hidden_listings();
         assert!(!prefs.is_listing_hidden("watch-next:1", Some(1_000)));
         assert!(!prefs.is_listing_hidden("stremio:2", None));
+    }
+
+    #[test]
+    fn preferences_watchlist_and_hidden_media_helpers_delegate() {
+        use screenroom_core::library::{MediaKey, WatchlistItem};
+        use screenroom_core::tv_listings::CatalogKind;
+
+        let mut prefs = Preferences::default();
+        let key = MediaKey::tmdb(CatalogKind::Movie, 693134);
+        assert!(prefs.add_to_watchlist(WatchlistItem::Tmdb {
+            kind: CatalogKind::Movie,
+            tmdb_id: 693134,
+            title: "Dune: Part Two".into(),
+            year: Some(2024),
+            backdrop_path: None,
+            card_backdrop_path: None,
+            poster_path: None,
+            overview: None,
+            saved_at: 1,
+        }));
+        assert!(prefs.is_in_watchlist(&key));
+        assert_eq!(prefs.visible_watchlist(|_| true).count(), 1);
+
+        assert!(prefs.hide_media(key.clone()));
+        assert!(!prefs.is_in_watchlist(&key));
+        assert!(prefs.is_media_hidden(&key));
+        assert_eq!(prefs.hidden_media_count(), 1);
+
+        assert!(prefs.unhide_media(&key));
+        assert!(!prefs.is_media_hidden(&key));
+
+        prefs.hide_media(key.clone());
+        assert_eq!(prefs.restore_hidden_media(), 1);
+        assert_eq!(prefs.hidden_media_count(), 0);
     }
 }

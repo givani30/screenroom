@@ -1,6 +1,7 @@
 pub mod color;
 pub mod details;
 pub mod launcher;
+pub mod library;
 pub mod motion;
 pub mod navigation;
 pub mod providers;

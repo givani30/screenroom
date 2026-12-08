@@ -10,6 +10,9 @@ import android.graphics.Canvas
 import android.graphics.drawable.Drawable
 import android.util.Base64
 import android.util.LruCache
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 import org.json.JSONArray
@@ -30,6 +33,35 @@ class RustHost(private val activity: Activity) {
     }
 
     fun requestedGraphicsBackend(): String = BuildConfig.GRAPHICS_BACKEND
+
+    private val libraryFile by lazy { java.io.File(activity.filesDir, "screenroom-library-v1.json") }
+
+    fun librarySnapshot(): String = runCatching { libraryFile.readText() }.getOrDefault("{}")
+
+    fun saveLibrarySnapshot(payload: String) {
+        runCatching {
+            val temp = java.io.File(activity.filesDir, "screenroom-library-v1.json.tmp")
+            FileOutputStream(temp).use { stream ->
+                stream.write(payload.toByteArray(Charsets.UTF_8))
+                stream.fd.sync()
+            }
+            try {
+                Files.move(
+                    temp.toPath(),
+                    libraryFile.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                if (!temp.renameTo(libraryFile)) {
+                    temp.delete()
+                    error("Could not replace the library snapshot")
+                }
+            }
+        }.onFailure { error ->
+            android.util.Log.e("Screenroom", "Could not save library snapshot", error)
+        }
+    }
 
     fun launcherSnapshot(): String {
         val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER)

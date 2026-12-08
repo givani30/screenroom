@@ -11,9 +11,9 @@ use screenroom_core::{
     providers::publisher_label,
     rows::{
         RowDefinition, RowSource, SystemRow, TMDB_WATCH_PROVIDERS, TmdbMediaType, TmdbPreset,
-        TmdbRowSpec, TmdbSortOrder, find_channel_row, has_system_row, next_row_id, remove_row,
-        rename_row, reset_rows_to_default, tmdb_genres_for_media_type,
-        tmdb_sort_orders_for_media_type, tmdb_supports_region,
+        TmdbRowSpec, TmdbSortOrder, ensure_watchlist_row_above_continue_watching, find_channel_row,
+        has_system_row, next_row_id, remove_row, rename_row, reset_rows_to_default,
+        tmdb_genres_for_media_type, tmdb_sort_orders_for_media_type, tmdb_supports_region,
     },
     tv_listings::{DiscoveredChannel, ProviderChannelGroup, group_discovered_channels},
 };
@@ -23,6 +23,7 @@ use crate::{Home, modals::modal_button, settings, shelves::focus_ring};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HomeRowsFocus {
     ActiveRow(String),
+    AddWatchlist,
     AddWatchNext,
     AddFavorites,
     AddTmdb,
@@ -230,6 +231,10 @@ impl Home {
         }
         // ADD ROWS heading + BUILT-IN subheading
         idx += 2;
+        if !has_system_row(&self.preferences.rows, SystemRow::Watchlist) {
+            targets.push((HomeRowsFocus::AddWatchlist, idx));
+            idx += 1;
+        }
         if !has_system_row(&self.preferences.rows, SystemRow::WatchNext) {
             targets.push((HomeRowsFocus::AddWatchNext, idx));
             idx += 1;
@@ -555,6 +560,30 @@ impl Home {
             }
             "enter" => match self.home_rows.focus.clone() {
                 HomeRowsFocus::ActiveRow(row_id) => self.open_row_actions(row_id, cx),
+                HomeRowsFocus::AddWatchlist => {
+                    if let Some(existing) = self
+                        .preferences
+                        .rows
+                        .iter()
+                        .find(|r| matches!(r.source, RowSource::System(SystemRow::Watchlist)))
+                        .map(|r| r.id.clone())
+                    {
+                        self.open_row_actions(existing, cx);
+                    } else {
+                        ensure_watchlist_row_above_continue_watching(&mut self.preferences.rows);
+                        if let Some(inserted) = self
+                            .preferences
+                            .rows
+                            .iter()
+                            .find(|r| matches!(r.source, RowSource::System(SystemRow::Watchlist)))
+                            .map(|r| r.id.clone())
+                        {
+                            self.home_rows.focus = HomeRowsFocus::ActiveRow(inserted);
+                        }
+                        self.apply_settings(window, cx);
+                        self.sync_home_rows_scroll(&self.provider_groups());
+                    }
+                }
                 HomeRowsFocus::AddWatchNext => {
                     if let Some(existing) = self
                         .preferences
@@ -586,6 +615,19 @@ impl Home {
                         .map(|r| r.id.clone())
                     {
                         self.open_row_actions(existing, cx);
+                    } else {
+                        self.preferences.rows.insert(
+                            0,
+                            RowDefinition {
+                                id: "favorites".into(),
+                                title: "Favorites".into(),
+                                enabled: true,
+                                source: RowSource::System(SystemRow::Favorites),
+                            },
+                        );
+                        self.home_rows.focus = HomeRowsFocus::ActiveRow("favorites".into());
+                        self.apply_settings(window, cx);
+                        self.sync_home_rows_scroll(&self.provider_groups());
                     }
                 }
                 HomeRowsFocus::AddTmdb => self.open_tmdb_editor(None, cx),
@@ -1097,6 +1139,7 @@ impl Home {
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let groups = self.provider_groups();
+        let watchlist_added = has_system_row(&self.preferences.rows, SystemRow::Watchlist);
         let watch_next_added = has_system_row(&self.preferences.rows, SystemRow::WatchNext);
         let favorites_added = has_system_row(&self.preferences.rows, SystemRow::Favorites);
         let hidden_count = self.preferences.hidden_listings.len();
@@ -1174,6 +1217,29 @@ impl Home {
         let panel = panel
             .child(section_heading("ADD ROWS"))
             .child(subsection_heading("BUILT-IN"))
+            .when(!watchlist_added, |panel| {
+                panel.child(div().flex_none().max_w(rems(46.0)).child(modal_button(
+                    "add-row:watchlist",
+                    self.home_rows.focus == HomeRowsFocus::AddWatchlist,
+                    editor_row_card(
+                        "Watchlist",
+                        Some("Saved movies, shows & channel videos"),
+                        None,
+                        None,
+                        &[],
+                        "+ Add",
+                        false,
+                        false,
+                        self.home_rows.focus == HomeRowsFocus::AddWatchlist,
+                        accent,
+                    ),
+                    cx,
+                    |home, window, cx| {
+                        home.home_rows.focus = HomeRowsFocus::AddWatchlist;
+                        home.home_rows_main_key("enter", window, cx);
+                    },
+                )))
+            })
             .when(!watch_next_added, |panel| {
                 panel.child(div().flex_none().max_w(rems(46.0)).child(modal_button(
                     "add-row:watch-next",
@@ -2068,6 +2134,7 @@ fn row_attribution(row: &RowDefinition) -> String {
     match &row.source {
         RowSource::System(SystemRow::Favorites) => "Built-in · Pinned Home apps".into(),
         RowSource::System(SystemRow::WatchNext) => "Built-in · Android Watch Next".into(),
+        RowSource::System(SystemRow::Watchlist) => "Built-in · Saved movies, shows & videos".into(),
         RowSource::AppChannel(key) => format!(
             "{} · {}",
             publisher_label(&key.package_name),

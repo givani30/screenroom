@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_INITIAL_ROW: &str = "favorites";
+pub const ROWS_SCHEMA_VERSION: u32 = 2;
 
 /// Stable identifier for an Android TV preview channel.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -567,6 +568,7 @@ pub fn tmdb_supports_region(preset: TmdbPreset, media_type: TmdbMediaType) -> bo
 pub enum SystemRow {
     Favorites,
     WatchNext,
+    Watchlist,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -586,9 +588,20 @@ pub struct RowDefinition {
     pub source: RowSource,
 }
 
+/// Default Watchlist row definition.
+pub fn default_watchlist_row() -> RowDefinition {
+    RowDefinition {
+        id: "watchlist".into(),
+        title: "Watchlist".into(),
+        enabled: true,
+        source: RowSource::System(SystemRow::Watchlist),
+    }
+}
+
 /// Default Home row layout matching the classic Screenroom experience.
 pub fn default_rows() -> Vec<RowDefinition> {
     vec![
+        default_watchlist_row(),
         RowDefinition {
             id: "stremio".into(),
             title: "Continue Watching".into(),
@@ -643,6 +656,7 @@ pub fn migrate_legacy_rows(
 ) -> Vec<RowDefinition> {
     let watch_enabled = !hidden_rows.contains("Continue Watching");
     let mut rows = vec![
+        default_watchlist_row(),
         RowDefinition {
             id: "stremio".into(),
             title: "Continue Watching".into(),
@@ -711,6 +725,37 @@ pub fn migrate_legacy_rows(
         }
     }
     rows
+}
+
+/// Ensures a `System(SystemRow::Watchlist)` row exists above Continue Watching
+/// when migrating Sprint 2 row layouts that do not yet contain it.
+pub fn ensure_watchlist_row_above_continue_watching(rows: &mut Vec<RowDefinition>) -> bool {
+    if has_system_row(rows, SystemRow::Watchlist) {
+        return false;
+    }
+    let insert_at = rows
+        .iter()
+        .position(|row| {
+            matches!(row.source, RowSource::System(SystemRow::WatchNext))
+                || matches!(
+                    &row.source,
+                    RowSource::AppChannel(key)
+                        if key.package_name == "com.stremio.one"
+                            && key
+                                .display_name
+                                .as_deref()
+                                .is_some_and(|name| name.eq_ignore_ascii_case("Continue Watching"))
+                )
+                || row.id == "stremio"
+        })
+        .unwrap_or(0);
+
+    let mut row = default_watchlist_row();
+    if rows.iter().any(|existing| existing.id == row.id) {
+        row.id = next_row_id(rows, "watchlist");
+    }
+    rows.insert(insert_at, row);
+    true
 }
 
 /// Ensures a `System(SystemRow::Favorites)` row exists in `rows`.
@@ -900,6 +945,7 @@ mod tests {
         assert_eq!(
             ids,
             [
+                ("watchlist", true),
                 ("stremio", false),
                 ("watch-next", false),
                 ("favorites", true),
@@ -916,6 +962,7 @@ mod tests {
         let mut preferred = Some("trending-movies".to_owned());
 
         assert_eq!(next_row_id(&rows, "tmdb"), "tmdb-1");
+        assert!(has_system_row(&rows, SystemRow::Watchlist));
         assert!(has_system_row(&rows, SystemRow::Favorites));
         assert!(has_system_row(&rows, SystemRow::WatchNext));
 
@@ -1010,5 +1057,85 @@ mod tests {
             ..TmdbRowSpec::default()
         };
         assert_eq!(sci_fi_movies.suggested_title(), "Top Sci-Fi Movies");
+    }
+
+    #[test]
+    fn watchlist_default_placement_and_sprint2_migration() {
+        let defaults = default_rows();
+        assert_eq!(defaults[0].id, "watchlist");
+        assert!(matches!(
+            defaults[0].source,
+            RowSource::System(SystemRow::Watchlist)
+        ));
+        assert!(defaults[0].enabled);
+
+        // Sprint 2 layout with Stremio + WatchNext: Watchlist is inserted above Stremio.
+        let mut sprint2_rows = vec![
+            RowDefinition {
+                id: "favorites".into(),
+                title: "Favorites".into(),
+                enabled: true,
+                source: RowSource::System(SystemRow::Favorites),
+            },
+            RowDefinition {
+                id: "stremio".into(),
+                title: "Continue Watching".into(),
+                enabled: true,
+                source: RowSource::AppChannel(ChannelKey::by_display_name(
+                    "com.stremio.one",
+                    "Continue Watching",
+                )),
+            },
+            RowDefinition {
+                id: "watch-next".into(),
+                title: "Continue Watching".into(),
+                enabled: true,
+                source: RowSource::System(SystemRow::WatchNext),
+            },
+        ];
+        assert!(ensure_watchlist_row_above_continue_watching(
+            &mut sprint2_rows
+        ));
+        let ids: Vec<&str> = sprint2_rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["favorites", "watchlist", "stremio", "watch-next"]);
+
+        // Idempotent when already present.
+        assert!(!ensure_watchlist_row_above_continue_watching(
+            &mut sprint2_rows
+        ));
+
+        // WatchNext-only layout: Watchlist is inserted right before WatchNext.
+        let mut watch_next_only = vec![
+            RowDefinition {
+                id: "favorites".into(),
+                title: "Favorites".into(),
+                enabled: true,
+                source: RowSource::System(SystemRow::Favorites),
+            },
+            RowDefinition {
+                id: "watch-next".into(),
+                title: "Continue Watching".into(),
+                enabled: true,
+                source: RowSource::System(SystemRow::WatchNext),
+            },
+        ];
+        assert!(ensure_watchlist_row_above_continue_watching(
+            &mut watch_next_only
+        ));
+        let ids: Vec<&str> = watch_next_only.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["favorites", "watchlist", "watch-next"]);
+
+        // No Continue Watching rows: Watchlist is inserted at index 0.
+        let mut no_continue = vec![RowDefinition {
+            id: "favorites".into(),
+            title: "Favorites".into(),
+            enabled: true,
+            source: RowSource::System(SystemRow::Favorites),
+        }];
+        assert!(ensure_watchlist_row_above_continue_watching(
+            &mut no_continue
+        ));
+        let ids: Vec<&str> = no_continue.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["watchlist", "favorites"]);
     }
 }

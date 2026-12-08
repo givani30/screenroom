@@ -66,37 +66,47 @@ fn extract_ambient(pixels: &[u8], width: u32, height: u32, is_bgra: bool) -> Amb
     let mut bucket_weight = [0.0f32; BUCKETS];
     let mut bucket_rgb = [[0.0f32; 3]; BUCKETS];
 
-    let step = (pixel_count / 2048).max(1);
-    let mut index = 0usize;
-    while index < pixel_count {
-        let offset = index * 4;
-        let a = pixels[offset + 3];
-        if a >= 128 {
-            let (r, g, b) = if is_bgra {
-                (
-                    f32::from(pixels[offset + 2]) / 255.0,
-                    f32::from(pixels[offset + 1]) / 255.0,
-                    f32::from(pixels[offset]) / 255.0,
-                )
-            } else {
-                (
-                    f32::from(pixels[offset]) / 255.0,
-                    f32::from(pixels[offset + 1]) / 255.0,
-                    f32::from(pixels[offset + 2]) / 255.0,
-                )
-            };
-            let (h, s, l) = rgb_to_hsl(r, g, b);
-            if s >= 0.14 && (0.10..=0.90).contains(&l) {
-                let mid_l = 1.0 - ((l - 0.48).abs() * 1.6).min(0.85);
-                let weight = s * mid_l;
-                let bucket = ((h * BUCKETS as f32).floor() as usize).min(BUCKETS - 1);
-                bucket_weight[bucket] += weight;
-                bucket_rgb[bucket][0] += r * weight;
-                bucket_rgb[bucket][1] += g * weight;
-                bucket_rgb[bucket][2] += b * weight;
+    // Sample a roughly uniform 2D grid. A linear stride can repeatedly land
+    // on the same columns when the stride shares factors with the image width
+    // (notably common 16:9 sizes such as 1024x576).
+    let target_samples = 2048usize;
+    let aspect = width as f64 / height as f64;
+    let sample_cols =
+        ((target_samples as f64 * aspect).sqrt().round() as usize).clamp(1, width as usize);
+    let sample_rows = (target_samples / sample_cols).max(1).min(height as usize);
+    for row in 0..sample_rows {
+        let y = ((row * 2 + 1) * height as usize / (sample_rows * 2)).min(height as usize - 1);
+        for col in 0..sample_cols {
+            let x = ((col * 2 + 1) * width as usize / (sample_cols * 2)).min(width as usize - 1);
+            let index = y * width as usize + x;
+            let offset = index * 4;
+            let a = pixels[offset + 3];
+            if a >= 128 {
+                let (r, g, b) = if is_bgra {
+                    (
+                        f32::from(pixels[offset + 2]) / 255.0,
+                        f32::from(pixels[offset + 1]) / 255.0,
+                        f32::from(pixels[offset]) / 255.0,
+                    )
+                } else {
+                    (
+                        f32::from(pixels[offset]) / 255.0,
+                        f32::from(pixels[offset + 1]) / 255.0,
+                        f32::from(pixels[offset + 2]) / 255.0,
+                    )
+                };
+                let (h, s, l) = rgb_to_hsl(r, g, b);
+                if s >= 0.14 && (0.10..=0.90).contains(&l) {
+                    let mid_l = 1.0 - ((l - 0.48).abs() * 1.6).min(0.85);
+                    let weight = s * mid_l;
+                    let bucket = ((h * BUCKETS as f32).floor() as usize).min(BUCKETS - 1);
+                    bucket_weight[bucket] += weight;
+                    bucket_rgb[bucket][0] += r * weight;
+                    bucket_rgb[bucket][1] += g * weight;
+                    bucket_rgb[bucket][2] += b * weight;
+                }
             }
         }
-        index += step;
     }
 
     let (best_bucket, best_weight) = bucket_weight
@@ -226,5 +236,24 @@ mod tests {
             extract_ambient_bgra(&black, 64, 36),
             AmbientPalette::neutral()
         );
+    }
+
+    #[test]
+    fn two_dimensional_sampling_sees_colors_across_wide_striped_images() {
+        let (width, height) = (1024usize, 576usize);
+        let mut pixels = vec![0u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let offset = (y * width + x) * 4;
+                let (r, g, b) = if (x / 32) % 2 == 0 {
+                    (230, 35, 40)
+                } else {
+                    (25, 55, 225)
+                };
+                pixels[offset..offset + 4].copy_from_slice(&[b, g, r, 255]);
+            }
+        }
+        let palette = extract_ambient_bgra(&pixels, width as u32, height as u32);
+        assert!(palette.accent[0] > palette.accent[2] + 0.15);
     }
 }

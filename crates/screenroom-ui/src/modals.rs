@@ -4,6 +4,7 @@ use gpui::{Context, ImageSource, KeyDownEvent, ScrollHandle, Window, div, prelud
 use screenroom_core::{
     color::AmbientPalette,
     launcher::{AppAction, FavoriteOrder, app_actions},
+    library::{MediaKey, WatchlistItem},
     navigation::{Focus, Route},
 };
 
@@ -19,8 +20,21 @@ pub(crate) enum MediaContextAction {
         publisher: String,
         is_continue: bool,
     },
+    LaunchWatchlistChannel {
+        id: String,
+        publisher: String,
+    },
     ViewDetails {
         id: String,
+    },
+    ToggleWatchlist {
+        in_watchlist: bool,
+        item: Option<WatchlistItem>,
+        key: MediaKey,
+    },
+    ToggleHide {
+        hidden: bool,
+        key: MediaKey,
     },
     HideFromContinueWatching {
         id: String,
@@ -41,7 +55,17 @@ impl MediaContextAction {
                 is_continue: false,
                 ..
             } => format!("Watch in {publisher}"),
+            Self::LaunchWatchlistChannel { publisher, .. } => format!("Watch in {publisher}"),
             Self::ViewDetails { .. } => "View details".into(),
+            Self::ToggleWatchlist {
+                in_watchlist: true, ..
+            } => "Remove from Watchlist".into(),
+            Self::ToggleWatchlist {
+                in_watchlist: false,
+                ..
+            } => "Add to Watchlist".into(),
+            Self::ToggleHide { hidden: true, .. } => "Unhide".into(),
+            Self::ToggleHide { hidden: false, .. } => "Hide".into(),
             Self::HideFromContinueWatching { .. } => "Remove from Continue Watching".into(),
         }
     }
@@ -106,6 +130,30 @@ impl Home {
             return Vec::new();
         };
         let mut actions = Vec::new();
+        if let Some(wl_item) = self.watchlist_item_by_id(id) {
+            let key = wl_item.media_key();
+            match wl_item {
+                WatchlistItem::Tmdb { .. } => {
+                    actions.push(MediaContextAction::ViewDetails { id: id.clone() });
+                }
+                WatchlistItem::Channel { publisher, .. } => {
+                    actions.push(MediaContextAction::LaunchWatchlistChannel {
+                        id: id.clone(),
+                        publisher: publisher.clone(),
+                    });
+                    if wl_item.tmdb_ref().is_some() {
+                        actions.push(MediaContextAction::ViewDetails { id: id.clone() });
+                    }
+                }
+            }
+            actions.push(MediaContextAction::ToggleWatchlist {
+                in_watchlist: true,
+                item: None,
+                key: key.clone(),
+            });
+            actions.push(MediaContextAction::ToggleHide { hidden: false, key });
+            return actions;
+        }
         if let Some(listing) = self.listings.get(id) {
             let is_continue = self.row_metadata.get(row).is_some_and(|meta| {
                 matches!(
@@ -128,11 +176,44 @@ impl Home {
                     id: id.clone(),
                     played: listing.played,
                 });
+            } else {
+                #[cfg(target_os = "android")]
+                let matched_tmdb = self
+                    .catalog
+                    .matched_artwork(id)
+                    .map(|e| (crate::kind_to_catalog(e.kind), e.id));
+                #[cfg(not(target_os = "android"))]
+                let matched_tmdb = None;
+                let key = MediaKey::from_listing(listing, matched_tmdb);
+                let in_watchlist = self
+                    .preferences
+                    .is_listing_in_watchlist(listing, matched_tmdb);
+                let hidden = self
+                    .preferences
+                    .is_listing_media_hidden(listing, matched_tmdb);
+                actions.push(MediaContextAction::ToggleWatchlist {
+                    in_watchlist,
+                    item: (!in_watchlist).then(|| {
+                        WatchlistItem::from_listing(listing, crate::now_unix_secs(), matched_tmdb)
+                    }),
+                    key: key.clone(),
+                });
+                actions.push(MediaContextAction::ToggleHide { hidden, key });
             }
             return actions;
         }
-        if self.catalog.entry(id).is_some() {
+        if let Some(entry) = self.catalog.entry(id) {
             actions.push(MediaContextAction::ViewDetails { id: id.clone() });
+            let key = MediaKey::tmdb(crate::kind_to_catalog(entry.kind), entry.id);
+            let in_watchlist = self.preferences.is_in_watchlist(&key);
+            let hidden = self.preferences.is_media_hidden(&key);
+            actions.push(MediaContextAction::ToggleWatchlist {
+                in_watchlist,
+                item: (!in_watchlist)
+                    .then(|| crate::watchlist_item_from_entry(entry, crate::now_unix_secs())),
+                key: key.clone(),
+            });
+            actions.push(MediaContextAction::ToggleHide { hidden, key });
         }
         actions
     }
@@ -164,9 +245,38 @@ impl Home {
                 }
                 self.maybe_match_focused_media(window, cx);
             }
+            MediaContextAction::LaunchWatchlistChannel { id, .. } => {
+                if let Some(wl_item) = self.watchlist_item_by_id(&id).cloned()
+                    && let WatchlistItem::Channel {
+                        package,
+                        intent: _intent,
+                        title: _title,
+                        ..
+                    } = &wl_item
+                {
+                    #[cfg(target_os = "android")]
+                    if _intent.is_some()
+                        && let Some(listing) = crate::listing_from_watchlist_channel(&wl_item)
+                    {
+                        crate::android::launch_listing(&listing);
+                    } else {
+                        crate::android::launch_app(package);
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let _ = package;
+                        log::info!("Launch watchlist channel item {_title} ({package})");
+                    }
+                }
+                self.maybe_match_focused_media(window, cx);
+            }
             MediaContextAction::ViewDetails { id } => {
                 if let Some(entry) = self.catalog.entry(&id).cloned() {
                     self.open_catalog_details(id, entry, None, window, cx);
+                } else if let Some(wl_item) = self.watchlist_item_by_id(&id).cloned()
+                    && let Some((tmdb_id, entry)) = self.resolve_watchlist_tmdb_entry(&wl_item)
+                {
+                    self.open_catalog_details(tmdb_id, entry, None, window, cx);
                 } else {
                     #[cfg(target_os = "android")]
                     if let Some(entry) = self.catalog.matched_artwork(&id).cloned() {
@@ -180,6 +290,28 @@ impl Home {
                         self.open_catalog_details(id, entry, listing, window, cx);
                     }
                 }
+            }
+            MediaContextAction::ToggleWatchlist {
+                in_watchlist,
+                item,
+                key,
+            } => {
+                if in_watchlist {
+                    self.preferences.remove_from_watchlist(&key);
+                } else if let Some(item) = item {
+                    self.preferences.add_to_watchlist(item);
+                }
+                self.apply_settings(window, cx);
+                self.maybe_match_focused_media(window, cx);
+            }
+            MediaContextAction::ToggleHide { hidden, key } => {
+                if hidden {
+                    self.preferences.unhide_media(&key);
+                } else {
+                    self.preferences.hide_media(key);
+                }
+                self.apply_settings(window, cx);
+                self.maybe_match_focused_media(window, cx);
             }
             MediaContextAction::HideFromContinueWatching { id, played } => {
                 self.preferences.hide_listing(id, played);

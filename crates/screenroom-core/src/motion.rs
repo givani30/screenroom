@@ -319,7 +319,10 @@ impl ColorLerp {
         let _ = self.sample(now, lead, false);
         self.from = self.current;
         self.target = target;
-        self.started = Some(now);
+        // `sample` applies the frame lead. Start the new segment at the same
+        // effective instant so sampling again in this frame does not apply the
+        // lead interval twice after a retarget.
+        self.started = Some(now + lead);
     }
 
     pub fn sample(&mut self, now: Instant, lead: Duration, reduce_motion: bool) -> [f32; 3] {
@@ -448,5 +451,18 @@ mod tests {
         );
         assert_eq!(done, [0.0, 0.0, 1.0]);
         assert!(color.is_settled());
+    }
+
+    #[test]
+    fn color_lerp_does_not_apply_frame_lead_twice_when_retargeted() {
+        let start = Instant::now();
+        let lead = MotionTokens::FRAME_LEAD;
+        let mut color = ColorLerp::new([0.0, 0.0, 0.0], MotionTokens::AMBIENT_COLOR);
+        color.retarget([1.0, 0.0, 0.0], start, lead, false);
+        let retarget_at = start + Duration::from_millis(100);
+        let before = color.sample(retarget_at, lead, false);
+        color.retarget([0.0, 0.0, 1.0], retarget_at, lead, false);
+        let same_frame = color.sample(retarget_at, lead, false);
+        assert_eq!(same_frame, before);
     }
 }

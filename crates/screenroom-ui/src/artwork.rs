@@ -349,9 +349,7 @@ fn decode(bytes: &[u8], hero: bool) -> Option<(Arc<RenderImage>, Option<AmbientP
     let mut pixels = if hero {
         image.thumbnail(960, 540).into_rgba8()
     } else {
-        image
-            .resize_to_fill(320, 180, image::imageops::FilterType::Triangle)
-            .into_rgba8()
+        crate::tile_bake::center_crop_media_tile(&image)
     };
     for pixel in pixels.pixels_mut() {
         pixel.0.swap(0, 2);
@@ -410,6 +408,35 @@ impl Home {
             };
             return Request::new(url, hero);
         }
+        if let Some(item) = self.watchlist_item_by_id(id) {
+            return match item {
+                screenroom_core::library::WatchlistItem::Tmdb { .. } => Request::new(
+                    if hero {
+                        item.tmdb_hero_artwork()
+                    } else {
+                        item.tmdb_tile_artwork()
+                    },
+                    hero,
+                ),
+                screenroom_core::library::WatchlistItem::Channel {
+                    artwork,
+                    hero_artwork,
+                    ..
+                } => {
+                    if hero {
+                        Request::new(hero_artwork.iter().cloned().chain(artwork.clone()), true)
+                    } else {
+                        Request::new(
+                            artwork
+                                .clone()
+                                .into_iter()
+                                .chain(hero_artwork.iter().cloned()),
+                            false,
+                        )
+                    }
+                }
+            };
+        }
         let listing = self.listings.get(id)?;
         let matched = self.catalog.matched_artwork(id);
         if hero {
@@ -459,7 +486,7 @@ impl Home {
         use screenroom_core::navigation::Focus;
         let (focused_row, selected) = match self.navigation.focus() {
             Focus::Shelf { row, item } => (Some(row.as_str()), item.as_deref()),
-            Focus::Toolbar | Focus::ToolbarSettings => (None, None),
+            Focus::ToolbarSearch | Focus::Toolbar | Focus::ToolbarSettings => (None, None),
         };
         let selected = selected.map(str::to_owned);
         let mut tile_ids = Vec::new();

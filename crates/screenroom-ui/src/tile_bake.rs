@@ -4,6 +4,13 @@
 use crate::layout;
 
 #[cfg(any(target_os = "android", test))]
+pub(crate) fn center_crop_media_tile(image: &image::DynamicImage) -> image::RgbaImage {
+    image
+        .resize_to_fill(320, 180, image::imageops::FilterType::Triangle)
+        .into_rgba8()
+}
+
+#[cfg(any(target_os = "android", test))]
 fn bake_rounded_corners_bgra(pixels: &mut [u8], width: u32, height: u32, corner_radius_ratio: f32) {
     let w = width as usize;
     let h = height as usize;
@@ -98,7 +105,25 @@ pub(crate) fn bake_app_banner_bgra(pixels: &mut [u8], width: u32, height: u32, v
 mod tests {
     use crate::layout;
 
-    use super::{bake_app_banner_bgra, bake_media_tile_bgra};
+    use super::{bake_app_banner_bgra, bake_media_tile_bgra, center_crop_media_tile};
+
+    #[test]
+    fn non_landscape_art_is_center_cropped_to_the_media_tile_ratio() {
+        let mut source = image::RgbaImage::new(400, 400);
+        for (_, y, pixel) in source.enumerate_pixels_mut() {
+            *pixel = if y < 88 {
+                image::Rgba([255, 0, 0, 255])
+            } else if y < 312 {
+                image::Rgba([0, 255, 0, 255])
+            } else {
+                image::Rgba([0, 0, 255, 255])
+            };
+        }
+        let tile = center_crop_media_tile(&image::DynamicImage::ImageRgba8(source));
+        assert_eq!(tile.dimensions(), (320, 180));
+        let center = tile.get_pixel(160, 90);
+        assert!(center[1] > center[0] && center[1] > center[2]);
+    }
 
     #[test]
     fn bakes_scrim_and_rounded_corners_into_bgra_tile() {

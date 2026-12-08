@@ -62,7 +62,7 @@ pub(crate) enum RowFetchState {
 #[derive(Default)]
 pub struct Catalog {
     index: HashMap<String, (String, usize)>,
-    rows: BTreeMap<String, Vec<Entry>>,
+    pub(crate) rows: BTreeMap<String, Vec<Entry>>,
     #[cfg(target_os = "android")]
     pub(crate) row_states: HashMap<String, RowFetchState>,
     #[cfg(target_os = "android")]
@@ -76,7 +76,7 @@ pub struct Catalog {
     #[cfg(target_os = "android")]
     details_task: Option<Task<()>>,
     details: Option<Details>,
-    details_entry: Option<Entry>,
+    pub(crate) details_entry: Option<Entry>,
     details_listing: Option<(String, String, String)>,
     pub selected_action: usize,
     details_scroll: ScrollHandle,
@@ -193,7 +193,12 @@ impl Catalog {
         self.details_scroll = ScrollHandle::new();
     }
 
-    pub fn actions(&self, installed_apps: &[TvApp]) -> Vec<DetailsAction> {
+    pub fn actions(
+        &self,
+        installed_apps: &[TvApp],
+        in_watchlist: bool,
+        hidden: bool,
+    ) -> Vec<DetailsAction> {
         let mut actions = Vec::new();
         if let Some((id, publisher, _)) = &self.details_listing {
             actions.push(DetailsAction::ResumeListing {
@@ -246,6 +251,10 @@ impl Catalog {
                 });
             }
         }
+        if self.details_entry.is_some() {
+            actions.push(DetailsAction::ToggleWatchlist { in_watchlist });
+            actions.push(DetailsAction::ToggleHide { hidden });
+        }
         actions.push(DetailsAction::Back);
         actions
     }
@@ -269,8 +278,14 @@ impl Catalog {
         }
     }
 
-    pub fn move_details_focus(&mut self, key: &str, installed_apps: &[TvApp]) {
-        let count = self.actions(installed_apps).len();
+    pub fn move_details_focus(
+        &mut self,
+        key: &str,
+        installed_apps: &[TvApp],
+        in_watchlist: bool,
+        hidden: bool,
+    ) {
+        let count = self.actions(installed_apps, in_watchlist, hidden).len();
         let mut offset = self.details_scroll.offset();
         let bottom = -self.details_scroll.max_offset().y;
         match key {
@@ -314,6 +329,8 @@ impl Catalog {
     pub fn element(
         &self,
         installed_apps: &[TvApp],
+        in_watchlist: bool,
+        hidden: bool,
         row_title: Option<&str>,
         backdrop: ImageSource,
         poster: Option<ImageSource>,
@@ -323,7 +340,7 @@ impl Catalog {
         window: &Window,
         cx: &Context<Home>,
     ) -> impl gpui::IntoElement {
-        let actions = self.actions(installed_apps);
+        let actions = self.actions(installed_apps, in_watchlist, hidden);
         let selected_action = self.selected_action.min(actions.len().saturating_sub(1));
         let (eyebrow, title, metadata, tagline, overview) =
             if let Some(entry) = self.details_entry.as_ref() {
@@ -471,7 +488,7 @@ impl Home {
                 .iter()
                 .position(|r| r.id == *row)
                 .unwrap_or(0),
-            Focus::Toolbar | Focus::ToolbarSettings => 0,
+            Focus::ToolbarSearch | Focus::Toolbar | Focus::ToolbarSettings => 0,
         };
 
         let enabled_tmdb: Vec<(usize, String, TmdbRowSpec)> = self
@@ -918,6 +935,18 @@ mod tests {
     fn details_actions_gate_stremio_deduplicate_resume_and_include_valid_trailer() {
         let mut catalog = Catalog {
             details: Some(sample_details(Some("Way9Dexny3w"))),
+            details_entry: Some(Entry {
+                kind: Kind::Movie,
+                id: 693134,
+                title: "Dune: Part Two".into(),
+                overview: None,
+                backdrop_path: None,
+                card_backdrop_path: None,
+                poster_path: None,
+                rating: None,
+                year: Some(2024),
+                genres: Vec::new(),
+            }),
             details_listing: Some((
                 "tv:stremio:1".into(),
                 "Stremio".into(),
@@ -937,7 +966,7 @@ mod tests {
         ];
         // Resume in Stremio is already present, so PlayStremio is not duplicated.
         assert_eq!(
-            catalog.actions(&apps_with_stremio),
+            catalog.actions(&apps_with_stremio, false, false),
             vec![
                 DetailsAction::ResumeListing {
                     id: "tv:stremio:1".into(),
@@ -950,6 +979,10 @@ mod tests {
                 DetailsAction::WatchTrailer {
                     youtube_key: "Way9Dexny3w".into(),
                 },
+                DetailsAction::ToggleWatchlist {
+                    in_watchlist: false,
+                },
+                DetailsAction::ToggleHide { hidden: false },
                 DetailsAction::Back,
             ]
         );
@@ -961,7 +994,7 @@ mod tests {
             label: "Netflix".into(),
         }];
         assert_eq!(
-            catalog.actions(&apps_without_stremio),
+            catalog.actions(&apps_without_stremio, true, false),
             vec![
                 DetailsAction::LaunchProvider {
                     label: "Netflix".into(),
@@ -970,6 +1003,8 @@ mod tests {
                 DetailsAction::WatchTrailer {
                     youtube_key: "Way9Dexny3w".into(),
                 },
+                DetailsAction::ToggleWatchlist { in_watchlist: true },
+                DetailsAction::ToggleHide { hidden: false },
                 DetailsAction::Back,
             ]
         );
@@ -981,7 +1016,7 @@ mod tests {
             "com.netflix.ninja".into(),
         ));
         assert_eq!(
-            catalog.actions(&apps_without_stremio),
+            catalog.actions(&apps_without_stremio, false, true),
             vec![
                 DetailsAction::ResumeListing {
                     id: "tv:netflix:1".into(),
@@ -990,6 +1025,10 @@ mod tests {
                 DetailsAction::WatchTrailer {
                     youtube_key: "Way9Dexny3w".into(),
                 },
+                DetailsAction::ToggleWatchlist {
+                    in_watchlist: false,
+                },
+                DetailsAction::ToggleHide { hidden: true },
                 DetailsAction::Back,
             ]
         );
@@ -998,12 +1037,16 @@ mod tests {
         // Invalid trailer keys are filtered out.
         catalog.details = Some(sample_details(Some("invalid")));
         assert_eq!(
-            catalog.actions(&apps_without_stremio),
+            catalog.actions(&apps_without_stremio, false, false),
             vec![
                 DetailsAction::LaunchProvider {
                     label: "Netflix".into(),
                     package: "com.netflix.ninja".into(),
                 },
+                DetailsAction::ToggleWatchlist {
+                    in_watchlist: false,
+                },
+                DetailsAction::ToggleHide { hidden: false },
                 DetailsAction::Back,
             ]
         );

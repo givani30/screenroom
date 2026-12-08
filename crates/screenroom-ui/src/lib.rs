@@ -11,10 +11,11 @@ use gpui_kit::component::{
 };
 use screenroom_core::color::AmbientPalette;
 use screenroom_core::launcher::Launcher;
+use screenroom_core::library::{MediaKey, WatchlistItem};
 use screenroom_core::motion::{ColorLerp, MotionTokens, Spring1D, Spring2D, ease_out_cubic};
 use screenroom_core::navigation::{Direction, Focus, HomeNavigation, Route, Shelf};
 use screenroom_core::rows::{DEFAULT_INITIAL_ROW, RowSource, SystemRow};
-use screenroom_core::tv_listings::{Listing, ListingSource};
+use screenroom_core::tv_listings::{CatalogKind, Listing, ListingSource};
 
 #[cfg(target_os = "android")]
 mod android;
@@ -30,6 +31,7 @@ mod hero_stage;
 mod home_rows;
 mod layout;
 mod modals;
+mod search;
 mod settings;
 mod shelves;
 mod tile_bake;
@@ -73,6 +75,7 @@ pub(crate) struct FocusElevation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ShelfRowKind {
     Favorites,
+    Watchlist,
     WatchNext,
     AppChannel { is_continue: bool },
     Tmdb,
@@ -173,6 +176,8 @@ pub(crate) struct Home {
     long_press_task: Option<gpui::Task<()>>,
     suppress_enter_until_up: bool,
     search: Entity<InputState>,
+    global_search_input: Entity<InputState>,
+    global_search: search::SearchState,
     launcher: Launcher,
     app_artwork: BTreeMap<String, AppArtwork>,
     drawer: drawer::DrawerState,
@@ -202,6 +207,7 @@ pub(crate) struct Home {
     #[cfg(target_os = "android")]
     _host_events: gpui::Task<()>,
     _search_events: Subscription,
+    _global_search_events: Subscription,
     _activation: Subscription,
 }
 
@@ -232,6 +238,40 @@ impl Home {
             }
             cx.notify();
         });
+        let global_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search movies, shows, Watchlist, channels & apps")
+        });
+        let global_search_events = cx.subscribe_in(
+            &global_search_input,
+            window,
+            |home, _, event, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    home.on_global_search_change(window, cx);
+                }
+                if matches!(event, InputEvent::PressEnter { .. })
+                    && home.navigation.route() == &Route::Search
+                {
+                    let lengths: Vec<usize> = home
+                        .search_groups(cx)
+                        .into_iter()
+                        .map(|g| g.items.len())
+                        .collect();
+                    let next = search::move_search_selection(None, &lengths, "down");
+                    home.global_search.selected = next;
+                    if next.is_some() {
+                        home.keyboard_focus.focus(window, cx);
+                    }
+                    cx.notify();
+                }
+                #[cfg(target_os = "android")]
+                match event {
+                    InputEvent::Focus => gpui_mobile::show_keyboard(),
+                    InputEvent::Blur => gpui_mobile::hide_keyboard(),
+                    _ => {}
+                }
+            },
+        );
         let row_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Row title"));
         let row_name_events =
             cx.subscribe_in(&row_name_input, window, |home, _, event, window, cx| {
@@ -290,6 +330,7 @@ impl Home {
                                 cx.notify();
                             }
                             android::HostEvent::AllApps => home.toggle_all_apps(window, cx),
+                            android::HostEvent::Search => home.open_search(window, cx),
                             android::HostEvent::PackagesChanged => home.refresh_apps(window, cx),
                             android::HostEvent::ListingsChanged => {
                                 home.refresh_listings(window, cx)
@@ -371,6 +412,8 @@ impl Home {
             long_press_task: None,
             suppress_enter_until_up: false,
             search,
+            global_search_input,
+            global_search: search::SearchState::default(),
             launcher: Launcher::default(),
             app_artwork: BTreeMap::new(),
             drawer: drawer::DrawerState::default(),
@@ -400,6 +443,7 @@ impl Home {
             #[cfg(target_os = "android")]
             _host_events: host_events,
             _search_events: search_events,
+            _global_search_events: global_search_events,
             _activation: activation,
         };
         home.sync_clock(cx);
@@ -615,6 +659,30 @@ impl Home {
                         show_empty_target: true,
                     });
                 }
+                RowSource::System(SystemRow::Watchlist) => {
+                    let items: Vec<String> = self
+                        .preferences
+                        .visible_watchlist(|pkg| self.launcher.app(pkg).is_some())
+                        .map(watchlist_item_id)
+                        .collect();
+                    if !items.is_empty() {
+                        next_meta.insert(
+                            row.id.clone(),
+                            ShelfMeta {
+                                title: row.title.clone(),
+                                subtitle: None,
+                                kind: ShelfRowKind::Watchlist,
+                                empty_message: None,
+                            },
+                        );
+                        next_shelves.push(Shelf {
+                            id: row.id.clone(),
+                            items,
+                            visible: true,
+                            show_empty_target: false,
+                        });
+                    }
+                }
                 RowSource::System(SystemRow::WatchNext) => {
                     let mut watched: Vec<(&String, Option<i64>)> = self
                         .watch_next_ids
@@ -648,6 +716,10 @@ impl Home {
                     }
                 }
                 RowSource::AppChannel(channel_key) => {
+                    let is_continue = channel_key
+                        .display_name
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("Continue Watching"));
                     let mut subtitle: Option<String> = None;
                     let items: Vec<String> = self
                         .channel_listing_ids
@@ -662,6 +734,18 @@ impl Home {
                             {
                                 return None;
                             }
+                            if !is_continue {
+                                #[cfg(target_os = "android")]
+                                let matched_tmdb = self
+                                    .catalog
+                                    .matched_artwork(id)
+                                    .map(|e| (kind_to_catalog(e.kind), e.id));
+                                #[cfg(not(target_os = "android"))]
+                                let matched_tmdb = None;
+                                if self.preferences.is_listing_media_hidden(item, matched_tmdb) {
+                                    return None;
+                                }
+                            }
                             if subtitle.is_none() {
                                 subtitle = Some(item.publisher.clone());
                             }
@@ -669,10 +753,6 @@ impl Home {
                         })
                         .collect();
                     if !items.is_empty() {
-                        let is_continue = channel_key
-                            .display_name
-                            .as_deref()
-                            .is_some_and(|name| name.eq_ignore_ascii_case("Continue Watching"));
                         next_meta.insert(
                             row.id.clone(),
                             ShelfMeta {
@@ -695,6 +775,12 @@ impl Home {
                         .catalog
                         .row_entries(&row.id)
                         .iter()
+                        .filter(|entry| {
+                            !self.preferences.is_media_hidden(&MediaKey::tmdb(
+                                kind_to_catalog(entry.kind),
+                                entry.id,
+                            ))
+                        })
                         .map(catalog::entry_id)
                         .collect();
                     #[cfg(target_os = "android")]
@@ -853,11 +939,19 @@ impl Home {
             }
             return;
         }
+        if self.navigation.route() == &Route::Search {
+            if self.search_key_down(event, window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
         if matches!(self.navigation.route(), Route::Details(_))
             && matches!(key, "up" | "down" | "left" | "right")
         {
             self.select_press = None;
-            self.catalog.move_details_focus(key, self.launcher.apps());
+            let (in_watchlist, hidden) = self.details_library_flags();
+            self.catalog
+                .move_details_focus(key, self.launcher.apps(), in_watchlist, hidden);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -947,7 +1041,7 @@ impl Home {
 
     pub(crate) fn scroll_to_focus(&mut self) {
         let index = match self.navigation.focus() {
-            Focus::Toolbar | Focus::ToolbarSettings => Some(0),
+            Focus::ToolbarSearch | Focus::Toolbar | Focus::ToolbarSettings => Some(0),
             Focus::Shelf { row, .. } => self.shelves.iter().position(|shelf| shelf.id == *row),
         };
         if let Some(index) = index {
@@ -1101,7 +1195,9 @@ impl Home {
 
     fn build_hero_content(&self, focus: &Focus, accent_rgb: [f32; 3]) -> hero_stage::HeroContent {
         match focus {
-            Focus::Toolbar | Focus::ToolbarSettings => hero_stage::HeroContent::Empty,
+            Focus::ToolbarSearch | Focus::Toolbar | Focus::ToolbarSettings => {
+                hero_stage::HeroContent::Empty
+            }
             Focus::Shelf { row, item: None } if self.is_favorites_row(row) => {
                 hero_stage::HeroContent::App {
                     title: "Choose favorites".into(),
@@ -1226,6 +1322,69 @@ impl Home {
                         accent_rgb,
                     };
                 }
+                if let Some(item) = self.watchlist_item_by_id(id) {
+                    match item {
+                        WatchlistItem::Tmdb {
+                            kind,
+                            tmdb_id,
+                            title,
+                            year,
+                            overview,
+                            ..
+                        } => {
+                            let tmdb_key =
+                                format!("tmdb:{}:{tmdb_id}", catalog_to_kind(*kind).path());
+                            let cached = self.catalog.entry(&tmdb_key);
+                            let eyebrow = match kind {
+                                CatalogKind::Movie => "Watchlist  ·  Movie".into(),
+                                CatalogKind::Tv => "Watchlist  ·  Series".into(),
+                            };
+                            let mut parts = Vec::new();
+                            if let Some(y) = year.or_else(|| cached.and_then(|e| e.year)) {
+                                parts.push(y.to_string());
+                            }
+                            if let Some(entry) = cached {
+                                if !entry.genres.is_empty() {
+                                    parts.push(
+                                        entry
+                                            .genres
+                                            .iter()
+                                            .take(3)
+                                            .cloned()
+                                            .collect::<Vec<_>>()
+                                            .join(", "),
+                                    );
+                                }
+                                if let Some(rating) = entry.rating {
+                                    parts.push(format!("★ {rating:.1}"));
+                                }
+                            }
+                            return hero_stage::HeroContent::Media {
+                                eyebrow,
+                                title: title.clone(),
+                                metadata: parts.join("   ·   "),
+                                synopsis: overview
+                                    .clone()
+                                    .or_else(|| cached.and_then(|e| e.overview.clone())),
+                                accent_rgb,
+                            };
+                        }
+                        WatchlistItem::Channel {
+                            title,
+                            publisher,
+                            description,
+                            ..
+                        } => {
+                            return hero_stage::HeroContent::Media {
+                                eyebrow: format!("Watchlist  ·  {publisher}"),
+                                title: title.clone(),
+                                metadata: String::new(),
+                                synopsis: description.clone(),
+                                accent_rgb,
+                            };
+                        }
+                    }
+                }
                 hero_stage::HeroContent::Empty
             }
             _ => hero_stage::HeroContent::Empty,
@@ -1287,6 +1446,10 @@ impl Home {
             return;
         }
         self.cancel_long_press();
+        if self.navigation.route() == &Route::Search && self.search_key_up(window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         self.activate_pressed(window, cx);
     }
 
@@ -1339,6 +1502,17 @@ impl Home {
         self.activate_home_target(origin, false, window, cx);
     }
 
+    pub(crate) fn details_library_flags(&self) -> (bool, bool) {
+        let Some(entry) = self.catalog.details_entry.as_ref() else {
+            return (false, false);
+        };
+        let key = MediaKey::tmdb(kind_to_catalog(entry.kind), entry.id);
+        (
+            self.preferences.is_in_watchlist(&key),
+            self.preferences.is_media_hidden(&key),
+        )
+    }
+
     pub(crate) fn activate_details_action(
         &mut self,
         index: usize,
@@ -1348,7 +1522,10 @@ impl Home {
         if !matches!(self.navigation.route(), Route::Details(_)) {
             return;
         }
-        let actions = self.catalog.actions(self.launcher.apps());
+        let (in_watchlist, hidden) = self.details_library_flags();
+        let actions = self
+            .catalog
+            .actions(self.launcher.apps(), in_watchlist, hidden);
         let Some(action) = actions.get(index).cloned() else {
             return;
         };
@@ -1375,6 +1552,29 @@ impl Home {
                 self.catalog
                     .launch_trailer(&youtube_key, self.launcher.apps());
             }
+            details_view::DetailsAction::ToggleWatchlist { in_watchlist } => {
+                if let Some(entry) = self.catalog.details_entry.as_ref() {
+                    let key = MediaKey::tmdb(kind_to_catalog(entry.kind), entry.id);
+                    if in_watchlist {
+                        self.preferences.remove_from_watchlist(&key);
+                    } else {
+                        self.preferences
+                            .add_to_watchlist(watchlist_item_from_entry(entry, now_unix_secs()));
+                    }
+                    self.apply_settings(window, cx);
+                }
+            }
+            details_view::DetailsAction::ToggleHide { hidden } => {
+                if let Some(entry) = self.catalog.details_entry.as_ref() {
+                    let key = MediaKey::tmdb(kind_to_catalog(entry.kind), entry.id);
+                    if hidden {
+                        self.preferences.unhide_media(&key);
+                    } else {
+                        self.preferences.hide_media(key);
+                    }
+                    self.apply_settings(window, cx);
+                }
+            }
             details_view::DetailsAction::Back => {
                 self.navigation.back();
                 self.catalog.close();
@@ -1393,6 +1593,7 @@ impl Home {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let id = match &target {
+            Focus::ToolbarSearch => "toolbar:search".to_owned(),
             Focus::Toolbar => "toolbar:apps".to_owned(),
             Focus::ToolbarSettings => "toolbar:settings".to_owned(),
             Focus::Shelf { row, item } => format!("{row}:{}", item.as_deref().unwrap_or_default()),
@@ -1422,6 +1623,10 @@ impl Home {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if origin == Focus::ToolbarSearch {
+            self.open_search(window, cx);
+            return;
+        }
         if origin == Focus::ToolbarSettings {
             self.open_settings(Route::Settings, cx);
             return;
@@ -1450,6 +1655,40 @@ impl Home {
             android::launch_listing(_listing);
             return;
         }
+        if let Some(wl_item) = item
+            .as_deref()
+            .and_then(|id| self.watchlist_item_by_id(id))
+            .cloned()
+        {
+            match &wl_item {
+                WatchlistItem::Tmdb { .. } => {
+                    if let Some((tmdb_id, entry)) = self.resolve_watchlist_tmdb_entry(&wl_item) {
+                        self.open_catalog_details(tmdb_id, entry, None, window, cx);
+                    }
+                }
+                WatchlistItem::Channel {
+                    package,
+                    intent: _intent,
+                    title: _title,
+                    ..
+                } => {
+                    #[cfg(target_os = "android")]
+                    if _intent.is_some()
+                        && let Some(listing) = listing_from_watchlist_channel(&wl_item)
+                    {
+                        android::launch_listing(&listing);
+                    } else {
+                        android::launch_app(package);
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let _ = package;
+                        log::info!("Launch watchlist channel item {_title} ({package})");
+                    }
+                }
+            }
+            return;
+        }
         if is_favorites {
             match item {
                 None => self.open_drawer(Route::EditFavorites, window, cx),
@@ -1461,6 +1700,219 @@ impl Home {
             }
         }
     }
+
+    pub(crate) fn watchlist_item_by_id(&self, id: &str) -> Option<&WatchlistItem> {
+        find_watchlist_item(&self.preferences, &self.launcher, id)
+    }
+
+    pub(crate) fn resolve_watchlist_tmdb_entry(
+        &self,
+        item: &WatchlistItem,
+    ) -> Option<(String, screenroom_media::tmdb::Entry)> {
+        let (kind, tmdb_id) = item.tmdb_ref()?;
+        let id_str = format!("tmdb:{}:{tmdb_id}", catalog_to_kind(kind).path());
+        if let Some(entry) = self.catalog.entry(&id_str).cloned() {
+            return Some((id_str, entry));
+        }
+        let entry = entry_from_watchlist_tmdb(item).unwrap_or(screenroom_media::tmdb::Entry {
+            kind: catalog_to_kind(kind),
+            id: tmdb_id,
+            title: item.title().to_owned(),
+            overview: None,
+            backdrop_path: None,
+            card_backdrop_path: None,
+            poster_path: None,
+            rating: None,
+            year: None,
+            genres: Vec::new(),
+        });
+        Some((id_str, entry))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn demo_hero_for(&self, id: &str) -> Option<(ImageSource, AmbientPalette)> {
+        if let Some((img, palette)) = self.demo_heroes.get(id) {
+            return Some((img.clone(), *palette));
+        }
+        let wl = self.watchlist_item_by_id(id)?;
+        match wl {
+            WatchlistItem::Tmdb { kind, tmdb_id, .. } => {
+                let key = format!("tmdb:{}:{tmdb_id}", catalog_to_kind(*kind).path());
+                self.demo_heroes
+                    .get(&key)
+                    .map(|(img, palette)| (img.clone(), *palette))
+            }
+            WatchlistItem::Channel { key, .. } => {
+                let listing = self
+                    .listings
+                    .values()
+                    .find(|l| MediaKey::from_listing(l, None) == *key)?;
+                self.demo_heroes
+                    .get(&listing.id)
+                    .map(|(img, palette)| (img.clone(), *palette))
+            }
+        }
+    }
+}
+
+pub(crate) fn find_watchlist_item<'a>(
+    preferences: &'a settings::Preferences,
+    launcher: &'a Launcher,
+    id: &str,
+) -> Option<&'a WatchlistItem> {
+    preferences
+        .visible_watchlist(|pkg| launcher.app(pkg).is_some())
+        .find(|item| watchlist_item_id(item) == id)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn find_demo_tile(
+    demo_tiles: &BTreeMap<String, ImageSource>,
+    listings: &BTreeMap<String, Listing>,
+    preferences: &settings::Preferences,
+    launcher: &Launcher,
+    id: &str,
+) -> Option<ImageSource> {
+    if let Some(img) = demo_tiles.get(id) {
+        return Some(img.clone());
+    }
+    let wl = find_watchlist_item(preferences, launcher, id)?;
+    match wl {
+        WatchlistItem::Tmdb { kind, tmdb_id, .. } => {
+            let key = format!("tmdb:{}:{tmdb_id}", catalog_to_kind(*kind).path());
+            demo_tiles.get(&key).cloned()
+        }
+        WatchlistItem::Channel { key, .. } => {
+            let listing = listings
+                .values()
+                .find(|l| MediaKey::from_listing(l, None) == *key)?;
+            demo_tiles.get(&listing.id).cloned()
+        }
+    }
+}
+
+pub(crate) fn kind_to_catalog(kind: screenroom_media::tmdb::Kind) -> CatalogKind {
+    match kind {
+        screenroom_media::tmdb::Kind::Movie => CatalogKind::Movie,
+        screenroom_media::tmdb::Kind::Tv => CatalogKind::Tv,
+    }
+}
+
+pub(crate) fn catalog_to_kind(kind: CatalogKind) -> screenroom_media::tmdb::Kind {
+    match kind {
+        CatalogKind::Movie => screenroom_media::tmdb::Kind::Movie,
+        CatalogKind::Tv => screenroom_media::tmdb::Kind::Tv,
+    }
+}
+
+pub(crate) fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn watchlist_item_id(item: &WatchlistItem) -> String {
+    match item {
+        WatchlistItem::Tmdb { kind, tmdb_id, .. } => {
+            format!("watchlist:tmdb:{}:{tmdb_id}", catalog_to_kind(*kind).path())
+        }
+        WatchlistItem::Channel { key, .. } => match key {
+            MediaKey::YouTube { video_id } => format!("watchlist:yt:{video_id}"),
+            MediaKey::Tmdb { kind, id } => {
+                format!("watchlist:tmdb:{}:{id}", catalog_to_kind(*kind).path())
+            }
+            MediaKey::Listing { package, key } => format!("watchlist:listing:{package}:{key}"),
+        },
+    }
+}
+
+pub(crate) fn watchlist_item_from_entry(
+    entry: &screenroom_media::tmdb::Entry,
+    saved_at: i64,
+) -> WatchlistItem {
+    WatchlistItem::Tmdb {
+        kind: kind_to_catalog(entry.kind),
+        tmdb_id: entry.id,
+        title: entry.title.clone(),
+        year: entry.year,
+        backdrop_path: entry.backdrop_path.clone(),
+        card_backdrop_path: entry.card_backdrop_path.clone(),
+        poster_path: entry.poster_path.clone(),
+        overview: entry.overview.clone(),
+        saved_at,
+    }
+}
+
+pub(crate) fn entry_from_watchlist_tmdb(
+    item: &WatchlistItem,
+) -> Option<screenroom_media::tmdb::Entry> {
+    let WatchlistItem::Tmdb {
+        kind,
+        tmdb_id,
+        title,
+        year,
+        backdrop_path,
+        card_backdrop_path,
+        poster_path,
+        overview,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    Some(screenroom_media::tmdb::Entry {
+        kind: catalog_to_kind(*kind),
+        id: *tmdb_id,
+        title: title.clone(),
+        overview: overview.clone(),
+        backdrop_path: backdrop_path.clone(),
+        card_backdrop_path: card_backdrop_path.clone(),
+        poster_path: poster_path.clone(),
+        rating: None,
+        year: *year,
+        genres: Vec::new(),
+    })
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn listing_from_watchlist_channel(item: &WatchlistItem) -> Option<Listing> {
+    let WatchlistItem::Channel {
+        title,
+        publisher,
+        package,
+        intent,
+        artwork,
+        hero_artwork,
+        description,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    Some(Listing {
+        id: watchlist_item_id(item),
+        package: package.clone(),
+        publisher: publisher.clone(),
+        source: ListingSource::Channel(screenroom_core::rows::ChannelKey::by_display_name(
+            package,
+            "Watchlist",
+        )),
+        channel_name: Some("Watchlist".to_owned()),
+        title: title.clone(),
+        artwork: artwork.clone(),
+        description: description.clone(),
+        intent: intent.clone(),
+        played: None,
+        progress: None,
+        hero_artwork: hero_artwork.clone(),
+        catalog_kind: None,
+        release_year: None,
+        season: None,
+        episode: None,
+        episode_title: None,
+        content_rating: None,
+    })
 }
 
 fn toolbar_button(label: &str, focused: bool) -> impl IntoElement {
@@ -1509,9 +1961,8 @@ impl Render for Home {
         #[cfg(target_os = "linux")]
         let (hero, hero_palette) = match (self.navigation.route(), self.navigation.focus()) {
             (Route::Home, Focus::Shelf { item: Some(id), .. }) => self
-                .demo_heroes
-                .get(id)
-                .map(|(image, palette)| (Some(image.clone()), *palette))
+                .demo_hero_for(id)
+                .map(|(image, palette)| (Some(image), palette))
                 .unwrap_or((None, self.earth_palette)),
             _ => (None, self.earth_palette),
         };
@@ -1591,6 +2042,7 @@ impl Render for Home {
         };
         let parallax_target = self.backdrop_parallax_target(focus);
         let has_hero_stage = !matches!(hero_content, hero_stage::HeroContent::Empty);
+        let toolbar_search_focused = *focus == Focus::ToolbarSearch;
         let toolbar_apps_focused = *focus == Focus::Toolbar;
         let toolbar_settings_focused = *focus == Focus::ToolbarSettings;
         self.hero_stage.update(cx, |view, cx| {
@@ -1678,6 +2130,13 @@ impl Render for Home {
                                         .border_1()
                                         .border_color(rgba(0xffffff1c))
                                         .child(Self::home_button(
+                                            "Search",
+                                            Focus::ToolbarSearch,
+                                            toolbar_search_focused,
+                                            toolbar_button("Search", toolbar_search_focused),
+                                            cx,
+                                        ))
+                                        .child(Self::home_button(
                                             "All apps",
                                             Focus::Toolbar,
                                             toolbar_apps_focused,
@@ -1753,6 +2212,9 @@ impl Render for Home {
             })
             .when(self.drawer_open(), |view| {
                 view.child(self.render_drawer(live_accent, live_glow, route_entrance, window, cx))
+            })
+            .when(self.navigation.route() == &Route::Search, |view| {
+                view.child(self.render_search(live_accent, live_glow, route_entrance, cx))
             });
         let view = view.when_some(
             self.render_overlay(live_accent, live_shadow, route_entrance, window, cx),
@@ -1801,8 +2263,11 @@ impl Render for Home {
                 }
                 _ => None,
             };
+            let (in_watchlist, hidden) = self.details_library_flags();
             view.child(self.catalog.element(
                 self.launcher.apps(),
+                in_watchlist,
+                hidden,
                 row_title,
                 backdrop,
                 poster,

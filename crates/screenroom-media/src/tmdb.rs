@@ -182,6 +182,23 @@ impl Tmdb {
         decode(response).await
     }
 
+    /// Searches movies and TV shows, excluding people and duplicate media IDs.
+    pub async fn search_multi(&self, query: &str, limit: usize) -> Result<Vec<Entry>, Error> {
+        let query = query.trim();
+        if query.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let results: Titles = self
+            .get(
+                &["search", "multi"],
+                &[("include_adult", "false"), ("query", query)],
+            )
+            .await?;
+        let mut entries = multi_search_entries(results, limit);
+        self.hydrate_card_backdrops(&mut entries).await;
+        Ok(entries)
+    }
+
     pub async fn match_entry(
         &self,
         query: &Query<'_>,
@@ -428,6 +445,21 @@ impl Tmdb {
         .await;
         checks.into_iter().flatten().collect()
     }
+}
+
+fn multi_search_entries(results: Titles, limit: usize) -> Vec<Entry> {
+    let mut seen = HashSet::new();
+    results
+        .results
+        .into_iter()
+        .filter_map(|title| match title.media_type.as_deref()? {
+            "movie" => title.entry(Kind::Movie),
+            "tv" => title.entry(Kind::Tv),
+            _ => None,
+        })
+        .filter(|entry| seen.insert((entry.kind, entry.id)))
+        .take(limit.min(100))
+        .collect()
 }
 
 pub fn should_filter_digital_movies(spec: &TmdbRowSpec) -> bool {
@@ -1288,6 +1320,24 @@ fn normalize(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multi_search_filters_people_deduplicates_and_limits_results() {
+        let results: Titles = serde_json::from_value(serde_json::json!({"results": [
+            {"id": 12, "media_type": "person", "name": "A Person"},
+            {"id": 7, "media_type": "movie", "title": "Film", "release_date": "2020-01-01", "poster_path": "/poster.jpg", "backdrop_path": "/backdrop.jpg"},
+            {"id": 7, "media_type": "movie", "title": "Duplicate", "release_date": "2020-01-01"},
+            {"id": 7, "media_type": "tv", "name": "Series", "first_air_date": "2021-01-01"},
+            {"id": 8, "media_type": "movie", "title": "Beyond limit"}
+        ]})).unwrap();
+        let entries = multi_search_entries(results, 2);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].kind, Kind::Movie);
+        assert_eq!(entries[0].id, 7);
+        assert_eq!(entries[0].poster_path.as_deref(), Some("/poster.jpg"));
+        assert_eq!(entries[0].backdrop_path.as_deref(), Some("/backdrop.jpg"));
+        assert_eq!(entries[1].kind, Kind::Tv);
+    }
 
     #[test]
     fn exact_original_titles_need_a_year_when_remakes_collide() {
