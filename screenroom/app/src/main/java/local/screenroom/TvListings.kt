@@ -8,12 +8,12 @@ import org.json.JSONObject
 
 internal class TvListings(private val resolver: ContentResolver) {
     fun snapshot(): String {
-        val channels = JSONObject()
+        val channels = JSONArray()
         try {
-            read("channel", setOf("_id", "display_name")).let { rows ->
+            read("channel", setOf("_id", "package_name", "internal_provider_id", "display_name", "browsable")).let { rows ->
                 for (index in 0 until rows.length()) {
                     val row = rows.getJSONObject(index)
-                    if (row.has("_id")) channels.put(row.getString("_id"), row.optString("display_name"))
+                    channels.put(row)
                 }
             }
         } catch (_: RuntimeException) {

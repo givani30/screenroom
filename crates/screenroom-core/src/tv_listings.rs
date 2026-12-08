@@ -460,15 +460,13 @@ impl Program {
         } else {
             let cid = non_empty(self.channel_id)?;
             let key = if let Some(meta) = channels.by_id.get(&cid) {
-                if !meta.browsable {
-                    return None;
-                }
                 channel_name = Some(meta.display_name.clone());
                 meta.key.clone()
-            } else {
-                let legacy_name = channels.legacy_names.get(&cid).cloned()?;
+            } else if let Some(legacy_name) = channels.legacy_names.get(&cid) {
                 channel_name = Some(legacy_name.clone());
-                ChannelKey::from_metadata(package.clone(), None, Some(&legacy_name), Some(&cid))
+                ChannelKey::from_metadata(package.clone(), None, Some(legacy_name), Some(&cid))
+            } else {
+                ChannelKey::from_metadata(package.clone(), None, None, Some(&cid))
             };
             ("preview_program", ListingSource::Channel(key))
         };
@@ -671,6 +669,8 @@ mod tests {
         let parsed: ListingsSnapshot = serde_json::from_str(payload).unwrap();
         let result = parsed.into_parsed();
         assert_eq!(result.channels.len(), 2);
+        assert!(result.channels[0].browsable);
+        assert!(!result.channels[1].browsable);
         assert_eq!(
             result
                 .watch_next
@@ -685,7 +685,7 @@ mod tests {
                 .iter()
                 .map(|l| l.title.as_str())
                 .collect::<Vec<_>>(),
-            ["Dune"]
+            ["Dune", "Secret"]
         );
         assert_eq!(result.channel_listings[0].publisher, "Plex");
     }

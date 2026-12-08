@@ -14,7 +14,7 @@ use screenroom_core::launcher::Launcher;
 use screenroom_core::motion::{ColorLerp, MotionTokens, Spring1D, Spring2D, ease_out_cubic};
 use screenroom_core::navigation::{Direction, Focus, HomeNavigation, Route, Shelf};
 use screenroom_core::rows::{DEFAULT_INITIAL_ROW, RowSource, SystemRow};
-use screenroom_core::tv_listings::{ChannelMeta, Listing, ListingSource};
+use screenroom_core::tv_listings::{Listing, ListingSource};
 
 #[cfg(target_os = "android")]
 mod android;
@@ -175,8 +175,6 @@ pub(crate) struct Home {
     shelf_cards: BTreeMap<String, BTreeMap<String, shelves::CachedShelfCard>>,
     shelf_card_frame: u64,
     listings: BTreeMap<String, Listing>,
-    #[allow(dead_code)]
-    channels: Vec<ChannelMeta>,
     watch_next_ids: Vec<String>,
     channel_listing_ids: Vec<String>,
     row_metadata: BTreeMap<String, ShelfMeta>,
@@ -321,7 +319,6 @@ impl Home {
             shelf_cards: BTreeMap::new(),
             shelf_card_frame: 0,
             listings: BTreeMap::new(),
-            channels: Vec::new(),
             watch_next_ids: Vec::new(),
             channel_listing_ids: Vec::new(),
             row_metadata: BTreeMap::new(),
@@ -491,13 +488,11 @@ impl Home {
             .map(|listing| (listing.id.clone(), listing))
             .collect();
         if self.listings == listings
-            && self.channels == parsed.channels
             && self.watch_next_ids == watch_next_ids
             && self.channel_listing_ids == channel_listing_ids
         {
             return false;
         }
-        self.channels = parsed.channels;
         self.watch_next_ids = watch_next_ids;
         self.channel_listing_ids = channel_listing_ids;
         self.listings = listings;

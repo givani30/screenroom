@@ -89,10 +89,6 @@ class HomeActivity : GpuiInputActivity() {
 
     fun catalogOptions(): String = rustHost.catalogOptions()
 
-    fun readTrending(): String = rustHost.readTrending()
-
-    fun saveTrending(payload: String) = rustHost.saveTrending(payload)
-
     fun readCatalogMatches(): String = rustHost.readCatalogMatches()
 
     fun saveCatalogMatches(payload: String) = rustHost.saveCatalogMatches(payload)
@@ -100,6 +96,8 @@ class HomeActivity : GpuiInputActivity() {
     fun openStremio(kind: String, imdbId: String) = rustHost.openStremio(kind, imdbId)
 
     fun artworkCacheDir(): String = rustHost.artworkCacheDir()
+
+    fun tmdbCacheDir(): String = rustHost.tmdbCacheDir()
 
     fun loadContentArtwork(value: String): ByteArray? = rustHost.loadContentArtwork(value)
 

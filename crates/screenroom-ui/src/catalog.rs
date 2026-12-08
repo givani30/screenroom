@@ -423,7 +423,7 @@ impl Home {
 
         let mut targets: Vec<(usize, String, TmdbRowSpec)> = enabled_tmdb
             .iter()
-            .filter(|(idx, _, _)| idx.abs_diff(focused_index) <= 3)
+            .filter(|(idx, _, _)| idx.abs_diff(focused_index) <= 4)
             .cloned()
             .collect();
         if targets.is_empty() {
@@ -457,6 +457,7 @@ impl Home {
             }
 
             let row_id_req = row_id.clone();
+            let row_id_log = row_id.clone();
             let has_in_memory = self
                 .catalog
                 .rows
@@ -525,10 +526,10 @@ impl Home {
                     return Err("Set TMDB_ACCESS_TOKEN in the repository .env and rebuild");
                 };
 
-                let entries = client
-                    .fetch_row(&spec)
-                    .await
-                    .map_err(|_| "Could not refresh TMDB row")?;
+                let entries = client.fetch_row(&spec).await.map_err(|error| {
+                    log::error!("TMDB row {row_id_log} failed: {error}");
+                    "Could not refresh TMDB row"
+                })?;
                 let _ = updates.try_send(RowUpdate::Live(entries.clone()));
 
                 if let Some(dir) = cache_dir {

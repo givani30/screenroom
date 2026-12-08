@@ -209,14 +209,6 @@ class RustHost(private val activity: Activity) {
         .put("language", Locale.getDefault().toLanguageTag())
         .toString()
 
-    fun readTrending(): String =
-        activity.getSharedPreferences("tmdb-rust-v1", Activity.MODE_PRIVATE).getString("trending", null).orEmpty()
-
-    fun saveTrending(payload: String) {
-        activity.getSharedPreferences("tmdb-rust-v1", Activity.MODE_PRIVATE).edit()
-            .putString("trending", payload).apply()
-    }
-
     fun readCatalogMatches(): String =
         activity.getSharedPreferences("tmdb-rust-v1", Activity.MODE_PRIVATE).getString("matches", null).orEmpty()
 
@@ -242,6 +234,12 @@ class RustHost(private val activity: Activity) {
     }
 
     fun artworkCacheDir(): String = activity.cacheDir.resolve("rust-artwork-v1").absolutePath
+
+    fun tmdbCacheDir(): String {
+        // Row results now live in the file-backed per-query cache.
+        activity.getSharedPreferences("tmdb-rust-v1", Activity.MODE_PRIVATE).edit().remove("trending").apply()
+        return activity.cacheDir.resolve("rust-tmdb-v1").absolutePath
+    }
 
     fun loadContentArtwork(value: String): ByteArray? {
         val uri = android.net.Uri.parse(value)

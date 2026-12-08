@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use gpui::{
     BoxShadow, FontWeight, Hsla, div, linear_color_stop, linear_gradient, prelude::*, px, rems,
@@ -6,15 +6,14 @@ use gpui::{
 };
 use screenroom_core::{
     color::AmbientPalette,
+    providers::publisher_label,
     rows::{
-        DEFAULT_INITIAL_ROW, RowDefinition, RowSource, SystemRow, default_rows,
-        ensure_favorites_row, migrate_legacy_rows, reorder_row,
+        DEFAULT_INITIAL_ROW, RowDefinition, RowSource, SystemRow, TmdbMediaType, TmdbPreset,
+        default_rows, reorder_row,
     },
 };
 
 #[derive(Clone, Debug)]
-#[cfg_attr(target_os = "android", derive(serde::Deserialize, serde::Serialize))]
-#[cfg_attr(target_os = "android", serde(rename_all = "camelCase", default))]
 pub struct Preferences {
     pub compact_ui: bool,
     pub clock24: bool,
@@ -22,12 +21,6 @@ pub struct Preferences {
     pub wallpaper: String,
     pub rows: Vec<RowDefinition>,
     pub preferred_initial_row: Option<String>,
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    #[cfg_attr(target_os = "android", serde(default, skip_serializing))]
-    pub hidden_rows: BTreeSet<String>,
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    #[cfg_attr(target_os = "android", serde(default, skip_serializing))]
-    pub discovery_row_order: Vec<String>,
     pub hidden_listings: BTreeMap<String, i64>,
 }
 
@@ -40,45 +33,12 @@ impl Default for Preferences {
             wallpaper: crate::wallpapers::DEFAULT_WALLPAPER_ID.to_owned(),
             rows: default_rows(),
             preferred_initial_row: Some(DEFAULT_INITIAL_ROW.to_owned()),
-            hidden_rows: BTreeSet::new(),
-            discovery_row_order: Vec::new(),
             hidden_listings: BTreeMap::new(),
         }
     }
 }
 
 impl Preferences {
-    /// Migrates legacy `hidden_rows` / `discovery_row_order` preferences when
-    /// `rows` is empty, and ensures the Favorites system row is always present.
-    #[allow(dead_code)]
-    pub fn migrate_legacy(&mut self) {
-        if self.rows.is_empty() {
-            if !self.hidden_rows.is_empty() || !self.discovery_row_order.is_empty() {
-                self.rows = migrate_legacy_rows(&self.hidden_rows, &self.discovery_row_order);
-            } else {
-                self.rows = default_rows();
-            }
-            self.hidden_rows.clear();
-            self.discovery_row_order.clear();
-        }
-        ensure_favorites_row(&mut self.rows);
-        if self
-            .preferred_initial_row
-            .as_deref()
-            .is_some_and(str::is_empty)
-        {
-            self.preferred_initial_row = Some(DEFAULT_INITIAL_ROW.to_owned());
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn reset_rows_to_default(&mut self) {
-        self.rows = default_rows();
-        self.preferred_initial_row = Some(DEFAULT_INITIAL_ROW.to_owned());
-        self.hidden_rows.clear();
-        self.discovery_row_order.clear();
-    }
-
     pub fn reorder(&mut self, row_id: &str, forward: bool) {
         reorder_row(&mut self.rows, row_id, forward);
     }
@@ -217,17 +177,35 @@ impl Control {
                 if let Some(row) = preferences.rows.iter().find(|r| r.id == *id) {
                     let hint = match &row.source {
                         RowSource::System(SystemRow::Favorites) => {
-                            "Pinned Home apps (Left / Right to reorder)"
+                            "Built-in · Pinned Home apps".to_owned()
                         }
                         RowSource::System(SystemRow::WatchNext) => {
-                            "Android Watch Next (Left / Right to reorder)"
+                            "Built-in · Android Watch Next".to_owned()
                         }
-                        RowSource::AppChannel(_) => "App Channel (Left / Right to reorder)",
-                        RowSource::Tmdb(_) => "TMDB shelf (Left / Right to reorder)",
+                        RowSource::AppChannel(key) => format!(
+                            "{} · {}",
+                            publisher_label(&key.package_name),
+                            key.display_name.as_deref().unwrap_or("Channel")
+                        ),
+                        RowSource::Tmdb(spec) => {
+                            let preset = match spec.preset {
+                                TmdbPreset::Trending => "Trending",
+                                TmdbPreset::Popular => "Popular",
+                                TmdbPreset::TopRated => "Top Rated",
+                                TmdbPreset::Upcoming => "Upcoming",
+                                TmdbPreset::Discover => "Discover",
+                            };
+                            let media = match spec.media_type {
+                                TmdbMediaType::Movie => "Movies",
+                                TmdbMediaType::Tv => "TV",
+                                TmdbMediaType::Mixed => "Movies & TV",
+                            };
+                            format!("Built-in · TMDB {preset} {media}")
+                        }
                     };
                     (
                         row.title.clone(),
-                        Some(hint.into()),
+                        Some(hint),
                         Trailing::Pill {
                             label: if row.enabled { "Visible" } else { "Hidden" },
                             active: row.enabled,

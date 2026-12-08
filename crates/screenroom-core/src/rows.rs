@@ -275,15 +275,6 @@ pub fn default_rows() -> Vec<RowDefinition> {
             )),
         },
         RowDefinition {
-            id: "recommended-beta".into(),
-            title: "Recommended".into(),
-            enabled: true,
-            source: RowSource::AppChannel(ChannelKey::by_display_name(
-                "org.smarttube.beta",
-                "Recommended",
-            )),
-        },
-        RowDefinition {
             id: "trending-tv".into(),
             title: "Trending TV".into(),
             enabled: true,
@@ -355,15 +346,6 @@ pub fn migrate_legacy_rows(
                     enabled,
                     source: RowSource::AppChannel(ChannelKey::by_display_name(
                         "org.smarttube.stable",
-                        "Recommended",
-                    )),
-                });
-                rows.push(RowDefinition {
-                    id: "recommended-beta".into(),
-                    title: "Recommended".into(),
-                    enabled,
-                    source: RowSource::AppChannel(ChannelKey::by_display_name(
-                        "org.smarttube.beta",
                         "Recommended",
                     )),
                 });
@@ -501,7 +483,6 @@ mod tests {
                 ("favorites", true),
                 ("trending-tv", false),
                 ("recommended", true),
-                ("recommended-beta", true),
                 ("trending-movies", true),
             ]
         );

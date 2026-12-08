@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Cursor,
     sync::{Arc, LazyLock},
 };
@@ -9,8 +9,11 @@ use gpui::{Image, ImageFormat, RenderImage};
 use gpui_mobile::android::jni::{activity, with_env};
 use jni::{jni_sig, jni_str, objects::JValue};
 use screenroom_core::launcher::TvApp;
+use screenroom_core::rows::{
+    DEFAULT_INITIAL_ROW, RowDefinition, default_rows, ensure_favorites_row, migrate_legacy_rows,
+};
 use screenroom_core::tv_listings::{Listing, ListingsSnapshot, ParsedListings};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub enum HostEvent {
     Home,
@@ -68,11 +71,86 @@ struct ReportedApp {
     banner: bool,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+struct StoredPreferences {
+    compact_ui: bool,
+    clock24: bool,
+    glow: bool,
+    wallpaper: String,
+    #[serde(default)]
+    rows: Vec<RowDefinition>,
+    preferred_initial_row: Option<String>,
+    #[serde(default, skip_serializing)]
+    hidden_rows: BTreeSet<String>,
+    #[serde(default, skip_serializing)]
+    discovery_row_order: Vec<String>,
+    hidden_listings: BTreeMap<String, i64>,
+}
+
+impl Default for StoredPreferences {
+    fn default() -> Self {
+        Self {
+            compact_ui: false,
+            clock24: true,
+            glow: true,
+            wallpaper: crate::wallpapers::DEFAULT_WALLPAPER_ID.to_owned(),
+            rows: Vec::new(),
+            preferred_initial_row: Some(DEFAULT_INITIAL_ROW.to_owned()),
+            hidden_rows: BTreeSet::new(),
+            discovery_row_order: Vec::new(),
+            hidden_listings: BTreeMap::new(),
+        }
+    }
+}
+
+impl StoredPreferences {
+    fn into_preferences(self) -> crate::settings::Preferences {
+        let mut rows = if self.rows.is_empty() {
+            if !self.hidden_rows.is_empty() || !self.discovery_row_order.is_empty() {
+                migrate_legacy_rows(&self.hidden_rows, &self.discovery_row_order)
+            } else {
+                default_rows()
+            }
+        } else {
+            self.rows
+        };
+        ensure_favorites_row(&mut rows);
+        let preferred_initial_row = match self.preferred_initial_row {
+            Some(ref id) if id.trim().is_empty() => Some(DEFAULT_INITIAL_ROW.to_owned()),
+            other => other,
+        };
+        crate::settings::Preferences {
+            compact_ui: self.compact_ui,
+            clock24: self.clock24,
+            glow: self.glow,
+            wallpaper: self.wallpaper,
+            rows,
+            preferred_initial_row,
+            hidden_listings: self.hidden_listings,
+        }
+    }
+
+    fn from_preferences(prefs: &crate::settings::Preferences) -> Self {
+        Self {
+            compact_ui: prefs.compact_ui,
+            clock24: prefs.clock24,
+            glow: prefs.glow,
+            wallpaper: prefs.wallpaper.clone(),
+            rows: prefs.rows.clone(),
+            preferred_initial_row: prefs.preferred_initial_row.clone(),
+            hidden_rows: BTreeSet::new(),
+            discovery_row_order: Vec::new(),
+            hidden_listings: prefs.hidden_listings.clone(),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct LauncherSnapshot {
     apps: Vec<ReportedApp>,
     favorites: Option<Vec<String>>,
-    settings: crate::settings::Preferences,
+    settings: StoredPreferences,
 }
 
 pub struct Snapshot {
@@ -118,8 +196,7 @@ pub fn launcher_snapshot() -> Result<Snapshot, String> {
         });
     }
     apps.sort_by_cached_key(|app| (app.label.to_lowercase(), app.id.clone()));
-    let mut settings = snapshot.settings;
-    settings.migrate_legacy();
+    let settings = snapshot.settings.into_preferences();
     Ok(Snapshot {
         apps,
         artwork,
@@ -293,16 +370,6 @@ pub fn catalog_options() -> Result<String, String> {
     read_string(jni_str!("catalogOptions"))
 }
 
-#[allow(dead_code)]
-pub fn read_trending() -> Option<String> {
-    read_string(jni_str!("readTrending")).ok()
-}
-
-#[allow(dead_code)]
-pub fn save_trending(payload: &str) {
-    send_string(jni_str!("saveTrending"), payload);
-}
-
 pub fn open_stremio(kind: &str, imdb: &str) {
     if let Err(error) = with_env(|env| {
         let activity = activity(env)?;
@@ -322,7 +389,7 @@ pub fn open_stremio(kind: &str, imdb: &str) {
 }
 
 pub fn save_settings(settings: &crate::settings::Preferences) {
-    match serde_json::to_string(settings) {
+    match serde_json::to_string(&StoredPreferences::from_preferences(settings)) {
         Ok(payload) => send_string(jni_str!("saveLauncherSettings"), &payload),
         Err(error) => log::error!("Could not encode launcher settings: {error}"),
     }
@@ -389,5 +456,5 @@ pub fn artwork_cache_dir() -> Option<std::path::PathBuf> {
 }
 
 pub fn tmdb_cache_dir() -> Option<std::path::PathBuf> {
-    artwork_cache_dir().and_then(|dir| dir.parent().map(|parent| parent.join("rust-tmdb-v1")))
+    read_string(jni_str!("tmdbCacheDir")).ok().map(Into::into)
 }
