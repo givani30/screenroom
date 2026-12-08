@@ -6,11 +6,7 @@ use gpui::{
 };
 use screenroom_core::{
     color::AmbientPalette,
-    providers::publisher_label,
-    rows::{
-        DEFAULT_INITIAL_ROW, RowDefinition, RowSource, SystemRow, TmdbMediaType, TmdbPreset,
-        default_rows, reorder_row,
-    },
+    rows::{DEFAULT_INITIAL_ROW, RowDefinition, default_rows, reorder_row},
 };
 
 #[derive(Clone, Debug)]
@@ -70,9 +66,7 @@ pub enum Control {
     Wallpaper,
     Android,
     Credits,
-    Row(String),
     WallpaperPreset(&'static str),
-    RestoreHidden,
     Listings,
     Refresh,
     ChooseHome,
@@ -95,7 +89,7 @@ impl Control {
             ),
             Self::Rows => (
                 "Home rows".into(),
-                Some("Choose visibility and row order".into()),
+                Some("Manage active rows, app channels, and TMDB feeds".into()),
                 Trailing::Chevron,
             ),
             Self::Sources => (
@@ -185,73 +179,6 @@ impl Control {
                 Some("Network, display, and device preferences".into()),
                 Trailing::Chevron,
             ),
-            Self::Row(id) => {
-                if let Some(row) = preferences.rows.iter().find(|r| r.id == *id) {
-                    let hint = match &row.source {
-                        RowSource::System(SystemRow::Favorites) => {
-                            "Built-in · Pinned Home apps".to_owned()
-                        }
-                        RowSource::System(SystemRow::WatchNext) => {
-                            "Built-in · Android Watch Next".to_owned()
-                        }
-                        RowSource::AppChannel(key) => format!(
-                            "{} · {}",
-                            publisher_label(&key.package_name),
-                            key.display_name.as_deref().unwrap_or("Channel")
-                        ),
-                        RowSource::Tmdb(spec) => {
-                            let preset = match spec.preset {
-                                TmdbPreset::Trending => "Trending",
-                                TmdbPreset::Popular => "Popular",
-                                TmdbPreset::TopRated => "Top Rated",
-                                TmdbPreset::Upcoming => "Upcoming",
-                                TmdbPreset::Discover => "Discover",
-                            };
-                            let media = match spec.media_type {
-                                TmdbMediaType::Movie => "Movies",
-                                TmdbMediaType::Tv => "TV",
-                                TmdbMediaType::Mixed => "Movies & TV",
-                            };
-                            format!("Built-in · TMDB {preset} {media}")
-                        }
-                    };
-                    (
-                        row.title.clone(),
-                        Some(hint),
-                        Trailing::Pill {
-                            label: if row.enabled { "Visible" } else { "Hidden" },
-                            active: row.enabled,
-                        },
-                    )
-                } else {
-                    (
-                        id.clone(),
-                        None,
-                        Trailing::Pill {
-                            label: "Hidden",
-                            active: false,
-                        },
-                    )
-                }
-            }
-            Self::RestoreHidden => {
-                let has_hidden = !preferences.hidden_listings.is_empty();
-                (
-                    "Restore hidden Continue Watching".into(),
-                    Some(
-                        if has_hidden {
-                            "Show entries hidden from Continue Watching again"
-                        } else {
-                            "No hidden Continue Watching entries"
-                        }
-                        .into(),
-                    ),
-                    Trailing::Pill {
-                        label: if has_hidden { "Restore" } else { "None" },
-                        active: has_hidden,
-                    },
-                )
-            }
             Self::Listings => (
                 "Allow TV listings".into(),
                 Some("Read Watch Next and Android TV app channels".into()),
@@ -747,15 +674,6 @@ pub fn element(
                 )
             }))
         })
-        .when(title == "Home rows", |panel| {
-            panel.child(
-                div()
-                    .mt(rems(0.35))
-                    .text_size(rems(0.8125))
-                    .text_color(rgb(0x98a3b4))
-                    .child("Select to show or hide a row. Left and Right reorder rows."),
-            )
-        })
         .when(title == "Credits", |panel| {
             let mut lines = vec![
                 "This product uses the TMDB API but is not endorsed or certified by TMDB.".into(),
@@ -786,15 +704,6 @@ impl crate::Home {
                     .iter()
                     .chain(SYSTEM_CONTROLS)
                     .cloned()
-                    .collect(),
-            ),
-            Route::HomeRows => (
-                "Home rows",
-                self.preferences
-                    .rows
-                    .iter()
-                    .map(|row| Control::Row(row.id.clone()))
-                    .chain(std::iter::once(Control::RestoreHidden))
                     .collect(),
             ),
             Route::Sources => ("Sources", SOURCES.to_vec()),
@@ -952,15 +861,9 @@ impl crate::Home {
             }
             "up" => self.settings_select = controls[index.saturating_sub(1)].clone(),
             "down" => self.settings_select = controls[(index + 1).min(controls.len() - 1)].clone(),
-            "left" | "right" => {
-                if let Control::Row(row_id) = &self.settings_select.clone() {
-                    self.preferences.reorder(row_id, key == "right");
-                    self.apply_settings(window, cx);
-                }
-            }
+            "left" | "right" => {}
             "escape" => {
                 let previous = match self.navigation.route() {
-                    Route::HomeRows => Control::Rows,
                     Route::Sources => Control::Sources,
                     Route::HomeButton => Control::HomeButton,
                     Route::Wallpaper => Control::Wallpaper,
@@ -976,7 +879,7 @@ impl crate::Home {
             }
             "enter" => match self.settings_select.clone() {
                 Control::Favorites => self.open_drawer(Route::EditFavorites, window, cx),
-                Control::Rows => self.open_settings(Route::HomeRows, cx),
+                Control::Rows => self.open_home_rows(cx),
                 Control::Sources => self.open_settings(Route::Sources, cx),
                 Control::HomeButton => self.open_settings(Route::HomeButton, cx),
                 Control::Wallpaper => self.open_settings(Route::Wallpaper, cx),
@@ -995,18 +898,6 @@ impl crate::Home {
                 }
                 Control::Glow => {
                     self.preferences.glow = !self.preferences.glow;
-                    self.apply_settings(window, cx);
-                }
-                Control::Row(row_id) => {
-                    if let Some(row) = self.preferences.rows.iter_mut().find(|r| r.id == row_id)
-                        && !matches!(row.source, RowSource::System(SystemRow::Favorites))
-                    {
-                        row.enabled = !row.enabled;
-                    }
-                    self.apply_settings(window, cx);
-                }
-                Control::RestoreHidden => {
-                    self.preferences.restore_hidden_listings();
                     self.apply_settings(window, cx);
                 }
                 #[cfg(target_os = "android")]

@@ -209,6 +209,357 @@ impl TmdbRowSpec {
         }
         out
     }
+
+    /// Prunes `genres` to only those valid for `self.media_type` and clears
+    /// `RevenueDesc` when switching away from `Movie`.
+    pub fn retain_valid_genres(&mut self) {
+        let valid = tmdb_genres_for_media_type(self.media_type);
+        self.genres
+            .retain(|id| valid.iter().any(|opt| opt.id == *id));
+        if self.media_type != TmdbMediaType::Movie && self.sort_order == TmdbSortOrder::RevenueDesc
+        {
+            self.sort_order = TmdbSortOrder::PopularityDesc;
+        }
+    }
+
+    /// Generates a concise, natural row title from the spec.
+    pub fn suggested_title(&self) -> String {
+        let media = match self.media_type {
+            TmdbMediaType::Movie => "Movies",
+            TmdbMediaType::Tv => "TV",
+            TmdbMediaType::Mixed => "Movies & TV",
+        };
+        match self.preset {
+            TmdbPreset::Trending => format!("Trending {media}"),
+            TmdbPreset::Popular => format!("Popular {media}"),
+            TmdbPreset::TopRated => format!("Top Rated {media}"),
+            TmdbPreset::Upcoming => match self.media_type {
+                TmdbMediaType::Movie => "Upcoming Movies".into(),
+                TmdbMediaType::Tv => "On the Air TV".into(),
+                TmdbMediaType::Mixed => "Upcoming & On the Air".into(),
+            },
+            TmdbPreset::Discover => {
+                let genre_label = self.genres.first().and_then(|id| {
+                    tmdb_genres_for_media_type(self.media_type)
+                        .iter()
+                        .find(|opt| opt.id == *id)
+                        .map(|opt| opt.label)
+                });
+                let prefix = match self.sort_order {
+                    TmdbSortOrder::VoteAverageDesc => Some("Top"),
+                    TmdbSortOrder::ReleaseDateDesc => Some("New"),
+                    _ => None,
+                };
+                match (prefix, genre_label) {
+                    (Some(p), Some(g)) => format!("{p} {g} {media}"),
+                    (None, Some(g)) => format!("{g} {media}"),
+                    (Some(p), None) => format!("{p} {media}"),
+                    (None, None) => format!("Discover {media}"),
+                }
+            }
+        }
+    }
+
+    /// Compact human-readable description for Active Home Rows subtitles.
+    pub fn summary(&self) -> String {
+        let preset = match self.preset {
+            TmdbPreset::Trending => "Trending",
+            TmdbPreset::Popular => "Popular",
+            TmdbPreset::TopRated => "Top Rated",
+            TmdbPreset::Upcoming => "Upcoming",
+            TmdbPreset::Discover => "Discover",
+        };
+        let media = match self.media_type {
+            TmdbMediaType::Movie => "Movies",
+            TmdbMediaType::Tv => "TV",
+            TmdbMediaType::Mixed => "Movies & TV",
+        };
+        let mut parts = vec![format!("TMDB · {preset} {media}")];
+        if self.preset == TmdbPreset::Discover {
+            if !self.genres.is_empty() {
+                let valid = tmdb_genres_for_media_type(self.media_type);
+                let labels: Vec<&str> = self
+                    .genres
+                    .iter()
+                    .filter_map(|id| valid.iter().find(|opt| opt.id == *id).map(|opt| opt.label))
+                    .take(2)
+                    .collect();
+                if !labels.is_empty() {
+                    parts.push(labels.join(", "));
+                } else {
+                    parts.push(format!("{} genres", self.genres.len()));
+                }
+            }
+            if let Some(rating) = self.min_rating {
+                parts.push(format!("★ {rating:.1}+"));
+            }
+            if !self.watch_providers.is_empty() {
+                parts.push(format!("{} providers", self.watch_providers.len()));
+            }
+        }
+        if let Some(region) = &self.region
+            && tmdb_supports_region(self.preset, self.media_type)
+        {
+            parts.push(region.clone());
+        }
+        parts.join(" · ")
+    }
+}
+
+/// Option entry for TMDB genres and watch providers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TmdbOption {
+    pub id: u32,
+    pub label: &'static str,
+}
+
+const MOVIE_GENRES: &[TmdbOption] = &[
+    TmdbOption {
+        id: 28,
+        label: "Action",
+    },
+    TmdbOption {
+        id: 12,
+        label: "Adventure",
+    },
+    TmdbOption {
+        id: 16,
+        label: "Animation",
+    },
+    TmdbOption {
+        id: 35,
+        label: "Comedy",
+    },
+    TmdbOption {
+        id: 80,
+        label: "Crime",
+    },
+    TmdbOption {
+        id: 99,
+        label: "Documentary",
+    },
+    TmdbOption {
+        id: 18,
+        label: "Drama",
+    },
+    TmdbOption {
+        id: 10751,
+        label: "Family",
+    },
+    TmdbOption {
+        id: 14,
+        label: "Fantasy",
+    },
+    TmdbOption {
+        id: 36,
+        label: "History",
+    },
+    TmdbOption {
+        id: 27,
+        label: "Horror",
+    },
+    TmdbOption {
+        id: 10402,
+        label: "Music",
+    },
+    TmdbOption {
+        id: 9648,
+        label: "Mystery",
+    },
+    TmdbOption {
+        id: 10749,
+        label: "Romance",
+    },
+    TmdbOption {
+        id: 878,
+        label: "Sci-Fi",
+    },
+    TmdbOption {
+        id: 53,
+        label: "Thriller",
+    },
+    TmdbOption {
+        id: 10752,
+        label: "War",
+    },
+    TmdbOption {
+        id: 37,
+        label: "Western",
+    },
+];
+
+const TV_GENRES: &[TmdbOption] = &[
+    TmdbOption {
+        id: 10759,
+        label: "Action & Adventure",
+    },
+    TmdbOption {
+        id: 16,
+        label: "Animation",
+    },
+    TmdbOption {
+        id: 35,
+        label: "Comedy",
+    },
+    TmdbOption {
+        id: 80,
+        label: "Crime",
+    },
+    TmdbOption {
+        id: 99,
+        label: "Documentary",
+    },
+    TmdbOption {
+        id: 18,
+        label: "Drama",
+    },
+    TmdbOption {
+        id: 10751,
+        label: "Family",
+    },
+    TmdbOption {
+        id: 10762,
+        label: "Kids",
+    },
+    TmdbOption {
+        id: 9648,
+        label: "Mystery",
+    },
+    TmdbOption {
+        id: 10763,
+        label: "News",
+    },
+    TmdbOption {
+        id: 10764,
+        label: "Reality",
+    },
+    TmdbOption {
+        id: 10765,
+        label: "Sci-Fi & Fantasy",
+    },
+    TmdbOption {
+        id: 10766,
+        label: "Soap",
+    },
+    TmdbOption {
+        id: 10767,
+        label: "Talk",
+    },
+    TmdbOption {
+        id: 10768,
+        label: "War & Politics",
+    },
+    TmdbOption {
+        id: 37,
+        label: "Western",
+    },
+];
+
+const MIXED_GENRES: &[TmdbOption] = &[
+    TmdbOption {
+        id: 16,
+        label: "Animation",
+    },
+    TmdbOption {
+        id: 35,
+        label: "Comedy",
+    },
+    TmdbOption {
+        id: 80,
+        label: "Crime",
+    },
+    TmdbOption {
+        id: 99,
+        label: "Documentary",
+    },
+    TmdbOption {
+        id: 18,
+        label: "Drama",
+    },
+    TmdbOption {
+        id: 10751,
+        label: "Family",
+    },
+    TmdbOption {
+        id: 9648,
+        label: "Mystery",
+    },
+    TmdbOption {
+        id: 37,
+        label: "Western",
+    },
+];
+
+pub fn tmdb_genres_for_media_type(media_type: TmdbMediaType) -> &'static [TmdbOption] {
+    match media_type {
+        TmdbMediaType::Movie => MOVIE_GENRES,
+        TmdbMediaType::Tv => TV_GENRES,
+        TmdbMediaType::Mixed => MIXED_GENRES,
+    }
+}
+
+pub const TMDB_WATCH_PROVIDERS: &[TmdbOption] = &[
+    TmdbOption {
+        id: 8,
+        label: "Netflix",
+    },
+    TmdbOption {
+        id: 9,
+        label: "Prime Video",
+    },
+    TmdbOption {
+        id: 337,
+        label: "Disney+",
+    },
+    TmdbOption {
+        id: 350,
+        label: "Apple TV+",
+    },
+    TmdbOption {
+        id: 1899,
+        label: "Max",
+    },
+    TmdbOption {
+        id: 283,
+        label: "Crunchyroll",
+    },
+    TmdbOption {
+        id: 531,
+        label: "Paramount+",
+    },
+    TmdbOption {
+        id: 538,
+        label: "Plex",
+    },
+];
+
+pub fn tmdb_sort_orders_for_media_type(media_type: TmdbMediaType) -> &'static [TmdbSortOrder] {
+    const MOVIE_SORTS: &[TmdbSortOrder] = &[
+        TmdbSortOrder::PopularityDesc,
+        TmdbSortOrder::VoteAverageDesc,
+        TmdbSortOrder::ReleaseDateDesc,
+        TmdbSortOrder::RevenueDesc,
+    ];
+    const NON_MOVIE_SORTS: &[TmdbSortOrder] = &[
+        TmdbSortOrder::PopularityDesc,
+        TmdbSortOrder::VoteAverageDesc,
+        TmdbSortOrder::ReleaseDateDesc,
+    ];
+    if media_type == TmdbMediaType::Movie {
+        MOVIE_SORTS
+    } else {
+        NON_MOVIE_SORTS
+    }
+}
+
+pub fn tmdb_supports_region(preset: TmdbPreset, media_type: TmdbMediaType) -> bool {
+    match preset {
+        TmdbPreset::Trending => false,
+        TmdbPreset::Discover => true,
+        TmdbPreset::Popular | TmdbPreset::TopRated | TmdbPreset::Upcoming => {
+            media_type != TmdbMediaType::Tv
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -399,6 +750,77 @@ pub fn reorder_row(rows: &mut [RowDefinition], id: &str, forward: bool) -> bool 
     true
 }
 
+/// Generates a deterministic unique row ID (`"{prefix}-1"`, `"{prefix}-2"`, ...) not in `rows`.
+pub fn next_row_id(rows: &[RowDefinition], prefix: &str) -> String {
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("{prefix}-{n}");
+        if !rows.iter().any(|row| row.id == candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Returns whether `rows` already contains the given `SystemRow`.
+pub fn has_system_row(rows: &[RowDefinition], system: SystemRow) -> bool {
+    rows.iter()
+        .any(|row| matches!(row.source, RowSource::System(existing) if existing == system))
+}
+
+/// Finds an existing `AppChannel` row matching `key` via `ChannelKey::matches`.
+pub fn find_channel_row<'a>(
+    rows: &'a [RowDefinition],
+    key: &ChannelKey,
+) -> Option<&'a RowDefinition> {
+    rows.iter().find(|row| match &row.source {
+        RowSource::AppChannel(existing) => existing.matches(key) || key.matches(existing),
+        _ => false,
+    })
+}
+
+/// Removes row `id` unless it is `SystemRow::Favorites`, resetting `preferred_initial_row`
+/// to `DEFAULT_INITIAL_ROW` if it pointed at the removed row.
+pub fn remove_row(
+    rows: &mut Vec<RowDefinition>,
+    preferred_initial_row: &mut Option<String>,
+    id: &str,
+) -> bool {
+    let Some(index) = rows.iter().position(|row| row.id == id) else {
+        return false;
+    };
+    if matches!(rows[index].source, RowSource::System(SystemRow::Favorites)) {
+        return false;
+    }
+    rows.remove(index);
+    if preferred_initial_row.as_deref() == Some(id) {
+        *preferred_initial_row = Some(DEFAULT_INITIAL_ROW.to_owned());
+    }
+    true
+}
+
+/// Renames row `id` if `new_title` is non-empty after trimming.
+pub fn rename_row(rows: &mut [RowDefinition], id: &str, new_title: &str) -> bool {
+    let trimmed = new_title.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(row) = rows.iter_mut().find(|row| row.id == id) else {
+        return false;
+    };
+    row.title = trimmed.to_owned();
+    true
+}
+
+/// Resets `rows` and `preferred_initial_row` to the default layout.
+pub fn reset_rows_to_default(
+    rows: &mut Vec<RowDefinition>,
+    preferred_initial_row: &mut Option<String>,
+) {
+    *rows = default_rows();
+    *preferred_initial_row = Some(DEFAULT_INITIAL_ROW.to_owned());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,5 +908,107 @@ mod tests {
                 ("trending-movies", true),
             ]
         );
+    }
+
+    #[test]
+    fn row_editor_helpers_enforce_invariants() {
+        let mut rows = default_rows();
+        let mut preferred = Some("trending-movies".to_owned());
+
+        assert_eq!(next_row_id(&rows, "tmdb"), "tmdb-1");
+        assert!(has_system_row(&rows, SystemRow::Favorites));
+        assert!(has_system_row(&rows, SystemRow::WatchNext));
+
+        // Favorites cannot be removed.
+        assert!(!remove_row(&mut rows, &mut preferred, "favorites"));
+        assert!(has_system_row(&rows, SystemRow::Favorites));
+
+        // Removing the preferred starting row resets preferred_initial_row to DEFAULT_INITIAL_ROW.
+        assert!(remove_row(&mut rows, &mut preferred, "trending-movies"));
+        assert_eq!(preferred.as_deref(), Some(DEFAULT_INITIAL_ROW));
+        assert!(!remove_row(&mut rows, &mut preferred, "missing"));
+
+        // Renaming trims whitespace and rejects empty names.
+        assert!(!rename_row(&mut rows, "trending-tv", "   "));
+        assert!(rename_row(&mut rows, "trending-tv", "  Top Shows  "));
+        assert_eq!(
+            rows.iter()
+                .find(|r| r.id == "trending-tv")
+                .map(|r| r.title.as_str()),
+            Some("Top Shows")
+        );
+
+        // Channel matching deduplicates across display_name and internal_provider_id.
+        let stremio_with_pid = ChannelKey::from_metadata(
+            "com.stremio.one",
+            Some("continue"),
+            Some("Continue Watching"),
+            Some("5"),
+        );
+        assert!(find_channel_row(&rows, &stremio_with_pid).is_some());
+        let other = ChannelKey::by_display_name("com.plexapp.android", "On Deck");
+        assert!(find_channel_row(&rows, &other).is_none());
+
+        reset_rows_to_default(&mut rows, &mut preferred);
+        assert_eq!(rows, default_rows());
+        assert_eq!(preferred.as_deref(), Some(DEFAULT_INITIAL_ROW));
+    }
+
+    #[test]
+    fn tmdb_endpoint_metadata_and_genre_pruning_match_media_types() {
+        assert_eq!(
+            tmdb_sort_orders_for_media_type(TmdbMediaType::Movie),
+            &[
+                TmdbSortOrder::PopularityDesc,
+                TmdbSortOrder::VoteAverageDesc,
+                TmdbSortOrder::ReleaseDateDesc,
+                TmdbSortOrder::RevenueDesc,
+            ]
+        );
+        assert_eq!(
+            tmdb_sort_orders_for_media_type(TmdbMediaType::Tv),
+            &[
+                TmdbSortOrder::PopularityDesc,
+                TmdbSortOrder::VoteAverageDesc,
+                TmdbSortOrder::ReleaseDateDesc,
+            ]
+        );
+        assert!(!tmdb_supports_region(
+            TmdbPreset::Trending,
+            TmdbMediaType::Movie
+        ));
+        assert!(!tmdb_supports_region(
+            TmdbPreset::Popular,
+            TmdbMediaType::Tv
+        ));
+        assert!(tmdb_supports_region(
+            TmdbPreset::Popular,
+            TmdbMediaType::Movie
+        ));
+        assert!(tmdb_supports_region(
+            TmdbPreset::Discover,
+            TmdbMediaType::Tv
+        ));
+
+        let mut spec = TmdbRowSpec {
+            media_type: TmdbMediaType::Tv,
+            preset: TmdbPreset::Discover,
+            genres: vec![878, 18], // 878 is Movie Sci-Fi, 18 is Drama (valid on TV)
+            sort_order: TmdbSortOrder::RevenueDesc,
+            ..TmdbRowSpec::default()
+        };
+        spec.retain_valid_genres();
+        assert_eq!(spec.genres, vec![18]);
+        assert_eq!(spec.sort_order, TmdbSortOrder::PopularityDesc);
+        assert_eq!(spec.suggested_title(), "Drama TV");
+
+        let sci_fi_movies = TmdbRowSpec {
+            media_type: TmdbMediaType::Movie,
+            preset: TmdbPreset::Discover,
+            genres: vec![878],
+            sort_order: TmdbSortOrder::VoteAverageDesc,
+            ..TmdbRowSpec::default()
+        };
+        assert_eq!(sci_fi_movies.suggested_title(), "Top Sci-Fi Movies");
     }
 }

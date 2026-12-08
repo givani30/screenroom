@@ -13,8 +13,11 @@ use std::{
 use gpui::{Image, ImageFormat, ImageSource};
 use screenroom_core::{
     color::{AmbientPalette, extract_ambient_bgra},
-    rows::ChannelKey,
-    tv_listings::{CatalogKind, Listing, ListingSource, WatchNextType},
+    rows::{
+        ChannelKey, RowSource, TmdbMediaType, TmdbPreset, TmdbRowSpec, TmdbSortOrder,
+        tmdb_genres_for_media_type,
+    },
+    tv_listings::{CatalogKind, ChannelMeta, Listing, ListingSource, WatchNextType},
 };
 use screenroom_media::tmdb::{Details, Entry, Kind};
 
@@ -163,7 +166,93 @@ pub fn install(home: &mut Home) {
     ]);
 
     let stremio_continue = ChannelKey::by_display_name("com.stremio.one", "Continue Watching");
+    let stremio_board = ChannelKey::by_display_name("com.stremio.one", "Board");
     let smarttube_rec = ChannelKey::by_display_name("org.smarttube.stable", "Recommended");
+    let smarttube_subs = ChannelKey::by_display_name("org.smarttube.stable", "Subscriptions");
+    let plex_recent = ChannelKey::from_metadata(
+        "com.plexapp.android",
+        Some("plex_recent"),
+        Some("Recently Added Movies"),
+        Some("41"),
+    );
+    let plex_on_deck = ChannelKey::from_metadata(
+        "com.plexapp.android",
+        Some("plex_on_deck"),
+        Some("On Deck"),
+        Some("42"),
+    );
+    let jellyfin_next = ChannelKey::from_metadata(
+        "org.jellyfin.androidtv",
+        Some("jf_next"),
+        Some("Next Up"),
+        Some("51"),
+    );
+
+    home.discovered_channels = vec![
+        ChannelMeta {
+            key: stremio_continue.clone(),
+            channel_id: "10".into(),
+            package_name: "com.stremio.one".into(),
+            publisher: "Stremio".into(),
+            display_name: "Continue Watching".into(),
+            internal_provider_id: None,
+            browsable: true,
+        },
+        ChannelMeta {
+            key: stremio_board.clone(),
+            channel_id: "11".into(),
+            package_name: "com.stremio.one".into(),
+            publisher: "Stremio".into(),
+            display_name: "Board".into(),
+            internal_provider_id: None,
+            browsable: true,
+        },
+        ChannelMeta {
+            key: smarttube_rec.clone(),
+            channel_id: "20".into(),
+            package_name: "org.smarttube.stable".into(),
+            publisher: "SmartTube".into(),
+            display_name: "Recommended".into(),
+            internal_provider_id: None,
+            browsable: true,
+        },
+        ChannelMeta {
+            key: smarttube_subs.clone(),
+            channel_id: "21".into(),
+            package_name: "org.smarttube.stable".into(),
+            publisher: "SmartTube".into(),
+            display_name: "Subscriptions".into(),
+            internal_provider_id: None,
+            browsable: true,
+        },
+        ChannelMeta {
+            key: plex_recent.clone(),
+            channel_id: "41".into(),
+            package_name: "com.plexapp.android".into(),
+            publisher: "Plex".into(),
+            display_name: "Recently Added Movies".into(),
+            internal_provider_id: Some("plex_recent".into()),
+            browsable: true,
+        },
+        ChannelMeta {
+            key: plex_on_deck.clone(),
+            channel_id: "42".into(),
+            package_name: "com.plexapp.android".into(),
+            publisher: "Plex".into(),
+            display_name: "On Deck".into(),
+            internal_provider_id: Some("plex_on_deck".into()),
+            browsable: true,
+        },
+        ChannelMeta {
+            key: jellyfin_next.clone(),
+            channel_id: "51".into(),
+            package_name: "org.jellyfin.androidtv".into(),
+            publisher: "Jellyfin".into(),
+            display_name: "Next Up".into(),
+            internal_provider_id: Some("jf_next".into()),
+            browsable: true,
+        },
+    ];
 
     let listings = vec![
         listing(
@@ -309,6 +398,114 @@ pub fn install(home: &mut Home) {
                 "How tile memory, overdraw, and shader complexity govern 60 Hz frame pacing on embedded TV hardware.",
             ),
         ),
+        listing(
+            "tv:stremio:board:1",
+            ListingSource::Channel(stremio_board.clone()),
+            "com.stremio.one",
+            "Stremio",
+            "Slow Horses",
+            None,
+            None,
+            Some(2022),
+            Some("4"),
+            Some("1"),
+            Some("Identity Theft"),
+            Some(
+                "A dysfunctional team of MI5 agents and their obnoxious boss navigate espionage's smoke and mirrors.",
+            ),
+        ),
+        listing(
+            "tv:stremio:board:2",
+            ListingSource::Channel(stremio_board),
+            "com.stremio.one",
+            "Stremio",
+            "The Substance",
+            None,
+            None,
+            Some(2024),
+            None,
+            None,
+            None,
+            Some(
+                "A fading celebrity takes a black-market drug that temporarily creates a younger, better version of herself.",
+            ),
+        ),
+        listing(
+            "tv:smarttube:subs:1",
+            ListingSource::Channel(smarttube_subs.clone()),
+            "org.smarttube.stable",
+            "SmartTube",
+            "Why OLED Motion Looks Different at 24fps",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(
+                "Sample-and-hold persistence, judder, and cinematic cadence on modern living-room panels.",
+            ),
+        ),
+        listing(
+            "tv:smarttube:subs:2",
+            ListingSource::Channel(smarttube_subs),
+            "org.smarttube.stable",
+            "SmartTube",
+            "Restoring Classic 35mm Film Soundtracks",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("Optical tracks, magnetic stems, and careful dynamic-range preservation."),
+        ),
+        listing(
+            "tv:plex:recent:1",
+            ListingSource::Channel(plex_recent.clone()),
+            "com.plexapp.android",
+            "Plex",
+            "Lawrence of Arabia",
+            None,
+            None,
+            Some(1962),
+            None,
+            None,
+            None,
+            Some(
+                "The story of T.E. Lawrence, the English officer who successfully united and led the diverse Arab tribes.",
+            ),
+        ),
+        listing(
+            "tv:plex:recent:2",
+            ListingSource::Channel(plex_recent),
+            "com.plexapp.android",
+            "Plex",
+            "In the Mood for Love",
+            None,
+            None,
+            Some(2000),
+            None,
+            None,
+            None,
+            Some(
+                "Two neighbors form a bond after both suspect extramarital activities of their spouses.",
+            ),
+        ),
+        listing(
+            "tv:jellyfin:next:1",
+            ListingSource::Channel(jellyfin_next),
+            "org.jellyfin.androidtv",
+            "Jellyfin",
+            "Pachinko",
+            None,
+            None,
+            Some(2022),
+            Some("2"),
+            Some("3"),
+            Some("Chapter Eleven"),
+            Some("The hopes and dreams of a Korean immigrant family across four generations."),
+        ),
     ];
 
     home.watch_next_ids = listings
@@ -348,6 +545,7 @@ pub fn install(home: &mut Home) {
                 genres: vec!["Sci-Fi".into(), "Adventure".into(), "Drama".into()],
                 imdb_id: Some("tt15239678".into()),
                 watch_providers: vec!["Netflix".into(), "Amazon Prime Video".into()],
+                trailer_key: Some("Way9Dexny3w".into()),
             },
             cinema_art([120, 62, 18], [208, 128, 42], [44, 24, 14]),
         ),
@@ -372,6 +570,7 @@ pub fn install(home: &mut Home) {
                 genres: vec!["Sci-Fi".into(), "Mystery".into(), "Drama".into()],
                 imdb_id: Some("tt1856101".into()),
                 watch_providers: vec!["Netflix".into()],
+                trailer_key: Some("gCcx85zbxz4".into()),
             },
             cinema_art([18, 76, 102], [40, 152, 178], [16, 26, 44]),
         ),
@@ -396,6 +595,7 @@ pub fn install(home: &mut Home) {
                 genres: vec!["Drama".into(), "History".into()],
                 imdb_id: Some("tt15398776".into()),
                 watch_providers: vec!["Amazon Prime Video".into()],
+                trailer_key: Some("uYPbbksJxIg".into()),
             },
             cinema_art([136, 38, 22], [214, 98, 36], [34, 16, 18]),
         ),
@@ -420,6 +620,7 @@ pub fn install(home: &mut Home) {
                 genres: vec!["Adventure".into(), "Drama".into(), "Sci-Fi".into()],
                 imdb_id: Some("tt0816692".into()),
                 watch_providers: vec!["Netflix".into(), "Amazon Prime Video".into()],
+                trailer_key: Some("zSWdZVtXT7E".into()),
             },
             cinema_art([20, 44, 96], [68, 118, 186], [14, 22, 42]),
         ),
@@ -447,6 +648,7 @@ pub fn install(home: &mut Home) {
                 genres: vec!["Drama".into(), "War & Politics".into()],
                 imdb_id: Some("tt2788316".into()),
                 watch_providers: vec![],
+                trailer_key: None,
             },
             cinema_art([112, 24, 34], [176, 56, 52], [26, 18, 24]),
         ),
@@ -471,6 +673,7 @@ pub fn install(home: &mut Home) {
                 genres: vec!["Animation".into(), "Sci-Fi & Fantasy".into(), "Mystery".into()],
                 imdb_id: Some("tt26737616".into()),
                 watch_providers: vec!["Netflix".into()],
+                trailer_key: Some("6W1d_5N2p8w".into()),
             },
             cinema_art([22, 84, 72], [52, 162, 134], [14, 30, 34]),
         ),
@@ -495,6 +698,7 @@ pub fn install(home: &mut Home) {
                 genres: vec!["Sci-Fi & Fantasy".into(), "Drama".into()],
                 imdb_id: Some("tt19231492".into()),
                 watch_providers: vec!["Amazon Prime Video".into()],
+                trailer_key: None,
             },
             cinema_art([56, 32, 108], [116, 72, 188], [20, 16, 40]),
         ),
@@ -542,6 +746,41 @@ pub fn install(home: &mut Home) {
             cinema_art([28, 92, 64], [66, 166, 114], [16, 34, 26]),
             cinema_art([36, 78, 96], [82, 154, 182], [18, 30, 38]).0,
         ),
+        (
+            "tv:stremio:board:1",
+            cinema_art([36, 48, 72], [82, 108, 152], [16, 22, 34]),
+            cinema_art([52, 68, 96], [108, 134, 178], [20, 26, 38]).0,
+        ),
+        (
+            "tv:stremio:board:2",
+            cinema_art([124, 28, 62], [198, 62, 106], [30, 14, 24]),
+            cinema_art([96, 36, 82], [174, 74, 146], [24, 16, 28]).0,
+        ),
+        (
+            "tv:smarttube:subs:1",
+            cinema_art([24, 64, 112], [58, 132, 204], [14, 24, 42]),
+            cinema_art([44, 88, 128], [92, 164, 212], [18, 30, 44]).0,
+        ),
+        (
+            "tv:smarttube:subs:2",
+            cinema_art([98, 62, 28], [176, 118, 56], [28, 20, 14]),
+            cinema_art([112, 48, 36], [192, 92, 72], [30, 18, 16]).0,
+        ),
+        (
+            "tv:plex:recent:1",
+            cinema_art([136, 82, 24], [218, 154, 62], [36, 24, 14]),
+            cinema_art([108, 68, 28], [188, 132, 58], [30, 22, 14]).0,
+        ),
+        (
+            "tv:plex:recent:2",
+            cinema_art([104, 24, 32], [178, 52, 56], [28, 14, 16]),
+            cinema_art([82, 42, 36], [156, 88, 72], [24, 16, 16]).0,
+        ),
+        (
+            "tv:jellyfin:next:1",
+            cinema_art([24, 72, 96], [56, 144, 178], [14, 26, 36]),
+            cinema_art([48, 52, 108], [98, 106, 188], [18, 20, 38]).0,
+        ),
     ];
     for (id, (source, palette), card_source) in listing_art {
         home.demo_tiles.insert(id.into(), card_source);
@@ -588,4 +827,166 @@ pub fn install(home: &mut Home) {
     rows.insert("trending-movies".into(), movies);
     rows.insert("trending-tv".into(), shows);
     home.catalog.install_demo_rows(rows, details);
+    sync_demo_tmdb_rows(home);
+}
+
+fn demo_catalog_pool() -> Vec<Entry> {
+    vec![
+        Entry {
+            kind: Kind::Movie,
+            id: 693134,
+            title: "Dune: Part Two".into(),
+            overview: Some("Paul Atreides unites with Chani and the Fremen while seeking revenge against the conspirators who destroyed his family.".into()),
+            backdrop_path: None,
+            card_backdrop_path: None,
+            poster_path: None,
+            rating: Some(8.2),
+            year: Some(2024),
+            genres: vec!["Sci-Fi".into(), "Adventure".into(), "Drama".into()],
+        },
+        Entry {
+            kind: Kind::Movie,
+            id: 335984,
+            title: "Blade Runner 2049".into(),
+            overview: Some("A young blade runner's discovery of a long-buried secret leads him to track down former blade runner Rick Deckard.".into()),
+            backdrop_path: None,
+            card_backdrop_path: None,
+            poster_path: None,
+            rating: Some(7.9),
+            year: Some(2017),
+            genres: vec!["Sci-Fi".into(), "Mystery".into(), "Drama".into()],
+        },
+        Entry {
+            kind: Kind::Movie,
+            id: 872585,
+            title: "Oppenheimer".into(),
+            overview: Some("The story of J. Robert Oppenheimer's role in the development of the atomic bomb during World War II.".into()),
+            backdrop_path: None,
+            card_backdrop_path: None,
+            poster_path: None,
+            rating: Some(8.1),
+            year: Some(2023),
+            genres: vec!["Drama".into(), "History".into()],
+        },
+        Entry {
+            kind: Kind::Movie,
+            id: 157336,
+            title: "Interstellar".into(),
+            overview: Some("A team of explorers travels through a wormhole in space in an attempt to ensure humanity's survival.".into()),
+            backdrop_path: None,
+            card_backdrop_path: None,
+            poster_path: None,
+            rating: Some(8.4),
+            year: Some(2014),
+            genres: vec!["Adventure".into(), "Drama".into(), "Sci-Fi".into()],
+        },
+        Entry {
+            kind: Kind::Tv,
+            id: 126308,
+            title: "Shōgun".into(),
+            overview: Some("In Japan in the year 1600, Lord Yoshii Toranaga fights for his life as his enemies on the Council of Regents unite against him.".into()),
+            backdrop_path: None,
+            card_backdrop_path: None,
+            poster_path: None,
+            rating: Some(8.5),
+            year: Some(2024),
+            genres: vec!["Drama".into(), "War & Politics".into()],
+        },
+        Entry {
+            kind: Kind::Tv,
+            id: 94997,
+            title: "Pluto".into(),
+            overview: Some("When the world's seven most advanced robots and their human allies are murdered one by one, Inspector Gesicht discovers he is also in danger.".into()),
+            backdrop_path: None,
+            card_backdrop_path: None,
+            poster_path: None,
+            rating: Some(8.1),
+            year: Some(2023),
+            genres: vec!["Animation".into(), "Sci-Fi & Fantasy".into(), "Mystery".into()],
+        },
+        Entry {
+            kind: Kind::Tv,
+            id: 95396,
+            title: "Dark Matter".into(),
+            overview: Some("A physicist is abducted into an alternate version of his life and must navigate a labyrinth of realities to return home.".into()),
+            backdrop_path: None,
+            card_backdrop_path: None,
+            poster_path: None,
+            rating: Some(7.8),
+            year: Some(2024),
+            genres: vec!["Sci-Fi & Fantasy".into(), "Drama".into()],
+        },
+    ]
+}
+
+/// Builds deterministic demo entries matching `spec` for Linux row editor testing.
+pub fn entries_for_tmdb_spec(spec: &TmdbRowSpec) -> Vec<Entry> {
+    let clean = spec.sanitized();
+    let pool = demo_catalog_pool();
+    let mut entries: Vec<Entry> = pool
+        .into_iter()
+        .filter(|entry| match clean.media_type {
+            TmdbMediaType::Movie => entry.kind == Kind::Movie,
+            TmdbMediaType::Tv => entry.kind == Kind::Tv,
+            TmdbMediaType::Mixed => true,
+        })
+        .collect();
+
+    if clean.preset == TmdbPreset::Discover {
+        if !clean.genres.is_empty() {
+            let valid = tmdb_genres_for_media_type(clean.media_type);
+            let wanted: Vec<&str> = clean
+                .genres
+                .iter()
+                .filter_map(|id| valid.iter().find(|opt| opt.id == *id).map(|opt| opt.label))
+                .collect();
+            if !wanted.is_empty() {
+                entries.retain(|entry| {
+                    wanted.iter().any(|label| {
+                        entry
+                            .genres
+                            .iter()
+                            .any(|g| g.eq_ignore_ascii_case(label) || g.contains(label))
+                    })
+                });
+            }
+        }
+        if let Some(min_year) = clean.year_min {
+            entries.retain(|entry| entry.year.is_some_and(|y| y >= min_year));
+        }
+        if let Some(max_year) = clean.year_max {
+            entries.retain(|entry| entry.year.is_some_and(|y| y <= max_year));
+        }
+        if let Some(min_rating) = clean.min_rating {
+            entries.retain(|entry| entry.rating.is_some_and(|r| r >= f64::from(min_rating)));
+        }
+        match clean.sort_order {
+            TmdbSortOrder::VoteAverageDesc => {
+                entries.sort_by(|a, b| b.rating.unwrap_or(0.0).total_cmp(&a.rating.unwrap_or(0.0)))
+            }
+            TmdbSortOrder::ReleaseDateDesc => {
+                entries.sort_by(|a, b| b.year.unwrap_or(0).cmp(&a.year.unwrap_or(0)))
+            }
+            TmdbSortOrder::PopularityDesc | TmdbSortOrder::RevenueDesc => {}
+        }
+    }
+
+    entries.truncate(usize::from(clean.limit));
+    entries
+}
+
+pub fn sync_demo_tmdb_rows(home: &mut Home) {
+    let specs: Vec<(String, TmdbRowSpec)> = home
+        .preferences
+        .rows
+        .iter()
+        .filter_map(|row| match &row.source {
+            RowSource::Tmdb(spec) => Some((row.id.clone(), spec.clone())),
+            _ => None,
+        })
+        .collect();
+    for (row_id, spec) in specs {
+        home.catalog
+            .set_demo_row(row_id, entries_for_tmdb_spec(&spec));
+    }
 }

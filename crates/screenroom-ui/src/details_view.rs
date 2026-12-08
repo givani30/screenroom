@@ -19,6 +19,7 @@ pub(crate) enum DetailsAction {
     ResumeListing { id: String, publisher: String },
     PlayStremio,
     LaunchProvider { label: String, package: String },
+    WatchTrailer { youtube_key: String },
     Back,
 }
 
@@ -28,6 +29,7 @@ impl DetailsAction {
             Self::ResumeListing { publisher, .. } => format!("▶  Resume in {publisher}"),
             Self::PlayStremio => "▶  Open in Stremio".into(),
             Self::LaunchProvider { label, .. } => format!("Open in {label}"),
+            Self::WatchTrailer { .. } => "▶  Watch Trailer".into(),
             Self::Back => "‹  Back".into(),
         }
     }
@@ -208,7 +210,9 @@ pub(crate) fn render(
                                     |(index, action)| {
                                         let focused = index == model.selected_action;
                                         let label = action.label();
-                                        let primary = action.is_primary();
+                                        let primary = action.is_primary()
+                                            || (index == 0
+                                                && !matches!(action, DetailsAction::Back));
                                         let button =
                                             action_pill(&label, primary, focused, shadow_hsla);
                                         crate::modal_button(

@@ -276,6 +276,7 @@ impl Home {
             return;
         }
         self.catalog.close();
+        self.reset_home_rows_transients();
         self.navigation.home();
         self.open_drawer(Route::AppDrawer, window, cx);
     }

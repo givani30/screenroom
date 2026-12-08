@@ -123,6 +123,7 @@ pub struct Details {
     pub genres: Vec<String>,
     pub imdb_id: Option<String>,
     pub watch_providers: Vec<String>,
+    pub trailer_key: Option<String>,
 }
 
 pub struct Tmdb {
@@ -1162,6 +1163,7 @@ impl DetailsResponse {
                 .flatten()
                 .find(|id| valid_imdb(id)),
             watch_providers,
+            trailer_key: None,
         }
     }
 }

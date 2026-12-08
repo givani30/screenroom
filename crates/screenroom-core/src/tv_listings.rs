@@ -55,6 +55,96 @@ pub struct ParsedListings {
     pub channel_listings: Vec<Listing>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredChannel {
+    pub meta: ChannelMeta,
+    pub item_count: usize,
+    pub preview_titles: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderChannelGroup {
+    pub package_name: String,
+    pub publisher: String,
+    pub channels: Vec<DiscoveredChannel>,
+}
+
+/// Groups discovered Android TV preview channels by publisher package, attaching
+/// live item counts and up to 3 preview titles per channel.
+pub fn group_discovered_channels<'a, F>(
+    channels: &[ChannelMeta],
+    listings: impl IntoIterator<Item = &'a Listing>,
+    app_label: F,
+) -> Vec<ProviderChannelGroup>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    let channel_listings: Vec<&Listing> = listings
+        .into_iter()
+        .filter(|listing| matches!(listing.source, ListingSource::Channel(_)))
+        .collect();
+
+    let mut groups: BTreeMap<String, ProviderChannelGroup> = BTreeMap::new();
+    for meta in channels {
+        let mut item_count = 0usize;
+        let mut preview_titles = Vec::new();
+        for listing in &channel_listings {
+            let ListingSource::Channel(item_key) = &listing.source else {
+                continue;
+            };
+            if meta.key.matches(item_key) || item_key.matches(&meta.key) {
+                item_count += 1;
+                if preview_titles.len() < 3 && !preview_titles.iter().any(|t| t == &listing.title) {
+                    preview_titles.push(listing.title.clone());
+                }
+            }
+        }
+        if !meta.browsable && item_count == 0 {
+            continue;
+        }
+        let publisher = app_label(&meta.package_name)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| meta.publisher.clone());
+        let group =
+            groups
+                .entry(meta.package_name.clone())
+                .or_insert_with(|| ProviderChannelGroup {
+                    package_name: meta.package_name.clone(),
+                    publisher,
+                    channels: Vec::new(),
+                });
+        group.channels.push(DiscoveredChannel {
+            meta: meta.clone(),
+            item_count,
+            preview_titles,
+        });
+    }
+
+    let mut result: Vec<ProviderChannelGroup> = groups
+        .into_values()
+        .filter(|group| !group.channels.is_empty())
+        .collect();
+    for group in &mut result {
+        group.channels.sort_by(|a, b| {
+            b.item_count.cmp(&a.item_count).then_with(|| {
+                a.meta
+                    .display_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.meta.display_name.to_ascii_lowercase())
+            })
+        });
+    }
+    result.sort_by(|a, b| {
+        a.publisher
+            .to_ascii_lowercase()
+            .cmp(&b.publisher.to_ascii_lowercase())
+            .then_with(|| a.package_name.cmp(&b.package_name))
+    });
+    result
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Listing {
     pub id: String,
@@ -688,5 +778,101 @@ mod tests {
             ["Dune", "Secret"]
         );
         assert_eq!(result.channel_listings[0].publisher, "Plex");
+    }
+
+    #[test]
+    fn group_discovered_channels_groups_counts_previews_and_sorts() {
+        let plex_recent_key = ChannelKey::from_metadata(
+            "com.plexapp.android",
+            Some("recent"),
+            Some("Recently Added"),
+            Some("10"),
+        );
+        let plex_hidden_empty = ChannelKey::from_metadata(
+            "com.plexapp.android",
+            Some("hidden"),
+            Some("Hidden Empty"),
+            Some("11"),
+        );
+        let jellyfin_key = ChannelKey::from_metadata(
+            "org.jellyfin.androidtv",
+            Some("next"),
+            Some("Next Up"),
+            Some("20"),
+        );
+        let channels = vec![
+            ChannelMeta {
+                key: plex_recent_key.clone(),
+                channel_id: "10".into(),
+                package_name: "com.plexapp.android".into(),
+                publisher: "Plex".into(),
+                display_name: "Recently Added".into(),
+                internal_provider_id: Some("recent".into()),
+                browsable: true,
+            },
+            ChannelMeta {
+                key: plex_hidden_empty,
+                channel_id: "11".into(),
+                package_name: "com.plexapp.android".into(),
+                publisher: "Plex".into(),
+                display_name: "Hidden Empty".into(),
+                internal_provider_id: Some("hidden".into()),
+                browsable: false,
+            },
+            ChannelMeta {
+                key: jellyfin_key.clone(),
+                channel_id: "20".into(),
+                package_name: "org.jellyfin.androidtv".into(),
+                publisher: "Jellyfin".into(),
+                display_name: "Next Up".into(),
+                internal_provider_id: Some("next".into()),
+                browsable: true,
+            },
+        ];
+        let listings = vec![
+            sample(
+                "p1",
+                ListingSource::Channel(plex_recent_key.clone()),
+                "Dune",
+                None,
+                None,
+                None,
+                None,
+            ),
+            sample(
+                "p2",
+                ListingSource::Channel(plex_recent_key),
+                "Arrival",
+                None,
+                None,
+                None,
+                None,
+            ),
+            sample(
+                "j1",
+                ListingSource::Channel(jellyfin_key),
+                "Severance",
+                None,
+                None,
+                None,
+                None,
+            ),
+        ];
+
+        let groups = group_discovered_channels(&channels, &listings, |pkg| match pkg {
+            "org.jellyfin.androidtv" => Some("Jellyfin TV"),
+            _ => None,
+        });
+
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].publisher, "Jellyfin TV");
+        assert_eq!(groups[0].channels.len(), 1);
+        assert_eq!(groups[0].channels[0].item_count, 1);
+        assert_eq!(groups[0].channels[0].preview_titles, ["Severance"]);
+
+        assert_eq!(groups[1].publisher, "Plex");
+        assert_eq!(groups[1].channels.len(), 1);
+        assert_eq!(groups[1].channels[0].item_count, 2);
+        assert_eq!(groups[1].channels[0].preview_titles, ["Dune", "Arrival"]);
     }
 }

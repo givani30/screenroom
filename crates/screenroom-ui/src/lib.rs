@@ -1,9 +1,9 @@
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc, time::Instant};
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Image, ImageSource, KeyDownEvent, KeyUpEvent, Pixels, Point,
-    Render, ScrollHandle, Subscription, Window, WindowOptions, div, linear_color_stop,
-    linear_gradient, point, prelude::*, px, rems, rgb, rgba,
+    App, Context, Entity, FocusHandle, Focusable, Image, ImageSource, KeyDownEvent, KeyUpEvent,
+    Pixels, Point, Render, ScrollHandle, Subscription, Window, WindowOptions, div,
+    linear_color_stop, linear_gradient, point, prelude::*, px, rems, rgb, rgba,
 };
 use gpui_kit::component::{
     Root, Theme, ThemeMode,
@@ -27,6 +27,7 @@ mod details_view;
 mod drawer;
 mod hero;
 mod hero_stage;
+mod home_rows;
 mod layout;
 mod modals;
 mod settings;
@@ -163,6 +164,9 @@ pub(crate) struct Home {
     preferences: settings::Preferences,
     settings_select: settings::Control,
     settings_scroll: ScrollHandle,
+    home_rows: home_rows::HomeRowsState,
+    row_name_input: Entity<InputState>,
+    _row_name_events: Subscription,
     clock: Entity<Clock>,
     select_press: Option<(Instant, Focus)>,
     long_press_task: Option<gpui::Task<()>>,
@@ -179,6 +183,7 @@ pub(crate) struct Home {
     listings: BTreeMap<String, Listing>,
     watch_next_ids: Vec<String>,
     channel_listing_ids: Vec<String>,
+    discovered_channels: Vec<screenroom_core::tv_listings::ChannelMeta>,
     row_metadata: BTreeMap<String, ShelfMeta>,
     catalog: catalog::Catalog,
     #[cfg(target_os = "android")]
@@ -224,6 +229,24 @@ impl Home {
             }
             cx.notify();
         });
+        let row_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Row title"));
+        let row_name_events =
+            cx.subscribe_in(&row_name_input, window, |home, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    match home.navigation.route() {
+                        Route::RenameRow(_) => home.commit_row_rename(window, cx),
+                        Route::TmdbRowEditor(_) => home.commit_tmdb_name_edit(window, cx),
+                        _ => {}
+                    }
+                }
+                #[cfg(target_os = "android")]
+                match event {
+                    InputEvent::Focus => gpui_mobile::show_keyboard(),
+                    InputEvent::Blur => gpui_mobile::hide_keyboard(),
+                    _ => {}
+                }
+                cx.notify();
+            });
         let activation = cx.observe_window_activation(window, |home, window, _cx| {
             if !window.is_window_active() {
                 home.cancel_long_press();
@@ -250,6 +273,7 @@ impl Home {
                         let _ = home.update(cx, |home, cx| match event {
                             android::HostEvent::Home => {
                                 home.catalog.close();
+                                home.reset_home_rows_transients();
                                 home.overlay = modals::OverlayState::None;
                                 home.navigation.home();
                                 home.cancel_long_press();
@@ -336,6 +360,9 @@ impl Home {
             preferences: settings::Preferences::default(),
             settings_select: settings::Control::Favorites,
             settings_scroll: ScrollHandle::new(),
+            home_rows: home_rows::HomeRowsState::default(),
+            row_name_input,
+            _row_name_events: row_name_events,
             clock: cx.new(Clock::new),
             select_press: None,
             long_press_task: None,
@@ -352,6 +379,7 @@ impl Home {
             listings: BTreeMap::new(),
             watch_next_ids: Vec::new(),
             channel_listing_ids: Vec::new(),
+            discovered_channels: Vec::new(),
             row_metadata: BTreeMap::new(),
             catalog: catalog::Catalog::default(),
             #[cfg(target_os = "android")]
@@ -387,6 +415,10 @@ impl Home {
                     ("com.amazon.amazonvideo.livingroom", "Prime Video"),
                     ("com.netflix.ninja", "Netflix"),
                     ("com.stremio.one", "Stremio"),
+                    ("org.smarttube.stable", "SmartTube"),
+                    ("org.jellyfin.androidtv", "Jellyfin"),
+                    ("com.plexapp.android", "Plex"),
+                    ("com.disney.disneyplus", "Disney+"),
                     ("prime", "Prime Video (Fixture)"),
                     ("screenroom", "Screenroom"),
                     ("screenroom-preview", "Screenroom Preview"),
@@ -521,11 +553,13 @@ impl Home {
         if self.listings == listings
             && self.watch_next_ids == watch_next_ids
             && self.channel_listing_ids == channel_listing_ids
+            && self.discovered_channels == parsed.channels
         {
             return false;
         }
         self.watch_next_ids = watch_next_ids;
         self.channel_listing_ids = channel_listing_ids;
+        self.discovered_channels = parsed.channels;
         self.listings = listings;
         self.catalog.invalidate_artwork_matches();
         true
@@ -741,6 +775,28 @@ impl Home {
             return;
         }
         if key == "enter" && self.suppress_enter_until_up {
+            cx.stop_propagation();
+            return;
+        }
+        if self.home_rows_open() {
+            if self
+                .row_name_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            {
+                if matches!(key, "up" | "down" | "escape") {
+                    self.home_rows_key(key, window, cx);
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            if key != "enter" {
+                self.home_rows_key(key, window, cx);
+            } else if !event.is_held {
+                self.select_press
+                    .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
+            }
             cx.stop_propagation();
             return;
         }
@@ -1201,6 +1257,19 @@ impl Home {
     }
 
     pub(crate) fn activate_pressed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.home_rows_open() {
+            if !self
+                .row_name_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+                && self.select_press.take().is_some()
+            {
+                self.home_rows_key("enter", window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.settings_controls().is_some() {
             if self.select_press.take().is_some() {
                 self.settings_key("enter", window, cx);
@@ -1267,6 +1336,10 @@ impl Home {
                 android::launch_app(&package);
                 #[cfg(target_os = "linux")]
                 log::info!("Launch fixture provider {package}");
+            }
+            details_view::DetailsAction::WatchTrailer { youtube_key } => {
+                self.catalog
+                    .launch_trailer(&youtube_key, self.launcher.apps());
             }
             details_view::DetailsAction::Back => {
                 self.navigation.back();
@@ -1683,9 +1756,20 @@ impl Render for Home {
             );
             view.child(panel)
         });
+        let view = view.when_some(
+            self.render_home_rows(live_accent, live_glow, route_entrance, window, cx),
+            |view, panel| view.child(panel),
+        );
         view.when_some(details_artwork, |view, (backdrop, poster, palette)| {
+            let row_title = match self.navigation.focus() {
+                Focus::Shelf { row, .. } => {
+                    self.row_metadata.get(row).map(|meta| meta.title.as_str())
+                }
+                _ => None,
+            };
             view.child(self.catalog.element(
                 self.launcher.apps(),
+                row_title,
                 backdrop,
                 poster,
                 palette,

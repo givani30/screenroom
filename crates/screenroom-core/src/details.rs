@@ -112,6 +112,29 @@ pub fn match_installed_providers(
     matched
 }
 
+/// Validates a YouTube video ID (`[A-Za-z0-9_-]{11}`).
+pub fn is_valid_youtube_key(key: &str) -> bool {
+    key.len() == 11
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// Preferred trailer playback apps in priority order.
+pub const TRAILER_APPS: &[(&str, &str)] = &[
+    ("SmartTube", "org.smarttube.stable"),
+    ("SmartTube", "org.smarttube.beta"),
+    ("YouTube", "com.google.android.youtube.tv"),
+];
+
+/// Returns the highest-priority installed trailer playback app `(label, package)`.
+pub fn preferred_trailer_app(installed_apps: &[TvApp]) -> Option<(&'static str, &'static str)> {
+    TRAILER_APPS
+        .iter()
+        .copied()
+        .find(|(_, package)| installed_apps.iter().any(|app| app.id == *package))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,5 +243,38 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn youtube_key_validation_and_trailer_app_priority() {
+        assert!(is_valid_youtube_key("Way9Dexny3w"));
+        assert!(is_valid_youtube_key("6W1d_5N2p8w"));
+        assert!(!is_valid_youtube_key("too_short"));
+        assert!(!is_valid_youtube_key("bad/char!12"));
+
+        let youtube_only = vec![TvApp {
+            id: "com.google.android.youtube.tv".into(),
+            label: "YouTube".into(),
+        }];
+        assert_eq!(
+            preferred_trailer_app(&youtube_only),
+            Some(("YouTube", "com.google.android.youtube.tv"))
+        );
+
+        let with_smarttube = vec![
+            TvApp {
+                id: "com.google.android.youtube.tv".into(),
+                label: "YouTube".into(),
+            },
+            TvApp {
+                id: "org.smarttube.stable".into(),
+                label: "SmartTube".into(),
+            },
+        ];
+        assert_eq!(
+            preferred_trailer_app(&with_smarttube),
+            Some(("SmartTube", "org.smarttube.stable"))
+        );
+        assert_eq!(preferred_trailer_app(&[]), None);
     }
 }

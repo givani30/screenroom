@@ -12,7 +12,10 @@ use gpui::Task;
 use gpui::{Context, ImageSource, ScrollHandle, Window, px};
 use screenroom_core::{
     color::AmbientPalette,
-    details::{editorial_metadata_line, match_installed_providers},
+    details::{
+        editorial_metadata_line, is_valid_youtube_key, match_installed_providers,
+        preferred_trailer_app,
+    },
     launcher::TvApp,
     navigation::Route,
 };
@@ -107,6 +110,28 @@ impl Catalog {
         self.rebuild_index();
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn set_demo_row(&mut self, row_id: String, entries: Vec<Entry>) {
+        self.rows.insert(row_id, entries);
+        self.rebuild_index();
+    }
+
+    pub fn remove_row(&mut self, row_id: &str) {
+        self.rows.remove(row_id);
+        self.rebuild_index();
+        #[cfg(target_os = "android")]
+        {
+            self.row_states.remove(row_id);
+            self.in_flight_rows.remove(row_id);
+            self.row_tasks.remove(row_id);
+            self.pruned_cache = false;
+        }
+    }
+
+    pub fn invalidate_row(&mut self, row_id: &str) {
+        self.remove_row(row_id);
+    }
+
     #[cfg(target_os = "android")]
     pub fn invalidate_rows(&mut self) {
         self.row_states.clear();
@@ -177,31 +202,93 @@ impl Catalog {
             });
         }
         let stremio_installed = installed_apps.iter().any(|app| app.id == "com.stremio.one");
+        let listing_is_stremio = self
+            .details_listing
+            .as_ref()
+            .is_some_and(|(_, publisher)| publisher.eq_ignore_ascii_case("Stremio"));
+        let mut added_stremio = false;
         if stremio_installed
+            && !listing_is_stremio
             && self
                 .details
                 .as_ref()
                 .is_some_and(|details| details.imdb_id.is_some())
         {
             actions.push(DetailsAction::PlayStremio);
+            added_stremio = true;
         }
         if let Some(details) = &self.details {
             for (label, package) in
                 match_installed_providers(&details.watch_providers, installed_apps)
             {
-                // Skip duplicating the publisher if already offered as Resume.
+                // Skip duplicating the publisher if already offered as Resume or Stremio CTA.
                 if self
                     .details_listing
                     .as_ref()
                     .is_some_and(|(_, pub_name)| pub_name.eq_ignore_ascii_case(&label))
+                    || (added_stremio && package == "com.stremio.one")
                 {
                     continue;
                 }
                 actions.push(DetailsAction::LaunchProvider { label, package });
             }
+            if let Some(youtube_key) = details
+                .trailer_key
+                .as_deref()
+                .filter(|key| is_valid_youtube_key(key))
+            {
+                actions.push(DetailsAction::WatchTrailer {
+                    youtube_key: youtube_key.to_owned(),
+                });
+            }
         }
         actions.push(DetailsAction::Back);
         actions
+    }
+
+    pub fn launch_trailer(&self, youtube_key: &str, installed_apps: &[TvApp]) {
+        if !is_valid_youtube_key(youtube_key) {
+            return;
+        }
+        let preferred = preferred_trailer_app(installed_apps);
+        let url = format!("https://www.youtube.com/watch?v={youtube_key}");
+        #[cfg(target_os = "android")]
+        {
+            // Weaker model #1 will swap this to `android::launch_trailer(youtube_key)`
+            // for full system-intent fallback when neither SmartTube nor YouTube is installed.
+            if let Some((publisher, package)) = preferred {
+                let listing = Listing {
+                    id: format!("trailer:{youtube_key}"),
+                    package: package.to_owned(),
+                    publisher: publisher.to_owned(),
+                    source: screenroom_core::tv_listings::ListingSource::WatchNext(
+                        screenroom_core::tv_listings::WatchNextType::New,
+                    ),
+                    channel_name: None,
+                    title: "Trailer".to_owned(),
+                    artwork: None,
+                    description: None,
+                    intent: Some(url),
+                    played: None,
+                    progress: None,
+                    hero_artwork: Vec::new(),
+                    catalog_kind: None,
+                    release_year: None,
+                    season: None,
+                    episode: None,
+                    episode_title: None,
+                    content_rating: None,
+                };
+                android::launch_listing(&listing);
+            } else {
+                log::warn!("No SmartTube/YouTube package installed for trailer {youtube_key}");
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let target = preferred.map_or("system view intent", |(label, _)| label);
+            log::info!("Watch trailer via {target}: {url}");
+        }
     }
 
     pub fn move_details_focus(&mut self, key: &str, installed_apps: &[TvApp]) {
@@ -249,6 +336,7 @@ impl Catalog {
     pub fn element(
         &self,
         installed_apps: &[TvApp],
+        row_title: Option<&str>,
         backdrop: ImageSource,
         poster: Option<ImageSource>,
         palette: AmbientPalette,
@@ -264,10 +352,12 @@ impl Catalog {
                 let details = self.details.as_ref();
                 let eyebrow = if let Some((_, publisher)) = &self.details_listing {
                     format!("Continue Watching  ·  {publisher}")
+                } else if let Some(row_title) = row_title.filter(|t| !t.trim().is_empty()) {
+                    row_title.to_owned()
                 } else {
                     match entry.kind {
-                        Kind::Movie => "Trending Movie".into(),
-                        Kind::Tv => "Trending Series".into(),
+                        Kind::Movie => "Movie".into(),
+                        Kind::Tv => "Series".into(),
                     }
                 };
                 let genres = details
@@ -418,6 +508,21 @@ impl Home {
             .collect();
 
         if enabled_tmdb.is_empty() {
+            if !self.catalog.pruned_cache {
+                self.catalog.pruned_cache = true;
+                runtime.spawn(async move {
+                    if let Some(dir) = tokio::task::spawn_blocking(android::tmdb_cache_dir)
+                        .await
+                        .ok()
+                        .flatten()
+                    {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = RowCache::prune_orphans(&dir, &HashSet::new());
+                        })
+                        .await;
+                    }
+                });
+            }
             return;
         }
 
@@ -810,5 +915,93 @@ impl Home {
                 }
             });
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_details(trailer_key: Option<&str>) -> Details {
+        Details {
+            runtime_minutes: Some(120),
+            last_episode_runtime: false,
+            seasons: None,
+            tagline: None,
+            genres: vec!["Sci-Fi".into()],
+            imdb_id: Some("tt15239678".into()),
+            watch_providers: vec!["Netflix".into(), "Stremio".into()],
+            trailer_key: trailer_key.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn details_actions_gate_stremio_deduplicate_resume_and_include_valid_trailer() {
+        let mut catalog = Catalog {
+            details: Some(sample_details(Some("Way9Dexny3w"))),
+            details_listing: Some(("tv:stremio:1".into(), "Stremio".into())),
+            ..Catalog::default()
+        };
+        let apps_with_stremio = vec![
+            TvApp {
+                id: "com.stremio.one".into(),
+                label: "Stremio".into(),
+            },
+            TvApp {
+                id: "com.netflix.ninja".into(),
+                label: "Netflix".into(),
+            },
+        ];
+        // Resume in Stremio is already present, so PlayStremio is not duplicated.
+        assert_eq!(
+            catalog.actions(&apps_with_stremio),
+            vec![
+                DetailsAction::ResumeListing {
+                    id: "tv:stremio:1".into(),
+                    publisher: "Stremio".into(),
+                },
+                DetailsAction::LaunchProvider {
+                    label: "Netflix".into(),
+                    package: "com.netflix.ninja".into(),
+                },
+                DetailsAction::WatchTrailer {
+                    youtube_key: "Way9Dexny3w".into(),
+                },
+                DetailsAction::Back,
+            ]
+        );
+
+        // Without Stremio installed, TMDB details fall back to installed providers + trailer.
+        catalog.details_listing = None;
+        let apps_without_stremio = vec![TvApp {
+            id: "com.netflix.ninja".into(),
+            label: "Netflix".into(),
+        }];
+        assert_eq!(
+            catalog.actions(&apps_without_stremio),
+            vec![
+                DetailsAction::LaunchProvider {
+                    label: "Netflix".into(),
+                    package: "com.netflix.ninja".into(),
+                },
+                DetailsAction::WatchTrailer {
+                    youtube_key: "Way9Dexny3w".into(),
+                },
+                DetailsAction::Back,
+            ]
+        );
+
+        // Invalid trailer keys are filtered out.
+        catalog.details = Some(sample_details(Some("invalid")));
+        assert_eq!(
+            catalog.actions(&apps_without_stremio),
+            vec![
+                DetailsAction::LaunchProvider {
+                    label: "Netflix".into(),
+                    package: "com.netflix.ninja".into(),
+                },
+                DetailsAction::Back,
+            ]
+        );
     }
 }
