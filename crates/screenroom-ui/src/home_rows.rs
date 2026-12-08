@@ -33,7 +33,7 @@ pub(crate) enum HomeRowsFocus {
 
 impl Default for HomeRowsFocus {
     fn default() -> Self {
-        Self::AddWatchNext
+        Self::AddTmdb
     }
 }
 
@@ -199,7 +199,7 @@ impl Home {
             .preferences
             .rows
             .first()
-            .map_or(HomeRowsFocus::AddWatchNext, |row| {
+            .map_or(HomeRowsFocus::AddTmdb, |row| {
                 HomeRowsFocus::ActiveRow(row.id.clone())
             });
         self.home_rows.scroll.scroll_to_item(0);
@@ -230,10 +230,14 @@ impl Home {
         }
         // ADD ROWS heading + BUILT-IN subheading
         idx += 2;
-        targets.push((HomeRowsFocus::AddWatchNext, idx));
-        idx += 1;
-        targets.push((HomeRowsFocus::AddFavorites, idx));
-        idx += 1;
+        if !has_system_row(&self.preferences.rows, SystemRow::WatchNext) {
+            targets.push((HomeRowsFocus::AddWatchNext, idx));
+            idx += 1;
+        }
+        if !has_system_row(&self.preferences.rows, SystemRow::Favorites) {
+            targets.push((HomeRowsFocus::AddFavorites, idx));
+            idx += 1;
+        }
         targets.push((HomeRowsFocus::AddTmdb, idx));
         idx += 1;
         // EXTERNAL APP PROVIDERS subheading
@@ -671,7 +675,7 @@ impl Home {
                             .preferences
                             .rows
                             .get(old_idx.min(self.preferences.rows.len().saturating_sub(1)))
-                            .map_or(HomeRowsFocus::AddWatchNext, |r| {
+                            .map_or(HomeRowsFocus::AddTmdb, |r| {
                                 HomeRowsFocus::ActiveRow(r.id.clone())
                             });
                         self.home_rows.focus = next_focus;
@@ -756,7 +760,7 @@ impl Home {
                         .preferences
                         .rows
                         .first()
-                        .map_or(HomeRowsFocus::AddWatchNext, |r| {
+                        .map_or(HomeRowsFocus::AddTmdb, |r| {
                             HomeRowsFocus::ActiveRow(r.id.clone())
                         });
                     self.apply_settings(window, cx);
@@ -1170,48 +1174,52 @@ impl Home {
         let panel = panel
             .child(section_heading("ADD ROWS"))
             .child(subsection_heading("BUILT-IN"))
-            .child(div().flex_none().max_w(rems(46.0)).child(modal_button(
-                "add-row:watch-next",
-                self.home_rows.focus == HomeRowsFocus::AddWatchNext,
-                editor_row_card(
-                    "Continue Watching",
-                    Some("Android TV Watch Next & resume queue"),
-                    None,
-                    None,
-                    &[],
-                    if watch_next_added { "Added" } else { "+ Add" },
-                    watch_next_added,
-                    watch_next_added,
+            .when(!watch_next_added, |panel| {
+                panel.child(div().flex_none().max_w(rems(46.0)).child(modal_button(
+                    "add-row:watch-next",
                     self.home_rows.focus == HomeRowsFocus::AddWatchNext,
-                    accent,
-                ),
-                cx,
-                |home, window, cx| {
-                    home.home_rows.focus = HomeRowsFocus::AddWatchNext;
-                    home.home_rows_main_key("enter", window, cx);
-                },
-            )))
-            .child(div().flex_none().max_w(rems(46.0)).child(modal_button(
-                "add-row:favorites",
-                self.home_rows.focus == HomeRowsFocus::AddFavorites,
-                editor_row_card(
-                    "Favorites",
-                    Some("Pinned Home apps shelf"),
-                    None,
-                    None,
-                    &[],
-                    if favorites_added { "Added" } else { "+ Add" },
-                    favorites_added,
-                    favorites_added,
+                    editor_row_card(
+                        "Continue Watching",
+                        Some("Android TV Watch Next & resume queue"),
+                        None,
+                        None,
+                        &[],
+                        "+ Add",
+                        false,
+                        false,
+                        self.home_rows.focus == HomeRowsFocus::AddWatchNext,
+                        accent,
+                    ),
+                    cx,
+                    |home, window, cx| {
+                        home.home_rows.focus = HomeRowsFocus::AddWatchNext;
+                        home.home_rows_main_key("enter", window, cx);
+                    },
+                )))
+            })
+            .when(!favorites_added, |panel| {
+                panel.child(div().flex_none().max_w(rems(46.0)).child(modal_button(
+                    "add-row:favorites",
                     self.home_rows.focus == HomeRowsFocus::AddFavorites,
-                    accent,
-                ),
-                cx,
-                |home, window, cx| {
-                    home.home_rows.focus = HomeRowsFocus::AddFavorites;
-                    home.home_rows_main_key("enter", window, cx);
-                },
-            )))
+                    editor_row_card(
+                        "Favorites",
+                        Some("Pinned Home apps shelf"),
+                        None,
+                        None,
+                        &[],
+                        "+ Add",
+                        false,
+                        false,
+                        self.home_rows.focus == HomeRowsFocus::AddFavorites,
+                        accent,
+                    ),
+                    cx,
+                    |home, window, cx| {
+                        home.home_rows.focus = HomeRowsFocus::AddFavorites;
+                        home.home_rows_main_key("enter", window, cx);
+                    },
+                )))
+            })
             .child(div().flex_none().max_w(rems(46.0)).child(modal_button(
                 "add-row:tmdb",
                 self.home_rows.focus == HomeRowsFocus::AddTmdb,
@@ -1235,10 +1243,18 @@ impl Home {
             )))
             .child(subsection_heading("EXTERNAL APP PROVIDERS"));
 
+        let empty_providers_msg = {
+            #[cfg(target_os = "android")]
+            if self.listings_permission_denied {
+                "TV listings permission is off. Allow access in Settings → Sources."
+            } else {
+                "No external app channels discovered yet. Check Settings → Sources → Allow TV listings."
+            }
+            #[cfg(not(target_os = "android"))]
+            "No external app channels discovered yet. Check Settings → Sources → Allow TV listings."
+        };
         let panel = if groups.is_empty() {
-            panel.child(empty_notice(
-                "No external app channels discovered yet. Check Settings → Sources → Allow TV listings.",
-            ))
+            panel.child(empty_notice(empty_providers_msg))
         } else {
             panel.children(groups.iter().map(|group| {
                 let focused =

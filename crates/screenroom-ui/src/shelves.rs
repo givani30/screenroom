@@ -363,6 +363,7 @@ impl Home {
                 let provider = meta.and_then(|m| m.subtitle.clone());
                 let is_favorites = meta.is_some_and(|m| m.kind == ShelfRowKind::Favorites);
                 let is_watch_next = meta.is_some_and(|m| m.kind == ShelfRowKind::WatchNext);
+                let empty_message = meta.and_then(|m| m.empty_message.clone());
                 let row_focus = match &focus {
                     Focus::Shelf { row, item } if row == &shelf.id => Some(item.as_deref()),
                     _ => None,
@@ -398,33 +399,36 @@ impl Home {
                     .flex_none()
                     .pt(rems(layout::SHELF_ROW_TOP_PAD_REM))
                     .when(shelf_opacity < 0.995, |row| row.opacity(shelf_opacity))
-                    .when(!shelf.items.is_empty(), |shelf| {
-                        shelf.child(
-                            div()
-                                .px(rems(0.5))
-                                .flex()
-                                .items_center()
-                                .gap(rems(0.5625))
-                                .text_size(rems(0.9375))
-                                .line_height(rems(layout::SHELF_HEADING_LINE_HEIGHT_REM))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(if row_active {
-                                    rgb(0xf4f2ee)
-                                } else {
-                                    rgb(0xc6cdd8)
-                                })
-                                .child(label.to_owned())
-                                .when_some(provider, |heading, provider| {
-                                    heading.child(
-                                        div()
-                                            .text_size(rems(0.6875))
-                                            .font_weight(gpui::FontWeight::NORMAL)
-                                            .text_color(rgb(0x9ca6b6))
-                                            .child(provider),
-                                    )
-                                }),
-                        )
-                    })
+                    .when(
+                        !shelf.items.is_empty() || empty_message.is_some(),
+                        |shelf| {
+                            shelf.child(
+                                div()
+                                    .px(rems(0.5))
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(0.5625))
+                                    .text_size(rems(0.9375))
+                                    .line_height(rems(layout::SHELF_HEADING_LINE_HEIGHT_REM))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if row_active {
+                                        rgb(0xf4f2ee)
+                                    } else {
+                                        rgb(0xc6cdd8)
+                                    })
+                                    .child(label.to_owned())
+                                    .when_some(provider, |heading, provider| {
+                                        heading.child(
+                                            div()
+                                                .text_size(rems(0.6875))
+                                                .font_weight(gpui::FontWeight::NORMAL)
+                                                .text_color(rgb(0x9ca6b6))
+                                                .child(provider),
+                                        )
+                                    }),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .id(shelf.id.clone())
@@ -441,30 +445,48 @@ impl Home {
                                 row.track_scroll(scroll)
                             })
                             .when(shelf.items.is_empty(), |row| {
-                                let empty_target = Focus::Shelf {
-                                    row: shelf.id.clone(),
-                                    item: None,
-                                };
-                                let elevation = focus_elevation(&self.focus_springs, &empty_target)
-                                    .unwrap_or(0.0);
-                                row.child(Self::home_button(
-                                    "Choose favorites",
-                                    empty_target,
-                                    row_focus == Some(None),
-                                    card(
+                                if is_favorites {
+                                    let empty_target = Focus::Shelf {
+                                        row: shelf.id.clone(),
+                                        item: None,
+                                    };
+                                    let elevation =
+                                        focus_elevation(&self.focus_springs, &empty_target)
+                                            .unwrap_or(0.0);
+                                    row.child(Self::home_button(
                                         "Choose favorites",
+                                        empty_target,
                                         row_focus == Some(None),
-                                        CardKind::Action,
-                                        None,
-                                        None,
-                                        None,
-                                        elevation,
-                                        live_shadow,
-                                        rem_px,
-                                        scale_factor,
-                                    ),
-                                    cx,
-                                ))
+                                        card(
+                                            "Choose favorites",
+                                            row_focus == Some(None),
+                                            CardKind::Action,
+                                            None,
+                                            None,
+                                            None,
+                                            elevation,
+                                            live_shadow,
+                                            rem_px,
+                                            scale_factor,
+                                        ),
+                                        cx,
+                                    ))
+                                } else {
+                                    let label =
+                                        empty_message.as_deref().unwrap_or("No items available");
+                                    row.child(
+                                        div()
+                                            .rounded(rems(0.625))
+                                            .border_1()
+                                            .border_color(rgba(0xffffff14))
+                                            .bg(rgba(0x141a24b8))
+                                            .px(rems(1.1))
+                                            .py(rems(0.85))
+                                            .text_size(rems(0.875))
+                                            .text_color(rgb(0x9ca6b6))
+                                            .child(label.to_owned()),
+                                    )
+                                }
                             })
                             .children(shelf.items.iter().enumerate().map(|(index, item)| {
                                 let focused = row_focus == Some(Some(item.as_str()));

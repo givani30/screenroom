@@ -233,6 +233,25 @@ class RustHost(private val activity: Activity) {
         openActivity(intent)
     }
 
+    fun launchTrailer(youtubeKey: String) = activity.runOnUiThread {
+        if (!youtubeKey.matches(Regex("[A-Za-z0-9_-]{11}"))) return@runOnUiThread
+        val uri = android.net.Uri.parse("https://www.youtube.com/watch?v=$youtubeKey")
+        val packages = listOf(
+            "org.smarttube.stable",
+            "org.smarttube.beta",
+            "com.google.android.youtube.tv",
+        )
+        for (packageId in packages) {
+            val installed = runCatching {
+                activity.packageManager.getPackageInfo(packageId, 0)
+            }.isSuccess
+            if (installed && openActivity(Intent(Intent.ACTION_VIEW, uri).setPackage(packageId)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))) return@runOnUiThread
+        }
+        // Let Android offer an installed browser or video handler as a final fallback.
+        openActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+
     fun artworkCacheDir(): String = activity.cacheDir.resolve("rust-artwork-v1").absolutePath
 
     fun tmdbCacheDir(): String {

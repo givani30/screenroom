@@ -95,6 +95,8 @@ class HomeActivity : GpuiInputActivity() {
 
     fun openStremio(kind: String, imdbId: String) = rustHost.openStremio(kind, imdbId)
 
+    fun launchTrailer(youtubeKey: String) = rustHost.launchTrailer(youtubeKey)
+
     fun artworkCacheDir(): String = rustHost.artworkCacheDir()
 
     fun tmdbCacheDir(): String = rustHost.tmdbCacheDir()

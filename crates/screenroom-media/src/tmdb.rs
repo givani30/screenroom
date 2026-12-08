@@ -343,7 +343,7 @@ impl Tmdb {
         let data: DetailsResponse = self
             .get(
                 &[entry.kind.path(), &entry.id.to_string()],
-                &[("append_to_response", "external_ids,watch/providers")],
+                &[("append_to_response", "external_ids,watch/providers,videos")],
             )
             .await?;
         Ok(data.into_details(entry.kind, &self.language))
@@ -352,6 +352,7 @@ impl Tmdb {
     pub async fn fetch_row(&self, spec: &TmdbRowSpec) -> Result<Vec<Entry>, Error> {
         let sanitized = spec.sanitized();
         let limit = usize::from(sanitized.limit);
+        let filter_digital = should_filter_digital_movies(&sanitized);
         let requests = resolve_row_requests(&sanitized, &self.language);
         let mut entries = if requests.len() == 1 {
             let req = &requests[0];
@@ -365,13 +366,17 @@ impl Tmdb {
                 .get_with_language(&segs, &params, &self.language)
                 .await?;
             let mut ids = HashSet::new();
-            titles
+            let mut page_entries: Vec<Entry> = titles
                 .results
                 .into_iter()
                 .filter_map(|title| title.entry(req.kind))
                 .filter(|entry| ids.insert(entry.id))
-                .take(limit)
-                .collect()
+                .collect();
+            if req.kind == Kind::Movie && filter_digital {
+                page_entries = self.filter_digital_movies(page_entries).await;
+            }
+            page_entries.truncate(limit);
+            page_entries
         } else {
             let (movie_req, tv_req) = (&requests[0], &requests[1]);
             let m_segs: Vec<&str> = movie_req.segments.iter().map(String::as_str).collect();
@@ -391,11 +396,14 @@ impl Tmdb {
                 self.get_with_language::<Titles>(&t_segs, &t_params, &self.language),
             )
             .await;
-            let movies = movies_res?
+            let mut movies: Vec<Entry> = movies_res?
                 .results
                 .into_iter()
                 .filter_map(|t| t.entry(Kind::Movie))
                 .collect();
+            if filter_digital {
+                movies = self.filter_digital_movies(movies).await;
+            }
             let tv = tv_res?
                 .results
                 .into_iter()
@@ -406,6 +414,24 @@ impl Tmdb {
         self.hydrate_card_backdrops(&mut entries).await;
         Ok(entries)
     }
+
+    async fn filter_digital_movies(&self, entries: Vec<Entry>) -> Vec<Entry> {
+        let checks = stream::iter(entries.into_iter().map(|entry| async move {
+            let available = self
+                .get::<Offers>(&["movie", &entry.id.to_string(), "watch", "providers"], &[])
+                .await
+                .is_ok_and(|offers| offers.has_digital_offer());
+            available.then_some(entry)
+        }))
+        .buffered(5)
+        .collect::<Vec<_>>()
+        .await;
+        checks.into_iter().flatten().collect()
+    }
+}
+
+pub fn should_filter_digital_movies(spec: &TmdbRowSpec) -> bool {
+    spec.preset != TmdbPreset::Upcoming && spec.watch_providers.is_empty()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -587,7 +613,7 @@ pub fn row_cache_key(spec: &TmdbRowSpec, default_language: &str) -> String {
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or(default_language);
-    let payload = serde_json::json!([&clean, lang]).to_string();
+    let payload = serde_json::json!(["v2", &clean, lang]).to_string();
     let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
     for byte in payload.as_bytes() {
         hash ^= u128::from(*byte);
@@ -1055,6 +1081,37 @@ struct DetailsResponse {
     imdb_id: Option<String>,
     #[serde(rename = "watch/providers")]
     watch_providers: Option<WatchProvidersResponse>,
+    videos: Option<VideoResults>,
+}
+
+#[derive(Deserialize)]
+struct VideoResults {
+    #[serde(default)]
+    results: Vec<Video>,
+}
+
+#[derive(Deserialize)]
+struct Video {
+    key: String,
+    site: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    official: bool,
+}
+
+impl VideoResults {
+    fn best_youtube_trailer(self) -> Option<String> {
+        self.results
+            .into_iter()
+            .filter(|video| {
+                video.site.eq_ignore_ascii_case("YouTube")
+                    && video.kind.eq_ignore_ascii_case("Trailer")
+                    && screenroom_core::details::is_valid_youtube_key(&video.key)
+            })
+            .max_by_key(|video| video.official)
+            .map(|video| video.key)
+    }
 }
 
 #[derive(Deserialize)]
@@ -1163,8 +1220,45 @@ impl DetailsResponse {
                 .flatten()
                 .find(|id| valid_imdb(id)),
             watch_providers,
-            trailer_key: None,
+            trailer_key: self.videos.and_then(VideoResults::best_youtube_trailer),
         }
+    }
+}
+
+#[cfg(test)]
+mod trailer_tests {
+    use super::*;
+
+    #[test]
+    fn details_choose_an_official_youtube_trailer_and_ignore_invalid_videos() {
+        let videos: VideoResults = serde_json::from_value(serde_json::json!({
+            "results": [
+                {"key": "bad/key", "site": "YouTube", "type": "Trailer", "official": true},
+                {"key": "abcdefghijk", "site": "Vimeo", "type": "Trailer", "official": true},
+                {"key": "teaser123456", "site": "YouTube", "type": "Teaser", "official": true},
+                {"key": "unoffic12345", "site": "YouTube", "type": "Trailer", "official": false},
+                {"key": "official123", "site": "YouTube", "type": "Trailer", "official": true}
+            ]
+        }))
+        .unwrap();
+
+        assert_eq!(
+            videos.best_youtube_trailer().as_deref(),
+            Some("official123")
+        );
+    }
+
+    #[test]
+    fn details_without_a_valid_youtube_trailer_keep_trailer_empty() {
+        let videos: VideoResults = serde_json::from_value(serde_json::json!({
+            "results": [
+                {"key": "abcdefghijk", "site": "Vimeo", "type": "Trailer", "official": true},
+                {"key": "short", "site": "YouTube", "type": "Trailer", "official": true}
+            ]
+        }))
+        .unwrap();
+
+        assert_eq!(videos.best_youtube_trailer(), None);
     }
 }
 
@@ -1516,5 +1610,31 @@ mod tests {
         assert!(dir.join(format!("{key}.json")).exists());
         assert!(!dir.join("orphan_key.json").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_filter_digital_movies_skips_upcoming_and_explicit_watch_providers() {
+        assert!(should_filter_digital_movies(&TmdbRowSpec::trending_movies()));
+        assert!(should_filter_digital_movies(&TmdbRowSpec {
+            preset: TmdbPreset::Popular,
+            ..TmdbRowSpec::default()
+        }));
+        assert!(should_filter_digital_movies(&TmdbRowSpec {
+            preset: TmdbPreset::TopRated,
+            ..TmdbRowSpec::default()
+        }));
+        assert!(should_filter_digital_movies(&TmdbRowSpec {
+            preset: TmdbPreset::Discover,
+            ..TmdbRowSpec::default()
+        }));
+        assert!(!should_filter_digital_movies(&TmdbRowSpec {
+            preset: TmdbPreset::Upcoming,
+            ..TmdbRowSpec::default()
+        }));
+        assert!(!should_filter_digital_movies(&TmdbRowSpec {
+            preset: TmdbPreset::Discover,
+            watch_providers: vec![8],
+            ..TmdbRowSpec::default()
+        }));
     }
 }

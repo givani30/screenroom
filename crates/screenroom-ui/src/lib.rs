@@ -83,6 +83,7 @@ pub(crate) struct ShelfMeta {
     pub(crate) title: String,
     pub(crate) subtitle: Option<String>,
     pub(crate) kind: ShelfRowKind,
+    pub(crate) empty_message: Option<String>,
 }
 
 struct Clock {
@@ -184,6 +185,8 @@ pub(crate) struct Home {
     watch_next_ids: Vec<String>,
     channel_listing_ids: Vec<String>,
     discovered_channels: Vec<screenroom_core::tv_listings::ChannelMeta>,
+    #[cfg(target_os = "android")]
+    listings_permission_denied: bool,
     row_metadata: BTreeMap<String, ShelfMeta>,
     catalog: catalog::Catalog,
     #[cfg(target_os = "android")]
@@ -380,6 +383,8 @@ impl Home {
             watch_next_ids: Vec::new(),
             channel_listing_ids: Vec::new(),
             discovered_channels: Vec::new(),
+            #[cfg(target_os = "android")]
+            listings_permission_denied: false,
             row_metadata: BTreeMap::new(),
             catalog: catalog::Catalog::default(),
             #[cfg(target_os = "android")]
@@ -519,11 +524,16 @@ impl Home {
                 Ok(result) => {
                     let _ = cx.update(|window, cx| {
                         let _ = home.update(cx, |home, cx| {
+                            let permission_denied =
+                                matches!(&result, android::ListingsResult::PermissionDenied);
                             let parsed = match result {
                                 android::ListingsResult::Available(parsed) => parsed,
                                 android::ListingsResult::PermissionDenied => Default::default(),
                             };
-                            if home.replace_listings(parsed) {
+                            let permission_changed =
+                                home.listings_permission_denied != permission_denied;
+                            home.listings_permission_denied = permission_denied;
+                            if home.replace_listings(parsed) || permission_changed {
                                 home.sync_shelves();
                                 home.maybe_match_focused_media(window, cx);
                                 cx.notify();
@@ -595,6 +605,7 @@ impl Home {
                             title: row.title.clone(),
                             subtitle: None,
                             kind: ShelfRowKind::Favorites,
+                            empty_message: None,
                         },
                     );
                     next_shelves.push(Shelf {
@@ -625,6 +636,7 @@ impl Home {
                                 title: row.title.clone(),
                                 subtitle: None,
                                 kind: ShelfRowKind::WatchNext,
+                                empty_message: None,
                             },
                         );
                         next_shelves.push(Shelf {
@@ -667,6 +679,7 @@ impl Home {
                                 title: row.title.clone(),
                                 subtitle,
                                 kind: ShelfRowKind::AppChannel { is_continue },
+                                empty_message: None,
                             },
                         );
                         next_shelves.push(Shelf {
@@ -684,22 +697,43 @@ impl Home {
                         .iter()
                         .map(catalog::entry_id)
                         .collect();
-                    if !items.is_empty() {
-                        next_meta.insert(
-                            row.id.clone(),
-                            ShelfMeta {
-                                title: row.title.clone(),
-                                subtitle: None,
-                                kind: ShelfRowKind::Tmdb,
-                            },
-                        );
-                        next_shelves.push(Shelf {
-                            id: row.id.clone(),
-                            items,
-                            visible: true,
-                            show_empty_target: false,
-                        });
-                    }
+                    #[cfg(target_os = "android")]
+                    let empty_message = if !items.is_empty() {
+                        None
+                    } else if self.catalog.in_flight_rows.contains(&row.id) {
+                        Some("Loading recommendations…".to_owned())
+                    } else if matches!(
+                        self.catalog.row_states.get(&row.id),
+                        Some(catalog::RowFetchState::Failed(_))
+                    ) {
+                        Some(
+                            "Could not load this row. Check TMDB settings or connection."
+                                .to_owned(),
+                        )
+                    } else if self.catalog.row_states.contains_key(&row.id) {
+                        Some("No titles match this row yet.".to_owned())
+                    } else {
+                        Some("Loading recommendations…".to_owned())
+                    };
+                    #[cfg(not(target_os = "android"))]
+                    let empty_message = items
+                        .is_empty()
+                        .then(|| "No titles match this row yet.".to_owned());
+                    next_meta.insert(
+                        row.id.clone(),
+                        ShelfMeta {
+                            title: row.title.clone(),
+                            subtitle: None,
+                            kind: ShelfRowKind::Tmdb,
+                            empty_message,
+                        },
+                    );
+                    next_shelves.push(Shelf {
+                        id: row.id.clone(),
+                        items,
+                        visible: true,
+                        show_empty_target: false,
+                    });
                 }
             }
         }

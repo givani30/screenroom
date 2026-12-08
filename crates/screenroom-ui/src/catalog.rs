@@ -54,7 +54,7 @@ struct Options {
 
 #[cfg(target_os = "android")]
 #[derive(Clone, Copy)]
-enum RowFetchState {
+pub(crate) enum RowFetchState {
     Loaded(Instant),
     Failed(Instant),
 }
@@ -64,9 +64,9 @@ pub struct Catalog {
     index: HashMap<String, (String, usize)>,
     rows: BTreeMap<String, Vec<Entry>>,
     #[cfg(target_os = "android")]
-    row_states: HashMap<String, RowFetchState>,
+    pub(crate) row_states: HashMap<String, RowFetchState>,
     #[cfg(target_os = "android")]
-    in_flight_rows: HashSet<String>,
+    pub(crate) in_flight_rows: HashSet<String>,
     #[cfg(target_os = "android")]
     row_tasks: HashMap<String, Task<()>>,
     #[cfg(target_os = "android")]
@@ -77,7 +77,7 @@ pub struct Catalog {
     details_task: Option<Task<()>>,
     details: Option<Details>,
     details_entry: Option<Entry>,
-    details_listing: Option<(String, String)>,
+    details_listing: Option<(String, String, String)>,
     pub selected_action: usize,
     details_scroll: ScrollHandle,
     #[cfg(target_os = "linux")]
@@ -195,17 +195,19 @@ impl Catalog {
 
     pub fn actions(&self, installed_apps: &[TvApp]) -> Vec<DetailsAction> {
         let mut actions = Vec::new();
-        if let Some((id, publisher)) = &self.details_listing {
+        if let Some((id, publisher, _)) = &self.details_listing {
             actions.push(DetailsAction::ResumeListing {
                 id: id.clone(),
                 publisher: publisher.clone(),
             });
         }
         let stremio_installed = installed_apps.iter().any(|app| app.id == "com.stremio.one");
-        let listing_is_stremio = self
-            .details_listing
-            .as_ref()
-            .is_some_and(|(_, publisher)| publisher.eq_ignore_ascii_case("Stremio"));
+        let listing_is_stremio =
+            self.details_listing
+                .as_ref()
+                .is_some_and(|(_, publisher, package)| {
+                    package == "com.stremio.one" || publisher.eq_ignore_ascii_case("Stremio")
+                });
         let mut added_stremio = false;
         if stremio_installed
             && !listing_is_stremio
@@ -225,7 +227,9 @@ impl Catalog {
                 if self
                     .details_listing
                     .as_ref()
-                    .is_some_and(|(_, pub_name)| pub_name.eq_ignore_ascii_case(&label))
+                    .is_some_and(|(_, pub_name, resume_package)| {
+                        resume_package == &package || pub_name.eq_ignore_ascii_case(&label)
+                    })
                     || (added_stremio && package == "com.stremio.one")
                 {
                     continue;
@@ -251,38 +255,12 @@ impl Catalog {
             return;
         }
         let preferred = preferred_trailer_app(installed_apps);
+        #[cfg(target_os = "linux")]
         let url = format!("https://www.youtube.com/watch?v={youtube_key}");
         #[cfg(target_os = "android")]
         {
-            // Weaker model #1 will swap this to `android::launch_trailer(youtube_key)`
-            // for full system-intent fallback when neither SmartTube nor YouTube is installed.
-            if let Some((publisher, package)) = preferred {
-                let listing = Listing {
-                    id: format!("trailer:{youtube_key}"),
-                    package: package.to_owned(),
-                    publisher: publisher.to_owned(),
-                    source: screenroom_core::tv_listings::ListingSource::WatchNext(
-                        screenroom_core::tv_listings::WatchNextType::New,
-                    ),
-                    channel_name: None,
-                    title: "Trailer".to_owned(),
-                    artwork: None,
-                    description: None,
-                    intent: Some(url),
-                    played: None,
-                    progress: None,
-                    hero_artwork: Vec::new(),
-                    catalog_kind: None,
-                    release_year: None,
-                    season: None,
-                    episode: None,
-                    episode_title: None,
-                    content_rating: None,
-                };
-                android::launch_listing(&listing);
-            } else {
-                log::warn!("No SmartTube/YouTube package installed for trailer {youtube_key}");
-            }
+            let _ = preferred;
+            android::launch_trailer(youtube_key);
         }
         #[cfg(target_os = "linux")]
         {
@@ -350,7 +328,7 @@ impl Catalog {
         let (eyebrow, title, metadata, tagline, overview) =
             if let Some(entry) = self.details_entry.as_ref() {
                 let details = self.details.as_ref();
-                let eyebrow = if let Some((_, publisher)) = &self.details_listing {
+                let eyebrow = if let Some((_, publisher, _)) = &self.details_listing {
                     format!("Continue Watching  ·  {publisher}")
                 } else if let Some(row_title) = row_title.filter(|t| !t.trim().is_empty()) {
                     row_title.to_owned()
@@ -684,6 +662,7 @@ impl Home {
                             home.catalog.refresh_message = Some(message);
                         }
                     }
+                    home.sync_shelves();
                     cx.notify();
                 });
             });
@@ -695,7 +674,7 @@ impl Home {
         &mut self,
         id: String,
         entry: Entry,
-        listing: Option<(String, String)>,
+        listing: Option<(String, String, String)>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -939,7 +918,11 @@ mod tests {
     fn details_actions_gate_stremio_deduplicate_resume_and_include_valid_trailer() {
         let mut catalog = Catalog {
             details: Some(sample_details(Some("Way9Dexny3w"))),
-            details_listing: Some(("tv:stremio:1".into(), "Stremio".into())),
+            details_listing: Some((
+                "tv:stremio:1".into(),
+                "Stremio".into(),
+                "com.stremio.one".into(),
+            )),
             ..Catalog::default()
         };
         let apps_with_stremio = vec![
@@ -990,6 +973,27 @@ mod tests {
                 DetailsAction::Back,
             ]
         );
+
+        // A resumed listing and a TMDB offer for the same installed app share one CTA.
+        catalog.details_listing = Some((
+            "tv:netflix:1".into(),
+            "Netflix".into(),
+            "com.netflix.ninja".into(),
+        ));
+        assert_eq!(
+            catalog.actions(&apps_without_stremio),
+            vec![
+                DetailsAction::ResumeListing {
+                    id: "tv:netflix:1".into(),
+                    publisher: "Netflix".into(),
+                },
+                DetailsAction::WatchTrailer {
+                    youtube_key: "Way9Dexny3w".into(),
+                },
+                DetailsAction::Back,
+            ]
+        );
+        catalog.details_listing = None;
 
         // Invalid trailer keys are filtered out.
         catalog.details = Some(sample_details(Some("invalid")));

@@ -388,6 +388,28 @@ pub fn open_stremio(kind: &str, imdb: &str) {
     }
 }
 
+pub fn launch_trailer(youtube_key: &str) {
+    if !screenroom_core::details::is_valid_youtube_key(youtube_key) {
+        return;
+    }
+    if let Err(error) = with_env(|env| {
+        let activity = activity(env)?;
+        let key = env
+            .new_string(youtube_key)
+            .map_err(|error| error.to_string())?;
+        env.call_method(
+            &activity,
+            jni_str!("launchTrailer"),
+            jni_sig!("(Ljava/lang/String;)V"),
+            &[JValue::Object(&key)],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }) {
+        log::error!("Could not launch trailer: {error}");
+    }
+}
+
 pub fn save_settings(settings: &crate::settings::Preferences) {
     match serde_json::to_string(&StoredPreferences::from_preferences(settings)) {
         Ok(payload) => send_string(jni_str!("saveLauncherSettings"), &payload),

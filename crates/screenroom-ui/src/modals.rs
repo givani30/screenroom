@@ -170,10 +170,13 @@ impl Home {
                 } else {
                     #[cfg(target_os = "android")]
                     if let Some(entry) = self.catalog.matched_artwork(&id).cloned() {
-                        let listing = self
-                            .listings
-                            .get(&id)
-                            .map(|item| (item.id.clone(), item.publisher.clone()));
+                        let listing = self.listings.get(&id).map(|item| {
+                            (
+                                item.id.clone(),
+                                item.publisher.clone(),
+                                item.package.clone(),
+                            )
+                        });
                         self.open_catalog_details(id, entry, listing, window, cx);
                     }
                 }

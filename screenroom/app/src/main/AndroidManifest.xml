@@ -5,6 +5,9 @@
     <uses-permission android:name="android.permission.READ_TV_LISTINGS"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <queries>
+        <package android:name="org.smarttube.stable"/>
+        <package android:name="org.smarttube.beta"/>
+        <package android:name="com.google.android.youtube.tv"/>
         <provider android:authorities="android.media.tv"/>
         <intent>
             <action android:name="android.intent.action.MAIN"/>
