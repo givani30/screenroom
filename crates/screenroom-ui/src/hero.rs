@@ -64,6 +64,7 @@ pub(crate) struct HeroBackdrop {
     ambient_glow: ColorLerp,
     glow_enabled: bool,
     media_mode: bool,
+    reduce_motion: bool,
 }
 
 impl HeroBackdrop {
@@ -77,6 +78,7 @@ impl HeroBackdrop {
             ambient_glow: ColorLerp::new(initial_palette.glow_tint, MotionTokens::AMBIENT_COLOR),
             glow_enabled: true,
             media_mode: false,
+            reduce_motion: false,
         }
     }
 
@@ -92,7 +94,7 @@ impl HeroBackdrop {
         self.fallback = fallback;
         if self.target.is_none() {
             let now = Instant::now();
-            let reduce_motion = cx.reduce_motion();
+            let reduce_motion = self.reduce_motion || cx.reduce_motion();
             let glow_target = if self.glow_enabled {
                 palette.glow_tint
             } else {
@@ -113,10 +115,12 @@ impl HeroBackdrop {
         palette: AmbientPalette,
         glow_enabled: bool,
         media_mode: bool,
+        reduce_motion: bool,
         cx: &mut Context<Self>,
     ) {
         let now = Instant::now();
-        let reduce_motion = cx.reduce_motion();
+        self.reduce_motion = reduce_motion;
+        let reduce_motion = self.reduce_motion || cx.reduce_motion();
         let px_target = (
             parallax_target.0.clamp(-PARALLAX_MAX_X, PARALLAX_MAX_X),
             parallax_target.1.clamp(-PARALLAX_MAX_Y, PARALLAX_MAX_Y),
@@ -162,7 +166,7 @@ impl HeroBackdrop {
 impl Render for HeroBackdrop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
-        let reduce_motion = cx.reduce_motion();
+        let reduce_motion = self.reduce_motion || cx.reduce_motion();
         let (previous, opacity) =
             self.fade
                 .update_with_lead(self.target.clone(), reduce_motion, now, FIRST_FRAME_LEAD);

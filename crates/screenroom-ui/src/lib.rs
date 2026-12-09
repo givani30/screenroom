@@ -34,6 +34,7 @@ mod modals;
 mod search;
 mod settings;
 mod shelves;
+mod ten_foot;
 mod tile_bake;
 mod wallpapers;
 
@@ -1973,7 +1974,7 @@ impl Render for Home {
 
         let home_focus =
             (self.navigation.route() == &Route::Home).then(|| self.navigation.focus().clone());
-        let reduce_motion = cx.reduce_motion();
+        let reduce_motion = self.preferences.reduce_motion || cx.reduce_motion();
         let now = Instant::now();
         let scale_factor = window.scale_factor().max(1.0);
         let mut animating = self.advance_home_motion(
@@ -2042,11 +2043,12 @@ impl Render for Home {
         };
         let parallax_target = self.backdrop_parallax_target(focus);
         let has_hero_stage = !matches!(hero_content, hero_stage::HeroContent::Empty);
+        let reduce_motion = self.preferences.reduce_motion;
         let toolbar_search_focused = *focus == Focus::ToolbarSearch;
         let toolbar_apps_focused = *focus == Focus::Toolbar;
         let toolbar_settings_focused = *focus == Focus::ToolbarSettings;
         self.hero_stage.update(cx, |view, cx| {
-            view.set(hero_content, hero_height_rem, cx);
+            view.set(hero_content, hero_height_rem, reduce_motion, cx);
         });
         self.hero_backdrop.update(cx, |backdrop, cx| {
             backdrop.set_state(
@@ -2056,6 +2058,7 @@ impl Render for Home {
                 hero_palette,
                 self.preferences.glow,
                 media_mode,
+                reduce_motion,
                 cx,
             );
         });

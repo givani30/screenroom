@@ -1,5 +1,9 @@
 # Screenroom TV setup & build guide
 
+## Latest implementation record
+
+- **2026-12-09 — Sprint 4 weaker-model step 1 (tasks 1–2)**: Added shared 10-foot focus-surface and section-heading primitives and adopted them in Settings/dialog actions. Persisted the Reduce Motion preference and combined it with the platform accessibility setting in hero/backdrop animation paths. Added persisted Auto/Vulkan/GLES selection, read before Android renderer initialization; changes take effect after restart. Added artwork/TMDB cache size reporting and a clear action covering both file caches and TMDB shared-preference caches. Cache size refreshes when Sources opens. `cargo +stable fmt --all --check`, `cargo check --workspace --all-targets --locked`, and `ANDROID_HOME=/home/givanib/Android/Sdk ANDROID_SDK_ROOT=/home/givanib/Android/Sdk just android-debug` passed. Debug APK SHA-256: `d23e2d6add11e301b75cd2be6eb8d9e02c72b6c8c2815014d618ced22ed4d8f0`. No device verification performed; the APK was built, not installed.
+
 Screenroom is built from `crates/screenroom-ui` and hosted by the Kotlin `NativeActivity` bridge in `screenroom/app`. The main package is `local.screenroom` (its Home activity is `local.screenroom.HomeActivity`). Android API 29 is the minimum. The tested device is a Xiaomi MiTV AFMU0 running Android 14 with ARMv7 and Vulkan.
 
 ## Build commands

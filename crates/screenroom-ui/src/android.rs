@@ -87,6 +87,9 @@ struct StoredPreferences {
     compact_ui: bool,
     clock24: bool,
     glow: bool,
+    reduce_motion: bool,
+    graphics_backend: String,
+    media_cache_bytes: u64,
     wallpaper: String,
     #[serde(default)]
     rows: Vec<RowDefinition>,
@@ -106,6 +109,9 @@ impl Default for StoredPreferences {
             compact_ui: false,
             clock24: true,
             glow: true,
+            reduce_motion: false,
+            graphics_backend: "auto".to_owned(),
+            media_cache_bytes: 0,
             wallpaper: crate::wallpapers::DEFAULT_WALLPAPER_ID.to_owned(),
             rows: Vec::new(),
             preferred_initial_row: Some(DEFAULT_INITIAL_ROW.to_owned()),
@@ -141,6 +147,9 @@ impl StoredPreferences {
             compact_ui: self.compact_ui,
             clock24: self.clock24,
             glow: self.glow,
+            reduce_motion: self.reduce_motion,
+            graphics_backend: self.graphics_backend,
+            media_cache_bytes: self.media_cache_bytes,
             wallpaper: self.wallpaper,
             rows,
             preferred_initial_row,
@@ -154,6 +163,9 @@ impl StoredPreferences {
             compact_ui: prefs.compact_ui,
             clock24: prefs.clock24,
             glow: prefs.glow,
+            reduce_motion: prefs.reduce_motion,
+            graphics_backend: prefs.graphics_backend.clone(),
+            media_cache_bytes: prefs.media_cache_bytes,
             wallpaper: prefs.wallpaper.clone(),
             rows: prefs.rows.clone(),
             preferred_initial_row: prefs.preferred_initial_row.clone(),
@@ -440,6 +452,29 @@ pub fn save_settings(settings: &crate::settings::Preferences) {
         Ok(payload) => send_string(jni_str!("saveLibrarySnapshot"), &payload),
         Err(error) => log::error!("Could not encode Watchlist data: {error}"),
     }
+}
+
+pub fn clear_media_cache() -> bool {
+    with_env(|env| {
+        let activity = activity(env)?;
+        env.call_method(&activity, jni_str!("clearMediaCache"), jni_sig!("()Z"), &[])
+            .and_then(|result| result.z())
+            .map(|cleared| cleared)
+            .map_err(|error| error.to_string())
+    })
+    .map_err(|error| log::error!("Could not clear media cache: {error}"))
+    .is_ok()
+}
+
+pub fn media_cache_size() -> u64 {
+    with_env(|env| {
+        let activity = activity(env)?;
+        env.call_method(&activity, jni_str!("mediaCacheSize"), jni_sig!("()J"), &[])
+            .and_then(|result| result.j())
+            .map(|bytes| bytes.max(0) as u64)
+            .map_err(|error| error.to_string())
+    })
+    .unwrap_or(0)
 }
 
 pub fn open_home_setting(control: crate::settings::Control) {

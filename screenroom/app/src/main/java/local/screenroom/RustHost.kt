@@ -32,7 +32,8 @@ class RustHost(private val activity: Activity) {
         override fun sizeOf(key: String, value: AppArtwork): Int = value.encoded.length
     }
 
-    fun requestedGraphicsBackend(): String = BuildConfig.GRAPHICS_BACKEND
+    fun requestedGraphicsBackend(): String = preferences.getString("graphicsBackend", null)
+        ?: BuildConfig.GRAPHICS_BACKEND
 
     private val libraryFile by lazy { java.io.File(activity.filesDir, "screenroom-library-v1.json") }
 
@@ -132,6 +133,9 @@ class RustHost(private val activity: Activity) {
         .put("compactUi", preferences.getBoolean("compactUi", false))
         .put("clock24", preferences.getBoolean("clock24", true))
         .put("glow", preferences.getBoolean("glow", true))
+        .put("reduceMotion", preferences.getBoolean("reduceMotion", false))
+        .put("graphicsBackend", preferences.getString("graphicsBackend", BuildConfig.GRAPHICS_BACKEND))
+        .put("mediaCacheBytes", mediaCacheSize())
         .put("wallpaper", preferences.getString("wallpaper", "earth") ?: "earth")
         .apply {
             preferences.getString("rows", null)?.let { raw ->
@@ -153,6 +157,8 @@ class RustHost(private val activity: Activity) {
             .putBoolean("compactUi", settings.getBoolean("compactUi"))
             .putBoolean("clock24", settings.getBoolean("clock24"))
             .putBoolean("glow", settings.getBoolean("glow"))
+            .putBoolean("reduceMotion", settings.optBoolean("reduceMotion", false))
+            .putString("graphicsBackend", settings.optString("graphicsBackend", BuildConfig.GRAPHICS_BACKEND))
             .putString("wallpaper", settings.optString("wallpaper", "earth"))
             .putString("hiddenListings", hiddenListings)
         if (rows != null) {
@@ -290,6 +296,30 @@ class RustHost(private val activity: Activity) {
         // Row results now live in the file-backed per-query cache.
         activity.getSharedPreferences("tmdb-rust-v1", Activity.MODE_PRIVATE).edit().remove("trending").apply()
         return activity.cacheDir.resolve("rust-tmdb-v1").absolutePath
+    }
+
+    fun mediaCacheSize(): Long {
+        val directoryBytes = listOf("rust-artwork-v1", "rust-tmdb-v1").sumOf { name ->
+            val directory = activity.cacheDir.resolve(name)
+            if (directory.exists()) directory.walkTopDown().filter { it.isFile }.sumOf { it.length() } else 0L
+        }
+        val matchesBytes = java.io.File(activity.applicationInfo.dataDir, "shared_prefs/tmdb-rust-v1.xml").length()
+        return directoryBytes + matchesBytes
+    }
+
+    fun clearMediaCache(): Boolean {
+        var cleared = true
+        listOf("rust-artwork-v1", "rust-tmdb-v1").forEach { name ->
+            val directory = activity.cacheDir.resolve(name)
+            if (directory.exists() && !directory.deleteRecursively()) {
+                android.util.Log.w("Screenroom", "Could not fully clear cache directory $name")
+                cleared = false
+            }
+        }
+        val preferencesCleared = activity.getSharedPreferences("tmdb-rust-v1", Activity.MODE_PRIVATE).edit()
+            .remove("matches").remove("trending").commit()
+        appArtwork.evictAll()
+        return cleared && preferencesCleared
     }
 
     fun loadContentArtwork(value: String): ByteArray? {

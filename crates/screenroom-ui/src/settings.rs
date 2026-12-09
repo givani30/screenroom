@@ -16,6 +16,9 @@ pub struct Preferences {
     pub compact_ui: bool,
     pub clock24: bool,
     pub glow: bool,
+    pub reduce_motion: bool,
+    pub graphics_backend: String,
+    pub media_cache_bytes: u64,
     pub wallpaper: String,
     pub rows: Vec<RowDefinition>,
     pub preferred_initial_row: Option<String>,
@@ -29,6 +32,9 @@ impl Default for Preferences {
             compact_ui: false,
             clock24: true,
             glow: true,
+            reduce_motion: false,
+            graphics_backend: "auto".to_owned(),
+            media_cache_bytes: 0,
             wallpaper: crate::wallpapers::DEFAULT_WALLPAPER_ID.to_owned(),
             rows: default_rows(),
             preferred_initial_row: Some(DEFAULT_INITIAL_ROW.to_owned()),
@@ -122,6 +128,8 @@ pub enum Control {
     Clock,
     Scale,
     Glow,
+    ReduceMotion,
+    GraphicsBackend,
     Wallpaper,
     Android,
     Credits,
@@ -130,6 +138,7 @@ pub enum Control {
     Refresh,
     RestoreHiddenMedia,
     RestoreHiddenListings,
+    ClearMediaCache,
     ChooseHome,
     Overlay,
     Accessibility,
@@ -205,6 +214,27 @@ impl Control {
                         "Off".into()
                     },
                     active: preferences.glow,
+                },
+            ),
+            Self::ReduceMotion => (
+                "Reduce motion".into(),
+                Some("Limit transitions and animated movement".into()),
+                Trailing::Pill {
+                    label: if preferences.reduce_motion {
+                        "On"
+                    } else {
+                        "Off"
+                    }
+                    .into(),
+                    active: preferences.reduce_motion,
+                },
+            ),
+            Self::GraphicsBackend => (
+                "Graphics backend".into(),
+                Some("Takes effect after restarting Screenroom".into()),
+                Trailing::Pill {
+                    label: preferences.graphics_backend.to_uppercase().into(),
+                    active: preferences.graphics_backend != "auto",
                 },
             ),
             Self::Wallpaper => {
@@ -291,6 +321,14 @@ impl Control {
                     },
                 )
             }
+            Self::ClearMediaCache => (
+                "Artwork and TMDB cache".into(),
+                Some(format!(
+                    "{} cached · select to clear",
+                    format_bytes(preferences.media_cache_bytes)
+                )),
+                Trailing::Chevron,
+            ),
             Self::ChooseHome => (
                 "Choose Android Home".into(),
                 Some("Select the system default launcher".into()),
@@ -318,6 +356,16 @@ impl Control {
     }
 }
 
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 const HOME_CONTROLS: &[Control] = &[
     Control::Favorites,
     Control::Rows,
@@ -329,6 +377,8 @@ const SYSTEM_CONTROLS: &[Control] = &[
     Control::Clock,
     Control::Scale,
     Control::Glow,
+    Control::ReduceMotion,
+    Control::GraphicsBackend,
     Control::Wallpaper,
     Control::Android,
 ];
@@ -338,6 +388,7 @@ pub const SOURCES: &[Control] = &[
     Control::Refresh,
     Control::RestoreHiddenMedia,
     Control::RestoreHiddenListings,
+    Control::ClearMediaCache,
 ];
 pub const HOME_BUTTON: &[Control] = &[
     Control::ChooseHome,
@@ -458,22 +509,13 @@ pub fn modal_scrim(entrance: f32) -> gpui::Div {
 
 /// Sleek focusable action row inside floating context menus & dialogs.
 pub fn dialog_action_row(label: &str, focused: bool, subtitle: Option<&str>) -> gpui::Div {
-    div()
-        .relative()
+    crate::ten_foot::focusable_surface(focused, 0.5625)
         .flex()
         .items_center()
         .justify_between()
         .gap_3()
         .px(rems(1.0))
         .py(rems(0.75))
-        .rounded(rems(0.5625))
-        .border_1()
-        .border_color(rgba(if focused { 0xeef3fbe0 } else { 0xffffff12 }))
-        .bg(if focused {
-            rgba(0x263042ee)
-        } else {
-            rgba(0x1b2230aa)
-        })
         .child(
             div()
                 .flex()
@@ -514,28 +556,12 @@ fn setting(
     let focused = &control == selected;
     let (title, subtitle, trailing) = control.presentation(preferences);
     let accent = AmbientPalette::to_rgb_u32(accent_rgb);
-    let shadow: Hsla = rgba(0x00000066).into();
-
-    let contents = div()
-        .relative()
+    let contents = crate::ten_foot::focusable_surface(focused, 0.625)
         .flex()
         .items_center()
         .gap_3()
         .px(rems(1.05))
         .py(rems(0.8))
-        .rounded(rems(0.625))
-        .border_1()
-        .border_color(rgba(if focused { 0xeef3fbdd } else { 0xffffff12 }))
-        .bg(if focused {
-            rgba(0x222b3ae8)
-        } else {
-            rgba(0x141a24c4)
-        })
-        .when(focused, |tile| {
-            tile.shadow(vec![
-                BoxShadow::new(px(0.0), px(5.0), shadow).blur_radius(px(10.0)),
-            ])
-        })
         .child(
             div()
                 .min_w_0()
@@ -747,10 +773,7 @@ pub fn element(
                             .min_w_0()
                             .pl(rems(0.2))
                             .pb(rems(0.15))
-                            .text_size(rems(0.72))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x96a2b5))
-                            .child(heading)
+                            .child(crate::ten_foot::section_heading(heading))
                     }),
                 ))
                 .children(
@@ -834,6 +857,8 @@ impl crate::Home {
     ) {
         #[cfg(target_os = "android")]
         let inspect_home = route == screenroom_core::navigation::Route::HomeButton;
+        #[cfg(target_os = "android")]
+        let inspect_cache = route == screenroom_core::navigation::Route::Sources;
         let is_wallpaper = route == screenroom_core::navigation::Route::Wallpaper;
         self.navigation.open(route);
         self.route_transition = Some(std::time::Instant::now());
@@ -847,6 +872,10 @@ impl crate::Home {
         #[cfg(target_os = "android")]
         if inspect_home {
             self.refresh_home_status(cx);
+        }
+        #[cfg(target_os = "android")]
+        if inspect_cache {
+            self.preferences.media_cache_bytes = crate::android::media_cache_size();
         }
         let index = self
             .settings_controls()
@@ -1007,6 +1036,19 @@ impl crate::Home {
                     self.preferences.glow = !self.preferences.glow;
                     self.apply_settings(window, cx);
                 }
+                Control::ReduceMotion => {
+                    self.preferences.reduce_motion = !self.preferences.reduce_motion;
+                    self.apply_settings(window, cx);
+                }
+                Control::GraphicsBackend => {
+                    self.preferences.graphics_backend =
+                        match self.preferences.graphics_backend.as_str() {
+                            "auto" => "vulkan".to_owned(),
+                            "vulkan" => "gles".to_owned(),
+                            _ => "auto".to_owned(),
+                        };
+                    self.apply_settings(window, cx);
+                }
                 Control::RestoreHiddenMedia => {
                     if self.preferences.restore_hidden_media() > 0 {
                         self.apply_settings(window, cx);
@@ -1015,6 +1057,14 @@ impl crate::Home {
                 Control::RestoreHiddenListings => {
                     if !self.preferences.hidden_listings.is_empty() {
                         self.preferences.restore_hidden_listings();
+                        self.apply_settings(window, cx);
+                    }
+                }
+                #[cfg(target_os = "android")]
+                Control::ClearMediaCache => {
+                    if crate::android::clear_media_cache() {
+                        self.preferences.media_cache_bytes = 0;
+                        self.catalog.invalidate_rows();
                         self.apply_settings(window, cx);
                     }
                 }

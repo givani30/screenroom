@@ -58,6 +58,7 @@ pub(crate) struct HeroStage {
     accent: ColorLerp,
     cached_eyebrow: String,
     cached_synopsis: Option<String>,
+    reduce_motion: bool,
 }
 
 impl HeroStage {
@@ -72,15 +73,23 @@ impl HeroStage {
             ),
             cached_eyebrow: String::new(),
             cached_synopsis: None,
+            reduce_motion: false,
         }
     }
 
-    pub fn set(&mut self, content: HeroContent, hero_height_rem: f32, cx: &mut Context<Self>) {
+    pub fn set(
+        &mut self,
+        content: HeroContent,
+        hero_height_rem: f32,
+        reduce_motion: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.reduce_motion = reduce_motion;
         let identity_changed = !self.content.same_identity(&content);
         let content_changed = self.content != content;
         let height_changed = (self.hero_height_rem - hero_height_rem).abs() > 0.05;
         let now = Instant::now();
-        let reduce_motion = cx.reduce_motion();
+        let reduce_motion = self.reduce_motion || cx.reduce_motion();
         if let HeroContent::Media { accent_rgb, .. } = &content {
             self.accent
                 .retarget(*accent_rgb, now, MotionTokens::FRAME_LEAD, reduce_motion);
@@ -127,7 +136,7 @@ impl Render for HeroStage {
         }
 
         let now = Instant::now();
-        let reduce_motion = cx.reduce_motion();
+        let reduce_motion = self.reduce_motion || cx.reduce_motion();
         let progress = match self.started {
             Some(started) if !reduce_motion => {
                 let elapsed = (now + MotionTokens::FRAME_LEAD).saturating_duration_since(started);
