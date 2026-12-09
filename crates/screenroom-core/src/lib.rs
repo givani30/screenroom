@@ -6,4 +6,5 @@ pub mod motion;
 pub mod navigation;
 pub mod providers;
 pub mod rows;
+pub mod settings;
 pub mod tv_listings;

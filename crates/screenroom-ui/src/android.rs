@@ -148,7 +148,9 @@ impl StoredPreferences {
             clock24: self.clock24,
             glow: self.glow,
             reduce_motion: self.reduce_motion,
-            graphics_backend: self.graphics_backend,
+            graphics_backend: screenroom_core::settings::GraphicsBackend::from_stored(
+                &self.graphics_backend,
+            ),
             media_cache_bytes: self.media_cache_bytes,
             wallpaper: self.wallpaper,
             rows,
@@ -164,7 +166,7 @@ impl StoredPreferences {
             clock24: prefs.clock24,
             glow: prefs.glow,
             reduce_motion: prefs.reduce_motion,
-            graphics_backend: prefs.graphics_backend.clone(),
+            graphics_backend: prefs.graphics_backend.as_stored().to_owned(),
             media_cache_bytes: prefs.media_cache_bytes,
             wallpaper: prefs.wallpaper.clone(),
             rows: prefs.rows.clone(),
@@ -455,15 +457,18 @@ pub fn save_settings(settings: &crate::settings::Preferences) {
 }
 
 pub fn clear_media_cache() -> bool {
-    with_env(|env| {
+    match with_env(|env| {
         let activity = activity(env)?;
         env.call_method(&activity, jni_str!("clearMediaCache"), jni_sig!("()Z"), &[])
             .and_then(|result| result.z())
-            .map(|cleared| cleared)
             .map_err(|error| error.to_string())
-    })
-    .map_err(|error| log::error!("Could not clear media cache: {error}"))
-    .is_ok()
+    }) {
+        Ok(cleared) => cleared,
+        Err(error) => {
+            log::error!("Could not clear media cache: {error}");
+            false
+        }
+    }
 }
 
 pub fn media_cache_size() -> u64 {
@@ -477,13 +482,12 @@ pub fn media_cache_size() -> u64 {
     .unwrap_or(0)
 }
 
-pub fn open_home_setting(control: crate::settings::Control) {
-    use crate::settings::Control;
-    match control {
-        Control::ChooseHome => send_action(jni_str!("chooseHome")),
-        Control::Overlay => send_action(jni_str!("openOverlaySettings")),
-        Control::Accessibility => send_action(jni_str!("openAccessibilitySettings")),
-        _ => {}
+pub fn open_home_setting(action: crate::settings::HomeSettingAction) {
+    use crate::settings::HomeSettingAction;
+    match action {
+        HomeSettingAction::ChooseHome => send_action(jni_str!("chooseHome")),
+        HomeSettingAction::Overlay => send_action(jni_str!("openOverlaySettings")),
+        HomeSettingAction::Accessibility => send_action(jni_str!("openAccessibilitySettings")),
     }
 }
 

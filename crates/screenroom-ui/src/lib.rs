@@ -154,6 +154,7 @@ pub(crate) struct Home {
     earth_palette: AmbientPalette,
     ambient_accent: ColorLerp,
     ambient_shadow: ColorLerp,
+    ambient_glow: ColorLerp,
     artwork: ImageSource,
     active_wallpaper: String,
     wallpaper_previews: BTreeMap<&'static str, ImageSource>,
@@ -167,9 +168,11 @@ pub(crate) struct Home {
     #[cfg(target_os = "android")]
     media_artwork: artwork::MediaArtwork,
     preferences: settings::Preferences,
-    settings_select: settings::Control,
+    settings: screenroom_core::settings::SettingsState,
+    settings_motion: settings::SettingsMotion,
     settings_scroll: ScrollHandle,
-    home_rows: home_rows::HomeRowsState,
+    settings_toast: Option<String>,
+    settings_toast_task: Option<gpui::Task<()>>,
     row_name_input: Entity<InputState>,
     _row_name_events: Subscription,
     clock: Entity<Clock>,
@@ -276,10 +279,16 @@ impl Home {
         let row_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Row title"));
         let row_name_events =
             cx.subscribe_in(&row_name_input, window, |home, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    match home.navigation.route() {
-                        Route::RenameRow(_) => home.commit_row_rename(window, cx),
-                        Route::TmdbRowEditor(_) => home.commit_tmdb_name_edit(window, cx),
+                if matches!(event, InputEvent::PressEnter { .. })
+                    && home.navigation.route() == &Route::Settings
+                {
+                    match home.settings.modal {
+                        Some(screenroom_core::settings::SettingsModal::RenameRow { .. }) => {
+                            home.commit_row_rename_modal(window, cx);
+                        }
+                        Some(screenroom_core::settings::SettingsModal::TmdbTitle { .. }) => {
+                            home.commit_tmdb_title_modal(window, cx);
+                        }
                         _ => {}
                     }
                 }
@@ -317,7 +326,7 @@ impl Home {
                         let _ = home.update(cx, |home, cx| match event {
                             android::HostEvent::Home => {
                                 home.catalog.close();
-                                home.reset_home_rows_transients();
+                                home.settings.reset_transients();
                                 home.overlay = modals::OverlayState::None;
                                 home.navigation.home();
                                 home.cancel_long_press();
@@ -379,6 +388,7 @@ impl Home {
             earth_palette,
             ambient_accent: ColorLerp::new(earth_palette.accent, MotionTokens::AMBIENT_COLOR),
             ambient_shadow: ColorLerp::new(earth_palette.shadow, MotionTokens::HERO_FADE),
+            ambient_glow: ColorLerp::new(earth_palette.glow_tint, MotionTokens::AMBIENT_COLOR),
             artwork: fallback_artwork,
             active_wallpaper: default_wallpaper.id.to_owned(),
             wallpaper_previews: wallpapers::PRESETS
@@ -403,9 +413,11 @@ impl Home {
             #[cfg(target_os = "android")]
             media_artwork: artwork::MediaArtwork::default(),
             preferences: settings::Preferences::default(),
-            settings_select: settings::Control::Favorites,
+            settings: screenroom_core::settings::SettingsState::default(),
+            settings_motion: settings::SettingsMotion::default(),
             settings_scroll: ScrollHandle::new(),
-            home_rows: home_rows::HomeRowsState::default(),
+            settings_toast: None,
+            settings_toast_task: None,
             row_name_input,
             _row_name_events: row_name_events,
             clock: cx.new(Clock::new),
@@ -899,7 +911,7 @@ impl Home {
             cx.stop_propagation();
             return;
         }
-        if self.home_rows_open() {
+        if self.settings_open() {
             if self
                 .row_name_input
                 .read(cx)
@@ -907,23 +919,13 @@ impl Home {
                 .is_focused(window)
             {
                 if matches!(key, "up" | "down" | "escape") {
-                    self.home_rows_key(key, window, cx);
+                    self.settings_key_down(key, window, cx);
                     cx.stop_propagation();
                 }
                 return;
             }
             if key != "enter" {
-                self.home_rows_key(key, window, cx);
-            } else if !event.is_held {
-                self.select_press
-                    .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
-            }
-            cx.stop_propagation();
-            return;
-        }
-        if self.settings_controls().is_some() {
-            if key != "enter" {
-                self.settings_key(key, window, cx);
+                self.settings_key_down(key, window, cx);
             } else if !event.is_held {
                 self.select_press
                     .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
@@ -1185,10 +1187,32 @@ impl Home {
             .sample(now, MotionTokens::FRAME_LEAD, reduce_motion);
         self.ambient_shadow
             .sample(now, MotionTokens::FRAME_LEAD, reduce_motion);
-        if (home_focus.is_none() && !self.ambient_accent.is_settled())
+        self.ambient_glow.retarget(
+            effective.glow_tint,
+            now,
+            MotionTokens::FRAME_LEAD,
+            reduce_motion,
+        );
+        self.ambient_glow
+            .sample(now, MotionTokens::FRAME_LEAD, reduce_motion);
+        if (home_focus.is_none()
+            && (!self.ambient_accent.is_settled() || !self.ambient_glow.is_settled()))
             || !self.ambient_shadow.is_settled()
         {
             animating = true;
+        }
+        if self.navigation.route() == &Route::Settings {
+            self.settings_motion
+                .rail_y
+                .sample(now, MotionTokens::FRAME_LEAD, reduce_motion);
+            self.settings_motion
+                .pane_enter
+                .sample(now, MotionTokens::FRAME_LEAD, reduce_motion);
+            if !self.settings_motion.rail_y.is_settled()
+                || !self.settings_motion.pane_enter.is_settled()
+            {
+                animating = true;
+            }
         }
 
         animating
@@ -1455,7 +1479,7 @@ impl Home {
     }
 
     pub(crate) fn activate_pressed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.home_rows_open() {
+        if self.settings_open() {
             if !self
                 .row_name_input
                 .read(cx)
@@ -1463,14 +1487,7 @@ impl Home {
                 .is_focused(window)
                 && self.select_press.take().is_some()
             {
-                self.home_rows_key("enter", window, cx);
-            }
-            cx.stop_propagation();
-            return;
-        }
-        if self.settings_controls().is_some() {
-            if self.select_press.take().is_some() {
-                self.settings_key("enter", window, cx);
+                self.settings_activate(window, cx);
             }
             cx.stop_propagation();
             return;
@@ -1629,7 +1646,11 @@ impl Home {
             return;
         }
         if origin == Focus::ToolbarSettings {
-            self.open_settings(Route::Settings, cx);
+            self.open_settings(
+                screenroom_core::settings::SettingsSection::Appearance,
+                false,
+                cx,
+            );
             return;
         }
         if origin == Focus::Toolbar {
@@ -1692,7 +1713,11 @@ impl Home {
         }
         if is_favorites {
             match item {
-                None => self.open_drawer(Route::EditFavorites, window, cx),
+                None => self.open_settings(
+                    screenroom_core::settings::SettingsSection::Favorites,
+                    true,
+                    cx,
+                ),
                 Some(id) if long_press => self.open_app_actions(id.clone(), cx),
                 Some(_id) => {
                     #[cfg(target_os = "android")]
@@ -2007,7 +2032,7 @@ impl Render for Home {
 
         let live_accent = self.ambient_accent.current();
         let live_shadow = self.ambient_shadow.current();
-        let live_glow = hero_palette.glow_tint;
+        let live_glow = self.ambient_glow.current();
         let effective_accent = if self.preferences.glow {
             hero_palette.accent
         } else {
@@ -2229,36 +2254,18 @@ impl Render for Home {
                 !cards.is_empty()
             });
         }
-        let view = view.when_some(self.settings_controls(), |view, (title, controls)| {
-            let mut extra_lines = Vec::new();
-            #[cfg(target_os = "android")]
-            if title == "Sources"
-                && let Some(message) = self.catalog.refresh_message
-            {
-                extra_lines.push(message.to_owned());
-            }
-            if title == "Home button" {
-                extra_lines.extend(self.home_status_lines());
-            }
-            let panel = settings::element(
-                title,
-                &controls,
-                &self.settings_select,
-                &self.preferences,
-                &self.settings_scroll,
-                &self.wallpaper_previews,
-                live_glow,
+        let view = if self.settings_open() {
+            let clock_label = self.clock.read(cx).label.clone();
+            view.child(self.render_settings(
                 live_accent,
-                route_entrance,
-                extra_lines,
+                live_glow,
+                clock_label.as_ref(),
+                window,
                 cx,
-            );
-            view.child(panel)
-        });
-        let view = view.when_some(
-            self.render_home_rows(live_accent, live_glow, route_entrance, window, cx),
-            |view, panel| view.child(panel),
-        );
+            ))
+        } else {
+            view
+        };
         view.when_some(details_artwork, |view, (backdrop, poster, palette)| {
             let row_title = match self.navigation.focus() {
                 Focus::Shelf { row, .. } => {

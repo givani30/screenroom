@@ -182,10 +182,7 @@ fn drawer_tile(
 
 impl Home {
     pub(crate) fn drawer_open(&self) -> bool {
-        matches!(
-            self.navigation.route(),
-            Route::AppDrawer | Route::EditFavorites
-        )
+        self.navigation.route() == &Route::AppDrawer
     }
 
     pub(crate) fn open_drawer(
@@ -209,9 +206,6 @@ impl Home {
     }
 
     pub(crate) fn drawer_columns(&self, window: &Window) -> usize {
-        if self.navigation.route() == &Route::EditFavorites {
-            return 1;
-        }
         layout::drawer_columns(
             window.viewport_size().width.as_f32(),
             window.rem_size().as_f32(),
@@ -251,14 +245,10 @@ impl Home {
         if !self.launcher.matches(&query, &id) {
             return;
         }
-        if self.navigation.route() == &Route::EditFavorites {
-            self.open_app_actions(id, cx);
-        } else {
-            #[cfg(target_os = "android")]
-            crate::android::launch_app(&id);
-            #[cfg(target_os = "linux")]
-            log::info!("Launch fixture app {id}");
-        }
+        #[cfg(target_os = "android")]
+        crate::android::launch_app(&id);
+        #[cfg(target_os = "linux")]
+        log::info!("Launch fixture app {id}");
     }
 
     pub(crate) fn toggle_all_apps(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -276,7 +266,7 @@ impl Home {
             return;
         }
         self.catalog.close();
-        self.reset_home_rows_transients();
+        self.settings.reset_transients();
         self.navigation.home();
         self.open_drawer(Route::AppDrawer, window, cx);
     }
@@ -359,16 +349,11 @@ impl Home {
         cx: &Context<Self>,
     ) -> gpui::Div {
         let viewport = window.viewport_size();
-        let editing = self.navigation.route() == &Route::EditFavorites;
         let query = self.search.read(cx).value();
         let query = query.trim();
         let matches: Vec<_> = self.launcher.matching_apps(query).collect();
         let columns = self.drawer_columns(window);
-        let count_label = if editing {
-            format!("{} pinned", self.launcher.visible_favorites().count())
-        } else {
-            format!("{} installed", matches.len())
-        };
+        let count_label = format!("{} installed", matches.len());
         let accent = AmbientPalette::to_rgb_u32(live_accent);
         settings::panel_surface(live_glow, self.preferences.glow, route_entrance)
             .flex()
@@ -389,11 +374,7 @@ impl Home {
                             .flex()
                             .items_baseline()
                             .gap(rems(0.85))
-                            .child(settings::panel_heading(if editing {
-                                "Edit favorites"
-                            } else {
-                                "All apps"
-                            }))
+                            .child(settings::panel_heading("All apps"))
                             .child(
                                 div()
                                     .text_size(rems(0.75))
@@ -457,19 +438,16 @@ impl Home {
                                     .relative()
                                     .flex_1()
                                     .min_w_0()
-                                    .when(!editing, |tile| {
-                                        tile.max_w(px(layout::drawer_tile_max_width_px(
-                                            viewport.width.as_f32(),
-                                            window.rem_size().as_f32(),
-                                            columns,
-                                        )))
-                                    })
-                                    .when(editing, |tile| tile.max_w(rems(36.0)))
+                                    .max_w(px(layout::drawer_tile_max_width_px(
+                                        viewport.width.as_f32(),
+                                        window.rem_size().as_f32(),
+                                        columns,
+                                    )))
                                     .child(drawer_tile(
                                         &app.label,
                                         focused,
                                         artwork,
-                                        editing,
+                                        false,
                                         pinned,
                                         live_accent,
                                     ))

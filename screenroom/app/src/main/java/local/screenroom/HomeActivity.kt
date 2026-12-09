@@ -114,6 +114,10 @@ class HomeActivity : GpuiInputActivity() {
 
     fun tmdbCacheDir(): String = rustHost.tmdbCacheDir()
 
+    fun mediaCacheSize(): Long = rustHost.mediaCacheSize()
+
+    fun clearMediaCache(): Boolean = rustHost.clearMediaCache()
+
     fun loadContentArtwork(value: String): ByteArray? = rustHost.loadContentArtwork(value)
 
     fun requestListingsPermission() = rustHost.requestListingsPermission()
