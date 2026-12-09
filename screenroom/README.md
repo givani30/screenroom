@@ -17,7 +17,7 @@ Install JDK 17, Android SDK Platform 36, NDK 27.2.12479018, Rust target `armv7-l
 - `just linux` runs the shared GPUI fixture.
 - `just test` runs workspace tests.
 - `just android-debug` builds the ARMv7 Rust library and debug APK (`screenroom/app/build/outputs/apk/debug/app-debug.apk`).
-- `just android-release` builds the optimized ARMv7 Rust library and unsigned release APK (`screenroom/app/build/outputs/apk/release/app-release-unsigned.apk`).
+- `just android-release` builds the optimized ARMv7 Rust library and signed release APK (`screenroom/app/build/outputs/apk/release/app-release.apk`). When `SCREENROOM_KEYSTORE_PATH`, `SCREENROOM_KEYSTORE_PASSWORD`, `SCREENROOM_KEY_ALIAS`, and `SCREENROOM_KEY_PASSWORD` are set in `.env` or the environment, Gradle signs with that keystore; otherwise it falls back to the Android debug keystore for in-place local TV installs.
 
 Optional Gradle properties:
 - `-PscreenroomSideBySide=true` builds as `local.screenroom.v2` ("Screenroom Dev") for side-by-side testing.

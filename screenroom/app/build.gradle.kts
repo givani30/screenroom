@@ -23,6 +23,25 @@ val tmdbToken = envValues["TMDB_ACCESS_TOKEN"].orEmpty()
 require(tmdbToken.isEmpty() || tmdbToken.matches(Regex("[A-Za-z0-9._-]+"))) {
     "TMDB_ACCESS_TOKEN in the repository .env has an invalid format."
 }
+val keystorePath = (envValues["SCREENROOM_KEYSTORE_PATH"] ?: System.getenv("SCREENROOM_KEYSTORE_PATH"))
+    ?.takeIf { it.isNotBlank() }
+val releaseKeystorePassword = (envValues["SCREENROOM_KEYSTORE_PASSWORD"] ?: System.getenv("SCREENROOM_KEYSTORE_PASSWORD"))
+    ?.takeIf { it.isNotBlank() }
+val releaseKeyAlias = (envValues["SCREENROOM_KEY_ALIAS"] ?: System.getenv("SCREENROOM_KEY_ALIAS"))
+    ?.takeIf { it.isNotBlank() }
+val releaseKeyPassword = (envValues["SCREENROOM_KEY_PASSWORD"] ?: System.getenv("SCREENROOM_KEY_PASSWORD"))
+    ?.takeIf { it.isNotBlank() }
+val releaseKeystoreFile = keystorePath?.let { path ->
+    val candidate = File(path)
+    val resolved = if (candidate.isAbsolute) candidate else rootProject.layout.projectDirectory.dir("..").asFile.resolve(path)
+    require(resolved.isFile) {
+        "SCREENROOM_KEYSTORE_PATH does not point to a file: ${resolved.path}"
+    }
+    require(!releaseKeystorePassword.isNullOrBlank() && !releaseKeyAlias.isNullOrBlank() && !releaseKeyPassword.isNullOrBlank()) {
+        "SCREENROOM_KEYSTORE_PASSWORD, SCREENROOM_KEY_ALIAS, and SCREENROOM_KEY_PASSWORD must be set when SCREENROOM_KEYSTORE_PATH is set."
+    }
+    resolved
+}
 
 android {
     namespace = "local.screenroom"
@@ -41,6 +60,21 @@ android {
     }
 
     buildFeatures { buildConfig = true }
+    if (releaseKeystoreFile != null) {
+        signingConfigs {
+            create("release") {
+                storeFile = releaseKeystoreFile
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+    buildTypes {
+        getByName("release") {
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+        }
+    }
     // Cargo emits this dependency's standalone cdylib too. Screenroom links its Rust code statically.
     packaging.jniLibs.excludes += "**/libgpui_mobile.so"
     compileOptions {
