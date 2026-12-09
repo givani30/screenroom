@@ -15,10 +15,10 @@ fmt:
 
 android-debug:
     rustup target add {{android_target}}
-    cargo ndk -t {{android_abi}} -P {{android_api}} -o screenroom/app/build/rust/jniLibs build --locked -p screenroom-ui --lib
-    cd screenroom && ./gradlew :app:assembleDebug
+    if [ -n "${ANDROID_HOME:-}" ]; then unset ANDROID_SDK_ROOT; fi; cargo ndk -t {{android_abi}} -P {{android_api}} -o screenroom/app/build/rust/jniLibs build --locked -p screenroom-ui --lib
+    cd screenroom && if [ -n "${ANDROID_HOME:-}" ]; then unset ANDROID_SDK_ROOT; fi; ./gradlew :app:assembleDebug
 
 android-release:
     rustup target add {{android_target}}
-    cargo ndk -t {{android_abi}} -P {{android_api}} -o screenroom/app/build/rust/releaseJniLibs build --release --locked -p screenroom-ui --lib
-    cd screenroom && ./gradlew :app:assembleRelease
+    if [ -n "${ANDROID_HOME:-}" ]; then unset ANDROID_SDK_ROOT; fi; cargo ndk -t {{android_abi}} -P {{android_api}} -o screenroom/app/build/rust/releaseJniLibs build --release --locked -p screenroom-ui --lib
+    cd screenroom && if [ -n "${ANDROID_HOME:-}" ]; then unset ANDROID_SDK_ROOT; fi; ./gradlew :app:assembleRelease
