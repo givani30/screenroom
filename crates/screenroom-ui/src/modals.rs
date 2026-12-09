@@ -463,6 +463,20 @@ impl Home {
                     .get(selected)
                     .is_some_and(|action| *action == AppAction::Move)
                 {
+                    self.navigation.back();
+                    if self.navigation.route() == &Route::AppDrawer {
+                        self.overlay = OverlayState::None;
+                        self.open_settings(
+                            screenroom_core::settings::SettingsSection::Favorites,
+                            true,
+                            cx,
+                        );
+                        self.enter_favorites_move_mode(&id, cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                        return true;
+                    }
+                    self.navigation.open(Route::AppActions(id.clone()));
                     // "Move favorite" opens the ordering editor and keeps the
                     // saved order untouched until it is saved.
                     let draft = self.launcher.favorite_order();

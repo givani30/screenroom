@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
 
@@ -12,20 +12,24 @@ use screenroom_core::{
     library::{LibraryState, MediaKey, WatchlistItem},
     motion::{MotionTokens, Spring1D},
     navigation::Route,
-    rows::{DEFAULT_INITIAL_ROW, RowDefinition, default_rows},
+    rows::{
+        DEFAULT_INITIAL_ROW, ROWS_SCHEMA_VERSION, RowDefinition, default_rows,
+        ensure_favorites_row, ensure_watchlist_row_above_continue_watching, migrate_legacy_rows,
+    },
     settings::{
-        GraphicsBackend, SettingsFocusZone, SettingsModal, SettingsSection, SettingsState,
-        SettingsSubView, SettingsTarget, TmdbEditorField,
+        GraphicsBackend, SettingsBackAction, SettingsFocusZone, SettingsModal, SettingsSection,
+        SettingsState, SettingsSubView, SettingsTarget, TmdbEditorField,
     },
     tv_listings::{CatalogKind, Listing},
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
     Home,
     modals::modal_button,
     shelves::focus_ring,
     ten_foot::{
-        badge_color_for_id, cycler_pill, editorial_heading, hairline_row, keybar_footer,
+        app_artwork_badge, badge_color_for_id, cycler_pill, editorial_heading, hairline_row,
         section_eyebrow, section_heading, status_pill, tactile_switch,
     },
 };
@@ -67,6 +71,108 @@ impl Default for Preferences {
             preferred_initial_row: Some(DEFAULT_INITIAL_ROW.to_owned()),
             hidden_listings: BTreeMap::new(),
             library: LibraryState::default(),
+        }
+    }
+}
+
+/// The preferences as they travel to the Android host (and any other JSON
+/// persistence layer). Field defaults keep snapshots saved by older builds
+/// loading cleanly: missing booleans fall back to their historical values and
+/// unknown graphics backends fall back to `Auto`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct StoredPreferences {
+    pub(crate) compact_ui: bool,
+    pub(crate) clock24: bool,
+    pub(crate) glow: bool,
+    pub(crate) reduce_motion: bool,
+    pub(crate) graphics_backend: String,
+    pub(crate) media_cache_bytes: u64,
+    pub(crate) wallpaper: String,
+    #[serde(default)]
+    pub(crate) rows: Vec<RowDefinition>,
+    pub(crate) preferred_initial_row: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub(crate) hidden_rows: BTreeSet<String>,
+    #[serde(default, skip_serializing)]
+    pub(crate) discovery_row_order: Vec<String>,
+    #[serde(default)]
+    pub(crate) rows_schema_version: u32,
+    pub(crate) hidden_listings: BTreeMap<String, i64>,
+}
+
+impl Default for StoredPreferences {
+    fn default() -> Self {
+        Self {
+            compact_ui: false,
+            clock24: true,
+            glow: true,
+            reduce_motion: false,
+            graphics_backend: "auto".to_owned(),
+            media_cache_bytes: 0,
+            wallpaper: crate::wallpapers::DEFAULT_WALLPAPER_ID.to_owned(),
+            rows: Vec::new(),
+            preferred_initial_row: Some(DEFAULT_INITIAL_ROW.to_owned()),
+            hidden_rows: BTreeSet::new(),
+            discovery_row_order: Vec::new(),
+            rows_schema_version: 0,
+            hidden_listings: BTreeMap::new(),
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl StoredPreferences {
+    pub(crate) fn into_preferences(self) -> Preferences {
+        let mut rows = if self.rows.is_empty() {
+            if !self.hidden_rows.is_empty() || !self.discovery_row_order.is_empty() {
+                migrate_legacy_rows(&self.hidden_rows, &self.discovery_row_order)
+            } else {
+                default_rows()
+            }
+        } else {
+            let mut rows = self.rows;
+            if self.rows_schema_version < ROWS_SCHEMA_VERSION {
+                ensure_watchlist_row_above_continue_watching(&mut rows);
+            }
+            rows
+        };
+        ensure_favorites_row(&mut rows);
+        let preferred_initial_row = match self.preferred_initial_row {
+            Some(ref id) if id.trim().is_empty() => Some(DEFAULT_INITIAL_ROW.to_owned()),
+            other => other,
+        };
+        Preferences {
+            compact_ui: self.compact_ui,
+            clock24: self.clock24,
+            glow: self.glow,
+            reduce_motion: self.reduce_motion,
+            graphics_backend: GraphicsBackend::from_stored(&self.graphics_backend),
+            media_cache_bytes: self.media_cache_bytes,
+            wallpaper: self.wallpaper,
+            rows,
+            preferred_initial_row,
+            hidden_listings: self.hidden_listings,
+            library: LibraryState::default(),
+        }
+    }
+
+    pub(crate) fn from_preferences(prefs: &Preferences) -> Self {
+        Self {
+            compact_ui: prefs.compact_ui,
+            clock24: prefs.clock24,
+            glow: prefs.glow,
+            reduce_motion: prefs.reduce_motion,
+            graphics_backend: prefs.graphics_backend.as_stored().to_owned(),
+            media_cache_bytes: prefs.media_cache_bytes,
+            wallpaper: prefs.wallpaper.clone(),
+            rows: prefs.rows.clone(),
+            preferred_initial_row: prefs.preferred_initial_row.clone(),
+            hidden_rows: BTreeSet::new(),
+            discovery_row_order: Vec::new(),
+            rows_schema_version: ROWS_SCHEMA_VERSION,
+            hidden_listings: prefs.hidden_listings.clone(),
         }
     }
 }
@@ -517,7 +623,7 @@ impl Home {
         } else {
             16.0
         };
-        let pitch_px = 3.75 * rem_px;
+        let pitch_px = 3.2 * rem_px;
         self.settings_motion
             .rail_y
             .snap(section.index() as f32 * pitch_px);
@@ -546,12 +652,12 @@ impl Home {
 
         match self.settings.section {
             SettingsSection::Appearance => vec![
-                // 0: header, 1: 16:9 home preview
-                (SettingsTarget::WallpaperStrip, 2),
-                (SettingsTarget::AmbientGlow, 3),
-                (SettingsTarget::CompactUi, 4),
-                (SettingsTarget::Clock24, 5),
-                (SettingsTarget::ReduceMotion, 6),
+                // 0: header
+                (SettingsTarget::WallpaperStrip, 1),
+                (SettingsTarget::AmbientGlow, 2),
+                (SettingsTarget::CompactUi, 3),
+                (SettingsTarget::Clock24, 4),
+                (SettingsTarget::ReduceMotion, 5),
             ],
             SettingsSection::HomeRows => self.home_rows_targets(),
             SettingsSection::Favorites => {
@@ -621,7 +727,7 @@ impl Home {
         } else {
             16.0
         };
-        let pitch_px = 3.75 * rem_px;
+        let pitch_px = 3.2 * rem_px;
         self.settings_motion
             .retarget_rail(self.settings.section, pitch_px, Instant::now(), reduce);
     }
@@ -733,11 +839,7 @@ impl Home {
                     }
                 }
                 "escape" => {
-                    if self.settings.cancel_row_reorder(&mut self.preferences.rows) {
-                        self.apply_settings(window, cx);
-                        self.sync_settings_right_scroll();
-                        self.show_settings_toast("Row order reverted", cx);
-                    }
+                    self.settings_back_step(window, cx);
                 }
                 _ => return,
             }
@@ -777,12 +879,7 @@ impl Home {
                     }
                 }
                 "escape" => {
-                    if let Some((app_id, snapshot)) = self.settings.cancel_fav_move() {
-                        self.launcher.restore_favorites(snapshot);
-                        self.sync_pinned_strip_to_app(&app_id);
-                        self.sync_shelves();
-                        self.show_settings_toast("Favorites order reverted", cx);
-                    }
+                    self.settings_back_step(window, cx);
                 }
                 _ => return,
             }
@@ -841,46 +938,34 @@ impl Home {
         // 5. Right Pane Navigation
         match key {
             "escape" => {
-                if self.settings.sub_view.is_some() {
-                    self.settings.close_sub_view();
-                    self.settings_scroll_reset();
-                    self.trigger_settings_pane_enter(cx);
-                    self.sync_settings_right_scroll();
-                } else {
-                    self.settings.return_to_rail();
-                }
+                self.settings_back_step(window, cx);
             }
             "left" | "right" => {
                 let forward = key == "right";
                 let delta = if forward { 1 } else { -1 };
                 match self.settings.focus_target.clone() {
                     SettingsTarget::WallpaperStrip => {
-                        if !forward && self.settings.wallpaper_index == 0 {
-                            self.settings.return_to_rail();
-                        } else {
-                            let max_idx = crate::wallpapers::SETS.len().saturating_sub(1);
-                            let next = (self.settings.wallpaper_index as i32 + delta)
-                                .clamp(0, max_idx as i32)
-                                as usize;
-                            if next != self.settings.wallpaper_index {
-                                self.settings.wallpaper_index = next;
-                                let (id, name) = crate::wallpapers::SETS[next];
-                                self.preferences.wallpaper = id.to_owned();
-                                self.apply_settings(window, cx);
-                                self.show_settings_toast(format!("Wallpaper: {name}"), cx);
-                            }
+                        if let Some(index) = self.settings.move_strip(
+                            self.settings.wallpaper_index,
+                            crate::wallpapers::SETS.len(),
+                            forward,
+                        ) {
+                            self.settings.wallpaper_index = index;
+                            let (id, name) = crate::wallpapers::SETS[index];
+                            self.preferences.wallpaper = id.to_owned();
+                            self.apply_settings(window, cx);
+                            self.show_settings_toast(format!("Wallpaper: {name}"), cx);
                         }
                     }
                     SettingsTarget::PinnedStrip => {
-                        let pinned_count = self.launcher.visible_favorites().count();
-                        if !forward && self.settings.pinned_strip_index == 0 {
-                            self.settings.return_to_rail();
-                        } else if pinned_count > 0 {
-                            let next = (self.settings.pinned_strip_index as i32 + delta)
-                                .clamp(0, (pinned_count - 1) as i32)
-                                as usize;
-                            self.settings.pinned_strip_index = next;
-                            if let Some(app) = self.launcher.visible_favorites().nth(next) {
+                        if let Some(index) = self.settings.move_strip(
+                            self.settings.pinned_strip_index,
+                            self.launcher.visible_favorites().count(),
+                            forward,
+                        ) {
+                            self.settings.pinned_strip_index = index;
+                            self.settings_pinned_scroll.scroll_to_item(index);
+                            if let Some(app) = self.launcher.visible_favorites().nth(index) {
                                 self.settings.focused_app_id = Some(app.id.clone());
                             }
                         }
@@ -946,6 +1031,32 @@ impl Home {
                 return;
             }
             _ => return,
+        }
+        cx.notify();
+    }
+
+    /// Runs one Back/Esc unwind step over the settings surface: active modal →
+    /// reorder/move session → drill-in sub-view → rail. Right-pane rows never
+    /// leave the section on Esc; that hand-off happens through `Back`.
+    fn settings_back_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.settings.back_step(&mut self.preferences.rows) {
+            Some(SettingsBackAction::RowReorderReverted) => {
+                self.apply_settings(window, cx);
+                self.sync_settings_right_scroll();
+                self.show_settings_toast("Row order reverted", cx);
+            }
+            Some(SettingsBackAction::FavoritesMoveReverted { app_id, snapshot }) => {
+                self.launcher.restore_favorites(snapshot);
+                self.sync_pinned_strip_to_app(&app_id);
+                self.sync_shelves();
+                self.show_settings_toast("Favorites order reverted", cx);
+            }
+            Some(SettingsBackAction::SubViewClosed) => {
+                self.settings_scroll_reset();
+                self.trigger_settings_pane_enter(cx);
+                self.sync_settings_right_scroll();
+            }
+            _ => {}
         }
         cx.notify();
     }
@@ -1130,10 +1241,12 @@ impl Home {
                 .pinned_strip_index
                 .min(count.saturating_sub(1));
         }
+        self.settings_pinned_scroll
+            .scroll_to_item(self.settings.pinned_strip_index);
         self.settings.focused_app_id = Some(app_id.to_owned());
     }
 
-    fn enter_favorites_move_mode(&mut self, app_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn enter_favorites_move_mode(&mut self, app_id: &str, cx: &mut Context<Self>) {
         self.settings
             .enter_fav_move(app_id.to_owned(), self.launcher.favorite_ids());
         self.sync_pinned_strip_to_app(app_id);
@@ -1180,12 +1293,11 @@ impl Home {
         &self,
         live_accent: [f32; 3],
         live_glow: [f32; 3],
-        clock_label: &str,
         window: &Window,
         cx: &Context<Self>,
     ) -> gpui::Div {
         let accent = AmbientPalette::to_rgb_u32(live_accent);
-        let wash_alpha = if self.preferences.glow { 0.56 } else { 0.12 };
+        let wash_alpha = if self.preferences.glow { 0.48 } else { 0.10 };
         let wash_top = rgba(AmbientPalette::to_rgba_u32(live_glow, wash_alpha));
         let pane_t = self.settings_motion.pane_enter.position().clamp(0.0, 1.0);
         let rail_y_px = self.settings_motion.rail_y.position();
@@ -1195,9 +1307,7 @@ impl Home {
         let wp_preset =
             crate::wallpapers::image_for_set(wp_set.0, crate::wallpapers::current_rotation());
 
-        let right_children =
-            self.render_settings_right_children(live_accent, live_glow, clock_label, wp_preset, cx);
-        let hints = self.settings_keybar_hints();
+        let right_children = self.render_settings_right_children(live_accent, wp_preset, cx);
         let shadow: Hsla = rgba(0x00000080).into();
 
         div()
@@ -1224,157 +1334,103 @@ impl Home {
                             .w(gpui::relative(0.27))
                             .h_full()
                             .flex_none()
-                            .px(rems(1.5))
-                            .py(rems(1.75))
-                            .bg(rgba(0x0a0d13a6))
+                            .px(rems(1.75))
+                            .py(rems(2.25))
+                            .bg(rgba(0x0a0d1399))
                             .border_r_1()
-                            .border_color(rgba(0xffffff14))
+                            .border_color(rgba(0xffffff12))
                             .flex()
                             .flex_col()
-                            .justify_between()
+                            .gap(rems(2.0))
                             .child(
                                 div()
+                                    .px(rems(0.65))
                                     .flex()
-                                    .flex_col()
-                                    .gap(rems(1.5))
+                                    .items_center()
+                                    .gap(rems(0.85))
                                     .child(
-                                        div()
-                                            .px(rems(0.65))
-                                            .flex()
-                                            .items_center()
-                                            .gap(rems(0.85))
-                                            .child(
-                                                div()
-                                                    .w(px(36.0))
-                                                    .h(px(36.0))
-                                                    .rounded(rems(0.55))
-                                                    .bg(rgb(0x152131))
-                                                    .border_1()
-                                                    .border_color(rgba(0xffffff1a))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_size(rems(1.0))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(rgb(accent))
-                                                    .child("S"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .child(section_eyebrow(
-                                                        "SCREENROOM",
-                                                        live_accent,
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .text_size(rems(1.875))
-                                                            .line_height(rems(1.95))
-                                                            .font_family("Instrument Serif")
-                                                            .text_color(rgb(0xf6f4f0))
-                                                            .child("Settings"),
-                                                    ),
-                                            ),
+                                        img(self.screenroom_logo.clone())
+                                            .flex_none()
+                                            .w(px(36.0))
+                                            .h(px(36.0))
+                                            .rounded(rems(0.55))
+                                            .object_fit(gpui::ObjectFit::Cover),
                                     )
                                     .child(
                                         div()
-                                            .relative()
                                             .flex()
                                             .flex_col()
-                                            .gap(rems(0.25))
+                                            .child(section_eyebrow("SCREENROOM", live_accent))
                                             .child(
                                                 div()
-                                                    .absolute()
-                                                    .top(px(rail_y_px))
-                                                    .left_0()
-                                                    .right_0()
-                                                    .h(rems(3.5))
-                                                    .rounded(rems(0.75))
-                                                    .bg(if rail_focused {
-                                                        rgba(0x202938ff)
-                                                    } else {
-                                                        rgba(0xffffff11)
-                                                    })
-                                                    .when(rail_focused, |ind| {
-                                                        ind.shadow(vec![
-                                                            BoxShadow::new(
-                                                                px(0.0),
-                                                                px(8.0),
-                                                                shadow,
-                                                            )
-                                                            .blur_radius(px(16.0)),
-                                                        ])
-                                                        .child(focus_ring(0.75, 1.0))
-                                                    })
-                                                    .when(!rail_focused, |ind| {
-                                                        ind.border_l_2().border_color(rgb(accent))
-                                                    }),
-                                            )
-                                            .children(SettingsSection::ALL.into_iter().map(
-                                                |sec| {
-                                                    let active = self.settings.section == sec;
-                                                    let item = div()
-                                                        .relative()
-                                                        .h(rems(3.5))
-                                                        .px(rems(1.0))
-                                                        .rounded(rems(0.75))
-                                                        .flex()
-                                                        .flex_col()
-                                                        .justify_center()
-                                                        .child(
-                                                            div()
-                                                                .text_size(rems(1.0))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(rgb(if active {
-                                                                    0xf6f4f0
-                                                                } else {
-                                                                    0x9aa7ba
-                                                                }))
-                                                                .child(sec.label()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(rems(0.8125))
-                                                                .text_color(rgb(if active {
-                                                                    0xc8d2e0
-                                                                } else {
-                                                                    0x7c889b
-                                                                }))
-                                                                .child(sec.subtitle()),
-                                                        );
-                                                    modal_button(
-                                                        format!("sr-rail:{sec:?}"),
-                                                        rail_focused && active,
-                                                        item,
-                                                        cx,
-                                                        move |home, _, cx| {
-                                                            home.switch_settings_section(
-                                                                sec, false, cx,
-                                                            );
-                                                        },
-                                                    )
-                                                },
-                                            )),
+                                                    .text_size(rems(1.875))
+                                                    .line_height(rems(1.95))
+                                                    .font_family("Instrument Serif")
+                                                    .text_color(rgb(0xf6f4f0))
+                                                    .child("Settings"),
+                                            ),
                                     ),
                             )
                             .child(
                                 div()
-                                    .px(rems(0.65))
-                                    .pt(rems(0.85))
-                                    .border_t_1()
-                                    .border_color(rgba(0xffffff14))
+                                    .relative()
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_size(rems(0.8125))
+                                    .flex_col()
+                                    .gap(rems(0.35))
                                     .child(
                                         div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xf0e9de))
-                                            .child(clock_label.to_owned()),
+                                            .absolute()
+                                            .top(px(rail_y_px))
+                                            .left_0()
+                                            .right_0()
+                                            .h(rems(2.85))
+                                            .rounded(rems(0.75))
+                                            .bg(if rail_focused {
+                                                rgba(0x202938ff)
+                                            } else {
+                                                rgba(0xffffff11)
+                                            })
+                                            .when(rail_focused, |ind| {
+                                                ind.shadow(vec![
+                                                    BoxShadow::new(px(0.0), px(8.0), shadow)
+                                                        .blur_radius(px(16.0)),
+                                                ])
+                                                .child(focus_ring(0.75, 1.0))
+                                            })
+                                            .when(!rail_focused, |ind| {
+                                                ind.border_l_2().border_color(rgb(accent))
+                                            }),
                                     )
-                                    .child(div().text_color(rgb(0x9aa7ba)).child(wp_set.1)),
+                                    .children(SettingsSection::ALL.into_iter().map(|sec| {
+                                        let active = self.settings.section == sec;
+                                        let item = div()
+                                            .relative()
+                                            .h(rems(2.85))
+                                            .px(rems(1.0))
+                                            .rounded(rems(0.75))
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_size(rems(1.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(if active {
+                                                        0xf6f4f0
+                                                    } else {
+                                                        0x9aa7ba
+                                                    }))
+                                                    .child(sec.label()),
+                                            );
+                                        modal_button(
+                                            format!("sr-rail:{sec:?}"),
+                                            rail_focused && active,
+                                            item,
+                                            cx,
+                                            move |home, _, cx| {
+                                                home.switch_settings_section(sec, false, cx);
+                                            },
+                                        )
+                                    })),
                             ),
                     )
                     // RIGHT EDITORIAL STAGE (73%)
@@ -1384,11 +1440,17 @@ impl Home {
                             .w(gpui::relative(0.73))
                             .h_full()
                             .min_w_0()
-                            .child(self.render_contextual_upper_right_art(
-                                live_accent,
-                                wp_preset,
-                                window,
-                            ))
+                            .when(
+                                self.settings.section == SettingsSection::Appearance
+                                    && self.settings.sub_view.is_none(),
+                                |stage| {
+                                    stage.child(self.render_contextual_upper_right_art(
+                                        live_accent,
+                                        wp_preset,
+                                        window,
+                                    ))
+                                },
+                            )
                             .child(
                                 div()
                                     .id("settings-right-pane")
@@ -1396,63 +1458,43 @@ impl Home {
                                     .size_full()
                                     .overflow_y_scroll()
                                     .track_scroll(&self.settings_scroll)
-                                    .px(rems(2.5))
-                                    .pt(rems(1.75 + 0.45 * (1.0 - pane_t)))
-                                    .pb(rems(2.5))
+                                    .px(rems(3.25))
+                                    .pt(rems(2.25 + 0.45 * (1.0 - pane_t)))
+                                    .pb(rems(3.0))
                                     .opacity(0.16 + 0.84 * pane_t)
                                     .flex()
                                     .flex_col()
                                     .gap(rems(if self.preferences.compact_ui {
-                                        0.35
-                                    } else {
                                         0.45
+                                    } else {
+                                        0.6
                                     }))
                                     .children(right_children),
                             ),
                     ),
             )
-            .child(keybar_footer(&hints, self.settings_toast.as_deref()))
+            .when_some(self.settings_toast.as_deref(), |root, message| {
+                root.child(
+                    div()
+                        .absolute()
+                        .bottom(rems(1.5))
+                        .right(rems(2.0))
+                        .px(rems(0.9))
+                        .py(rems(0.35))
+                        .rounded_full()
+                        .bg(rgba(0x141a24ee))
+                        .border_1()
+                        .border_color(rgba(0xffffff22))
+                        .text_size(rems(0.8125))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xf6f4f0))
+                        .child(message.to_owned()),
+                )
+            })
             .when_some(
                 self.render_settings_modal(live_accent, cx),
                 |root, modal| root.child(modal),
             )
-    }
-
-    fn settings_keybar_hints(&self) -> Vec<&'static str> {
-        if self.settings.modal.is_some() {
-            vec!["↑↓ Select", "Enter Confirm", "Esc Close"]
-        } else if self.settings.row_reorder.is_some() {
-            vec!["↑↓ Move Row", "Enter Save Order", "Esc Cancel"]
-        } else if self.settings.fav_move.is_some() {
-            vec!["←→ Shift Position", "Enter Save Order", "Esc Cancel"]
-        } else if self.settings.focus_zone == SettingsFocusZone::Rail {
-            vec!["↑↓ Navigate", "→ Enter Section", "Esc Home"]
-        } else if matches!(
-            self.settings.sub_view,
-            Some(SettingsSubView::TmdbEditor { .. })
-        ) {
-            vec![
-                "↑↓ Navigate",
-                "←→ Cycle Option",
-                "Enter Edit / Save",
-                "Esc Home Rows",
-            ]
-        } else if matches!(
-            self.settings.sub_view,
-            Some(SettingsSubView::ProviderChannels { .. })
-        ) {
-            vec!["↑↓ Navigate", "Enter Add / Remove", "Esc Home Rows"]
-        } else if self.settings.section == SettingsSection::Appearance
-            && self.settings.focus_target == SettingsTarget::WallpaperStrip
-        {
-            vec!["←→ Select Wallpaper", "↑↓ Navigate", "Esc Categories"]
-        } else if self.settings.section == SettingsSection::Favorites
-            && self.settings.focus_target == SettingsTarget::PinnedStrip
-        {
-            vec!["←→ Select App", "Enter Move / Unpin", "↓ Installed Apps"]
-        } else {
-            vec!["← Categories", "↑↓ Navigate", "Enter Select"]
-        }
     }
 
     fn render_contextual_upper_right_art(
@@ -1633,23 +1675,23 @@ impl Home {
             .h(gpui::relative(0.42))
             .overflow_hidden()
             .child(art)
-            .child(div().absolute().inset_0().bg(linear_gradient(
-                90.0,
-                linear_color_stop(rgb(0x0a0d13), 0.0),
-                linear_color_stop(rgba(0x0a0d131f), 1.0),
-            )))
-            .child(div().absolute().inset_0().bg(linear_gradient(
-                180.0,
-                linear_color_stop(rgba(0x0a0d131f), 0.0),
-                linear_color_stop(rgb(0x0a0d13), 1.0),
-            )))
+            .when(self.settings.section == SettingsSection::Appearance, |el| {
+                el.child(div().absolute().inset_0().bg(linear_gradient(
+                    90.0,
+                    linear_color_stop(rgb(0x0a0d13), 0.0),
+                    linear_color_stop(rgba(0x0a0d131f), 1.0),
+                )))
+                .child(div().absolute().inset_0().bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(rgba(0x0a0d131f), 0.0),
+                    linear_color_stop(rgb(0x0a0d13), 1.0),
+                )))
+            })
     }
 
     fn render_settings_right_children(
         &self,
         live_accent: [f32; 3],
-        live_glow: [f32; 3],
-        clock_label: &str,
         wp_preset: &'static crate::wallpapers::WallpaperPreset,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
@@ -1665,13 +1707,9 @@ impl Home {
         }
 
         match self.settings.section {
-            SettingsSection::Appearance => self.render_appearance_right_pane(
-                live_accent,
-                live_glow,
-                clock_label,
-                wp_preset,
-                cx,
-            ),
+            SettingsSection::Appearance => {
+                self.render_appearance_right_pane(live_accent, wp_preset, cx)
+            }
             SettingsSection::HomeRows => self.render_home_rows_right_pane(live_accent, cx),
             SettingsSection::Favorites => self.render_favorites_right_pane(live_accent, cx),
             SettingsSection::Sources => self.render_sources_right_pane(live_accent, cx),
@@ -1683,14 +1721,11 @@ impl Home {
     fn render_appearance_right_pane(
         &self,
         accent_rgb: [f32; 3],
-        glow_rgb: [f32; 3],
-        clock_label: &str,
         wp_preset: &'static crate::wallpapers::WallpaperPreset,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         let right_focused =
             self.settings.focus_zone == SettingsFocusZone::Right && self.settings.modal.is_none();
-        let accent = AmbientPalette::to_rgb_u32(accent_rgb);
         let wp_set = crate::wallpapers::set(&self.preferences.wallpaper);
         let wp_count = crate::wallpapers::PRESETS
             .iter()
@@ -1701,8 +1736,6 @@ impl Home {
         } else {
             format!("{wp_count} wallpapers · rotates every 5 min")
         };
-        let pinned_preview: Vec<_> = self.launcher.visible_favorites().take(5).collect();
-        let compact = self.preferences.compact_ui;
 
         let mut children: Vec<AnyElement> = Vec::new();
 
@@ -1719,245 +1752,7 @@ impl Home {
                 .into_any_element(),
         );
 
-        // Child 1: Miniature 16:9 Home Preview
-        let glow_color = rgba(AmbientPalette::to_rgba_u32(
-            glow_rgb,
-            if self.preferences.glow { 0.62 } else { 0.0 },
-        ));
-        children.push(
-            div()
-                .relative()
-                .flex_none()
-                .w_full()
-                .h(px(230.0))
-                .mb(rems(0.35))
-                .rounded(rems(0.75))
-                .overflow_hidden()
-                .border_1()
-                .border_color(rgba(0xffffff1f))
-                .bg(rgb(0x0a0d13))
-                .when_some(self.wallpaper_previews.get(wp_preset.id), |preview, src| {
-                    preview.child(
-                        img(src.clone())
-                            .absolute()
-                            .inset_0()
-                            .size_full()
-                            .object_fit(gpui::ObjectFit::Cover)
-                            .opacity(0.85),
-                    )
-                })
-                .child(div().absolute().inset_0().bg(linear_gradient(
-                    135.0,
-                    linear_color_stop(rgba(0x0a0d13e0), 0.1),
-                    linear_color_stop(glow_color, 1.0),
-                )))
-                .child(div().absolute().inset_0().bg(linear_gradient(
-                    180.0,
-                    linear_color_stop(rgba(0x0a0d1300), 0.0),
-                    linear_color_stop(rgb(0x0a0d13), 0.95),
-                )))
-                .child(
-                    div()
-                        .relative()
-                        .size_full()
-                        .p(rems(1.0))
-                        .flex()
-                        .flex_col()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(rems(0.875))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(0xf6f4f0))
-                                        .child("Screenroom."),
-                                )
-                                .child(
-                                    div()
-                                        .px(rems(0.75))
-                                        .py(rems(0.2))
-                                        .rounded_full()
-                                        .bg(rgba(0x0e131cd9))
-                                        .border_1()
-                                        .border_color(rgba(0xffffff1f))
-                                        .flex()
-                                        .items_center()
-                                        .gap(rems(0.6))
-                                        .text_size(rems(0.6875))
-                                        .child(div().text_color(rgb(0x9aa7ba)).child("All apps"))
-                                        .child(div().text_color(rgb(0x9aa7ba)).child("Settings"))
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0xf0e9de))
-                                                .child(clock_label.to_owned()),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(rems(0.1))
-                                .child(
-                                    div()
-                                        .text_size(rems(0.625))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(accent))
-                                        .child(format!(
-                                            "TRENDING MOVIE · {}",
-                                            wp_set.1.to_uppercase()
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(rems(1.5))
-                                        .line_height(rems(1.55))
-                                        .font_family("Instrument Serif")
-                                        .text_color(rgb(0xf6f4f0))
-                                        .child("Dune: Part Two"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(rems(0.6875))
-                                        .text_color(rgb(0xc8d2e0))
-                                        .child("2024 · Sci-Fi, Adventure · ★ 8.2"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(rems(if compact { 0.35 } else { 0.55 }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(rems(0.5))
-                                        .child(
-                                            div()
-                                                .w(rems(3.5))
-                                                .text_size(rems(0.625))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0xc8d2e0))
-                                                .child("Favorites"),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .gap(rems(if compact { 0.35 } else { 0.5 }))
-                                                .children(
-                                                    pinned_preview.into_iter().enumerate().map(
-                                                        |(i, app)| {
-                                                            let mark: String = app
-                                                                .label
-                                                                .chars()
-                                                                .find(|c| c.is_alphanumeric())
-                                                                .map(|c| {
-                                                                    c.to_uppercase().to_string()
-                                                                })
-                                                                .unwrap_or_else(|| "A".into());
-                                                            div()
-                                                                .w(px(if compact {
-                                                                    46.0
-                                                                } else {
-                                                                    54.0
-                                                                }))
-                                                                .h(px(if compact {
-                                                                    26.0
-                                                                } else {
-                                                                    30.0
-                                                                }))
-                                                                .rounded(rems(0.3))
-                                                                .bg(rgb(badge_color_for_id(
-                                                                    &app.id,
-                                                                )))
-                                                                .border_1()
-                                                                .border_color(rgba(if i == 0 {
-                                                                    0xf6f9ffff
-                                                                } else {
-                                                                    0xffffff26
-                                                                }))
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_center()
-                                                                .text_size(rems(0.625))
-                                                                .font_weight(FontWeight::BOLD)
-                                                                .text_color(rgb(0xffffff))
-                                                                .child(mark)
-                                                        },
-                                                    ),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(rems(0.5))
-                                        .child(
-                                            div()
-                                                .w(rems(3.5))
-                                                .text_size(rems(0.625))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0x9aa7ba))
-                                                .child("Continue"),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .gap(rems(if compact { 0.35 } else { 0.5 }))
-                                                .children(
-                                                    [
-                                                        (0x6e3a12u32, 35u32),
-                                                        (0x124c66, 60),
-                                                        (0x882616, 85),
-                                                    ]
-                                                    .into_iter()
-                                                    .map(|(color, pct)| {
-                                                        let w = if compact { 64.0 } else { 76.0 };
-                                                        let h = if compact { 36.0 } else { 42.0 };
-                                                        div()
-                                                            .relative()
-                                                            .w(px(w))
-                                                            .h(px(h))
-                                                            .rounded(rems(0.3))
-                                                            .bg(rgb(color))
-                                                            .border_1()
-                                                            .border_color(rgba(0xffffff26))
-                                                            .child(
-                                                                div()
-                                                                    .absolute()
-                                                                    .bottom(px(4.0))
-                                                                    .left(px(4.0))
-                                                                    .right(px(4.0))
-                                                                    .h(px(2.0))
-                                                                    .rounded_full()
-                                                                    .bg(rgba(0xffffff40))
-                                                                    .child(
-                                                                        div()
-                                                                            .w(gpui::relative(
-                                                                                pct as f32 / 100.0,
-                                                                            ))
-                                                                            .h_full()
-                                                                            .rounded_full()
-                                                                            .bg(rgb(0xf6f4f0)),
-                                                                    ),
-                                                            )
-                                                    }),
-                                                ),
-                                        ),
-                                ),
-                        ),
-                )
-                .into_any_element(),
-        );
-
-        // Child 2: Wallpaper Set 6-tile horizontal strip
+        // Child 1: Wallpaper Set 6-tile horizontal strip
         let wp_focused =
             right_focused && self.settings.focus_target == SettingsTarget::WallpaperStrip;
         let wp_card = hairline_row(wp_focused, false, accent_rgb)
@@ -2100,35 +1895,31 @@ impl Home {
             .into_any_element(),
         );
 
-        // Children 3..6: Switches
+        // Children 2..5: Switches
         let switches = [
             (
                 SettingsTarget::AmbientGlow,
                 "Ambient Glow",
-                "Artwork-adaptive lighting wash behind shelves and panels",
                 self.preferences.glow,
             ),
             (
                 SettingsTarget::CompactUi,
                 "Compact UI",
-                "Tighter spacing density across Home shelves and settings",
                 self.preferences.compact_ui,
             ),
             (
                 SettingsTarget::Clock24,
                 "24-Hour Clock",
-                "Displayed in the top-right bar",
                 self.preferences.clock24,
             ),
             (
                 SettingsTarget::ReduceMotion,
                 "Reduce Motion",
-                "Snap springs, focus slides, and backdrop crossfades immediately",
                 self.preferences.reduce_motion,
             ),
         ];
 
-        for (target, title, subtitle, on) in switches {
+        for (target, title, on) in switches {
             let focused = right_focused && self.settings.focus_target == target;
             let t_clone = target.clone();
             let row = hairline_row(focused, false, accent_rgb)
@@ -2145,12 +1936,6 @@ impl Home {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(0xf6f4f0))
                                 .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_size(rems(0.875))
-                                .text_color(rgb(0x9aa7ba))
-                                .child(subtitle),
                         ),
                 )
                 .child(tactile_switch(on, accent_rgb));
@@ -2227,16 +2012,14 @@ impl Home {
                                     .text_color(rgb(0xf6f4f0))
                                     .child(format!("Pinned on Home ({})", pinned.len())),
                             )
-                            .child(
-                                div()
-                                    .text_size(rems(0.875))
-                                    .text_color(rgb(0x9aa7ba))
-                                    .child(if moving_id.is_some() {
-                                        "← / → Shift position · Enter Save · Esc Cancel"
-                                    } else {
-                                        "Select a pinned app to Move or Unpin"
-                                    }),
-                            ),
+                            .when(moving_id.is_some(), |col| {
+                                col.child(
+                                    div()
+                                        .text_size(rems(0.875))
+                                        .text_color(rgb(0x9aa7ba))
+                                        .child("← / → Shift position · Enter Save · Esc Cancel"),
+                                )
+                            }),
                     )
                     .when(moving_id.is_some(), |hdr| {
                         hdr.child(
@@ -2261,13 +2044,19 @@ impl Home {
                     .into_any_element()
             } else {
                 div()
+                    .id("settings-pinned-strip")
+                    .w_full()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.settings_pinned_scroll)
                     .flex()
-                    .flex_wrap()
-                    .gap(rems(0.7))
+                    .flex_row()
+                    .gap(rems(0.75))
                     .children(pinned.iter().enumerate().map(|(i, app)| {
                         let is_selected = strip_focused && i == self.settings.pinned_strip_index;
                         let is_moving = moving_id == Some(app.id.as_str());
                         let app_id = app.id.clone();
+                        let has_banner =
+                            self.app_artwork.get(&app.id).is_some_and(|art| art.banner);
                         let card = div()
                             .relative()
                             .w(px(112.0))
@@ -2295,15 +2084,17 @@ impl Home {
                                         .object_fit(gpui::ObjectFit::Cover),
                                 )
                             })
-                            .child(
-                                div()
-                                    .relative()
-                                    .px(rems(0.4))
-                                    .text_size(rems(0.8125))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xffffff))
-                                    .child(app.label.clone()),
-                            )
+                            .when(!has_banner, |tile| {
+                                tile.child(
+                                    div()
+                                        .relative()
+                                        .px(rems(0.4))
+                                        .text_size(rems(0.8125))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xffffff))
+                                        .child(app.label.clone()),
+                                )
+                            })
                             .when(is_selected || is_moving, |tile| {
                                 tile.child(focus_ring(0.5, 1.0))
                             });
@@ -2322,6 +2113,7 @@ impl Home {
                                 home.settings_activate(window, cx);
                             },
                         )
+                        .flex_none()
                     }))
                     .into_any_element()
             });
@@ -2358,12 +2150,6 @@ impl Home {
             let target = SettingsTarget::InstalledApp(app.id.clone());
             let focused = right_focused && self.settings.focus_target == target;
             let pinned = self.launcher.is_pinned(&app.id);
-            let mark: String = app
-                .label
-                .chars()
-                .find(|c| c.is_alphanumeric())
-                .map(|c| c.to_uppercase().to_string())
-                .unwrap_or_else(|| "A".into());
             let app_id = app.id.clone();
 
             let row = hairline_row(focused, false, accent_rgb)
@@ -2374,43 +2160,20 @@ impl Home {
                         .flex()
                         .items_center()
                         .gap(rems(0.85))
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(36.0))
-                                .h(px(36.0))
-                                .rounded(rems(0.5))
-                                .bg(rgb(badge_color_for_id(&app.id)))
-                                .border_1()
-                                .border_color(rgba(0xffffff26))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(rems(0.875))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(0xffffff))
-                                .child(mark),
-                        )
+                        .child(app_artwork_badge(
+                            self.app_artwork.get(&app.id),
+                            &app.label,
+                            &app.id,
+                            accent_rgb,
+                        ))
                         .child(
                             div()
                                 .min_w_0()
                                 .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap(rems(0.1))
-                                .child(
-                                    div()
-                                        .text_size(rems(1.0625))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xf6f4f0))
-                                        .child(app.label.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(rems(0.85))
-                                        .text_color(rgb(0x9aa7ba))
-                                        .child(app.id.clone()),
-                                ),
+                                .text_size(rems(1.0625))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xf6f4f0))
+                                .child(app.label.clone()),
                         ),
                 )
                 .child(status_pill(
@@ -2584,12 +2347,9 @@ impl Home {
         {
             let focused = right_focused && self.settings.focus_target == SettingsTarget::SyncNow;
             #[cfg(target_os = "android")]
-            let sync_sub = self
-                .catalog
-                .refresh_message
-                .unwrap_or("Reload TV listings and TMDB shelves");
+            let sync_sub = self.catalog.refresh_message;
             #[cfg(not(target_os = "android"))]
-            let sync_sub = "Reload TV listings and TMDB shelves";
+            let sync_sub: Option<&str> = None;
             let row = hairline_row(focused, false, accent_rgb)
                 .child(
                     div()
@@ -2605,12 +2365,14 @@ impl Home {
                                 .text_color(rgb(0xf6f4f0))
                                 .child("Sync Now"),
                         )
-                        .child(
-                            div()
-                                .text_size(rems(0.875))
-                                .text_color(rgb(0x9aa7ba))
-                                .child(sync_sub),
-                        ),
+                        .when_some(sync_sub, |col, msg| {
+                            col.child(
+                                div()
+                                    .text_size(rems(0.875))
+                                    .text_color(rgb(0x9aa7ba))
+                                    .child(msg),
+                            )
+                        }),
                 )
                 .child(status_pill("Sync", false, accent_rgb));
             children.push(
@@ -2643,16 +2405,14 @@ impl Home {
                                 .text_color(rgb(0xf6f4f0))
                                 .child("Restore hidden recommendations"),
                         )
-                        .child(
-                            div()
-                                .text_size(rems(0.875))
-                                .text_color(rgb(0x9aa7ba))
-                                .child(if hidden_media > 0 {
-                                    format!("{hidden_media} hidden items can be restored")
-                                } else {
-                                    "No hidden TMDB or channel recommendations".into()
-                                }),
-                        ),
+                        .when(hidden_media > 0, |col| {
+                            col.child(
+                                div()
+                                    .text_size(rems(0.875))
+                                    .text_color(rgb(0x9aa7ba))
+                                    .child(format!("{hidden_media} hidden items can be restored")),
+                            )
+                        }),
                 )
                 .child(status_pill(
                     if hidden_media > 0 { "Restore" } else { "None" },
@@ -2738,12 +2498,6 @@ impl Home {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(0xf6f4f0))
                                 .child("Default Home App"),
-                        )
-                        .child(
-                            div()
-                                .text_size(rems(0.875))
-                                .text_color(rgb(0x9aa7ba))
-                                .child("Android ROLE_HOME launcher target"),
                         ),
                 )
                 .child(status_pill(
@@ -2877,12 +2631,6 @@ impl Home {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(0xf6f4f0))
                                 .child("Open Android TV System Settings"),
-                        )
-                        .child(
-                            div()
-                                .text_size(rems(0.875))
-                                .text_color(rgb(0x9aa7ba))
-                                .child("Network, display, HDMI-CEC, and device preferences"),
                         ),
                 )
                 .child(
@@ -3057,20 +2805,20 @@ impl Home {
                 .flex_none()
                 .flex()
                 .flex_col()
-                .gap(rems(1.15))
+                .gap(rems(0.85))
                 .children(blocks.into_iter().map(|(heading, body)| {
                     div()
-                        .pb(rems(0.95))
+                        .pb(rems(0.7))
                         .border_b_1()
                         .border_color(rgba(0xffffff14))
                         .flex()
                         .flex_col()
-                        .gap(rems(0.35))
+                        .gap(rems(0.25))
                         .child(section_eyebrow(heading, accent_rgb))
                         .child(
                             div()
-                                .text_size(rems(0.9375))
-                                .line_height(rems(1.4))
+                                .text_size(rems(0.8125))
+                                .line_height(rems(1.25))
                                 .text_color(rgb(0xc8d2e0))
                                 .child(body),
                         )
@@ -3079,16 +2827,16 @@ impl Home {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(rems(0.5))
+                        .gap(rems(0.4))
                         .child(section_eyebrow(
                             "Bundled Wallpapers · Unsplash License",
                             accent_rgb,
                         ))
-                        .child(div().flex().flex_wrap().gap(rems(0.45)).children(
+                        .child(div().flex().flex_wrap().gap(rems(0.35)).children(
                             wallpaper_credits.into_iter().map(|credit| {
                                 div()
                                     .w(gpui::relative(0.48))
-                                    .text_size(rems(0.84375))
+                                    .text_size(rems(0.75))
                                     .text_color(rgb(0x9aa7ba))
                                     .child(credit)
                             }),
@@ -3189,7 +2937,52 @@ impl Home {
 
 #[cfg(test)]
 mod tests {
-    use super::{Preferences, composite_over_rgba};
+    use super::{
+        GraphicsBackend, Preferences, StoredPreferences, composite_over_rgba, default_rows,
+    };
+    use crate::wallpapers::DEFAULT_WALLPAPER_ID;
+
+    #[test]
+    fn stored_preferences_round_trip_and_default_backwards_compatible() {
+        let mut prefs = Preferences::default();
+        assert!(!prefs.reduce_motion);
+        assert_eq!(prefs.graphics_backend, GraphicsBackend::Auto);
+
+        prefs.reduce_motion = true;
+        prefs.graphics_backend = GraphicsBackend::Vulkan;
+
+        let stored = StoredPreferences::from_preferences(&prefs);
+        assert_eq!(stored.graphics_backend, "vulkan");
+
+        let json = serde_json::to_string(&stored).unwrap();
+        let restored: StoredPreferences = serde_json::from_str(&json).unwrap();
+        assert!(restored.reduce_motion);
+        assert_eq!(restored.graphics_backend, "vulkan");
+    }
+
+    #[test]
+    fn legacy_stored_preferences_default_new_fields() {
+        // A snapshot saved before Reduce Motion / Graphics Backend existed must
+        // deserialize without the new fields and keep loading.
+        let legacy = r#"{
+            "compactUi": false,
+            "clock24": true,
+            "glow": true,
+            "mediaCacheBytes": 0,
+            "wallpaper": "earth",
+            "preferredInitialRow": "favorites",
+            "hiddenListings": {}
+        }"#;
+        let stored: StoredPreferences = serde_json::from_str(legacy).unwrap();
+        assert!(!stored.reduce_motion);
+        assert_eq!(stored.graphics_backend, "auto");
+        assert_eq!(stored.wallpaper, DEFAULT_WALLPAPER_ID);
+
+        let prefs = stored.into_preferences();
+        assert!(!prefs.reduce_motion);
+        assert_eq!(prefs.graphics_backend, GraphicsBackend::Auto);
+        assert_eq!(prefs.rows.len(), default_rows().len());
+    }
 
     #[test]
     fn composite_over_rgba_precomposites_panel_overlay() {

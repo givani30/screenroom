@@ -24,7 +24,7 @@ use crate::{
     modals::modal_button,
     settings,
     ten_foot::{
-        SourceBadgeKind, accent_badge, badge_color_for_id, cycler_pill, editorial_heading,
+        SourceBadgeKind, accent_badge, app_artwork_badge, cycler_pill, editorial_heading,
         hairline_row, section_eyebrow, section_heading, source_icon_badge, status_pill,
     },
 };
@@ -1075,18 +1075,12 @@ impl Home {
         children.push(
             div()
                 .flex_none()
-                .pb(rems(0.75))
+                .pb(rems(0.5))
                 .flex()
                 .flex_col()
                 .gap(rems(0.2))
                 .child(section_eyebrow("HOME LAYOUT", accent_rgb))
                 .child(editorial_heading("Home Rows"))
-                .child(
-                    div()
-                        .text_size(rems(0.9))
-                        .text_color(rgb(0x9aa7ba))
-                        .child("Select a row for options or to enter Reorder Mode. Press ← anytime to return to Categories."),
-                )
                 .into_any_element(),
         );
 
@@ -1154,11 +1148,10 @@ impl Home {
                             .app(&key.package_name)
                             .map(|app| app.label.as_str())
                             .unwrap_or(&row.title);
-                        source_icon_badge(
-                            SourceBadgeKind::App {
-                                label,
-                                color: badge_color_for_id(&key.package_name),
-                            },
+                        app_artwork_badge(
+                            self.app_artwork.get(&key.package_name),
+                            label,
+                            &key.package_name,
                             accent_rgb,
                         )
                     }
@@ -1299,23 +1292,13 @@ impl Home {
                             accent_rgb,
                         ))
                         .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(rems(0.1))
-                                .child(
-                                    div()
-                                        .text_size(rems(1.0625))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xf6f4f0))
-                                        .child("Watchlist"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(rems(0.875))
-                                        .text_color(rgb(0x9aa7ba))
-                                        .child("Built-in · Saved movies, shows & channel videos"),
-                                ),
+                            div().flex().flex_col().gap(rems(0.1)).child(
+                                div()
+                                    .text_size(rems(1.0625))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xf6f4f0))
+                                    .child("Watchlist"),
+                            ),
                         ),
                 )
                 .child(status_pill("+ Add", false, accent_rgb));
@@ -1343,23 +1326,13 @@ impl Home {
                             accent_rgb,
                         ))
                         .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(rems(0.1))
-                                .child(
-                                    div()
-                                        .text_size(rems(1.0625))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xf6f4f0))
-                                        .child("Continue Watching"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(rems(0.875))
-                                        .text_color(rgb(0x9aa7ba))
-                                        .child("Built-in · Android TV Watch Next & resume queue"),
-                                ),
+                            div().flex().flex_col().gap(rems(0.1)).child(
+                                div()
+                                    .text_size(rems(1.0625))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xf6f4f0))
+                                    .child("Continue Watching"),
+                            ),
                         ),
                 )
                 .child(status_pill("+ Add", false, accent_rgb));
@@ -1387,23 +1360,13 @@ impl Home {
                             accent_rgb,
                         ))
                         .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(rems(0.1))
-                                .child(
-                                    div()
-                                        .text_size(rems(1.0625))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xf6f4f0))
-                                        .child("Favorites"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(rems(0.875))
-                                        .text_color(rgb(0x9aa7ba))
-                                        .child("Built-in · Pinned Home apps"),
-                                ),
+                            div().flex().flex_col().gap(rems(0.1)).child(
+                                div()
+                                    .text_size(rems(1.0625))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xf6f4f0))
+                                    .child("Favorites"),
+                            ),
                         ),
                 )
                 .child(status_pill("+ Add", false, accent_rgb));
@@ -1427,23 +1390,13 @@ impl Home {
                         .gap(rems(0.85))
                         .child(source_icon_badge(SourceBadgeKind::Tmdb, accent_rgb))
                         .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(rems(0.1))
-                                .child(
-                                    div()
-                                        .text_size(rems(1.0625))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xf6f4f0))
-                                        .child("New TMDB Discovery Row"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(rems(0.875))
-                                        .text_color(rgb(0x9aa7ba))
-                                        .child("Trending, Popular, Top Rated, Upcoming, or custom Discover filters"),
-                                ),
+                            div().flex().flex_col().gap(rems(0.1)).child(
+                                div()
+                                    .text_size(rems(1.0625))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xf6f4f0))
+                                    .child("New TMDB Discovery Row"),
+                            ),
                         ),
                 )
                 .child(
@@ -1453,7 +1406,12 @@ impl Home {
                         .items_center()
                         .gap(rems(0.65))
                         .child(status_pill("+ Configure", false, accent_rgb))
-                        .child(div().text_size(rems(1.125)).text_color(rgb(0x9aa7ba)).child("›")),
+                        .child(
+                            div()
+                                .text_size(rems(1.125))
+                                .text_color(rgb(0x9aa7ba))
+                                .child("›"),
+                        ),
                 );
             children.push(
                 modal_button("sr-add:tmdb", focused, row, cx, |home, window, cx| {
@@ -1538,11 +1496,10 @@ impl Home {
                             .flex()
                             .items_center()
                             .gap(rems(0.85))
-                            .child(source_icon_badge(
-                                SourceBadgeKind::App {
-                                    label: &group.publisher,
-                                    color: badge_color_for_id(&group.package_name),
-                                },
+                            .child(app_artwork_badge(
+                                self.app_artwork.get(&group.package_name),
+                                &group.publisher,
+                                &group.package_name,
                                 accent_rgb,
                             ))
                             .child(
@@ -1630,16 +1587,16 @@ impl Home {
                                 .text_color(rgb(0xf6f4f0))
                                 .child("Restore hidden Continue Watching"),
                         )
-                        .child(
-                            div()
-                                .text_size(rems(0.875))
-                                .text_color(rgb(0x9aa7ba))
-                                .child(if hidden_listings > 0 {
-                                    format!("{hidden_listings} hidden entries can be restored")
-                                } else {
-                                    "No hidden Continue Watching entries".into()
-                                }),
-                        ),
+                        .when(hidden_listings > 0, |col| {
+                            col.child(
+                                div()
+                                    .text_size(rems(0.875))
+                                    .text_color(rgb(0x9aa7ba))
+                                    .child(format!(
+                                        "{hidden_listings} hidden entries can be restored"
+                                    )),
+                            )
+                        }),
                 )
                 .child(status_pill(
                     if hidden_listings > 0 {
@@ -1681,16 +1638,14 @@ impl Home {
                                 .text_color(rgb(0xf6f4f0))
                                 .child("Restore hidden recommendations"),
                         )
-                        .child(
-                            div()
-                                .text_size(rems(0.875))
-                                .text_color(rgb(0x9aa7ba))
-                                .child(if hidden_media > 0 {
-                                    format!("{hidden_media} hidden items can be restored")
-                                } else {
-                                    "No hidden recommendations".into()
-                                }),
-                        ),
+                        .when(hidden_media > 0, |col| {
+                            col.child(
+                                div()
+                                    .text_size(rems(0.875))
+                                    .text_color(rgb(0x9aa7ba))
+                                    .child(format!("{hidden_media} hidden items can be restored")),
+                            )
+                        }),
                 )
                 .child(status_pill(
                     if hidden_media > 0 { "Restore" } else { "None" },
@@ -1782,11 +1737,10 @@ impl Home {
                         .flex()
                         .items_center()
                         .gap(rems(0.75))
-                        .child(source_icon_badge(
-                            SourceBadgeKind::App {
-                                label: &publisher,
-                                color: badge_color_for_id(package_name),
-                            },
+                        .child(app_artwork_badge(
+                            self.app_artwork.get(package_name),
+                            &publisher,
+                            package_name,
                             accent_rgb,
                         ))
                         .child(editorial_heading(&format!("{publisher} Channels"))),

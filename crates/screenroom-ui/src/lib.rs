@@ -156,6 +156,7 @@ pub(crate) struct Home {
     ambient_shadow: ColorLerp,
     ambient_glow: ColorLerp,
     artwork: ImageSource,
+    screenroom_logo: ImageSource,
     active_wallpaper: String,
     wallpaper_previews: BTreeMap<&'static str, ImageSource>,
     _wallpaper_timer: gpui::Task<()>,
@@ -171,6 +172,7 @@ pub(crate) struct Home {
     settings: screenroom_core::settings::SettingsState,
     settings_motion: settings::SettingsMotion,
     settings_scroll: ScrollHandle,
+    settings_pinned_scroll: ScrollHandle,
     settings_toast: Option<String>,
     settings_toast_task: Option<gpui::Task<()>>,
     row_name_input: Entity<InputState>,
@@ -390,6 +392,10 @@ impl Home {
             ambient_shadow: ColorLerp::new(earth_palette.shadow, MotionTokens::HERO_FADE),
             ambient_glow: ColorLerp::new(earth_palette.glow_tint, MotionTokens::AMBIENT_COLOR),
             artwork: fallback_artwork,
+            screenroom_logo: ImageSource::Image(Arc::new(Image::from_bytes(
+                gpui::ImageFormat::Png,
+                include_bytes!("../assets/screenroom-logo.png").to_vec(),
+            ))),
             active_wallpaper: default_wallpaper.id.to_owned(),
             wallpaper_previews: wallpapers::PRESETS
                 .iter()
@@ -416,6 +422,7 @@ impl Home {
             settings: screenroom_core::settings::SettingsState::default(),
             settings_motion: settings::SettingsMotion::default(),
             settings_scroll: ScrollHandle::new(),
+            settings_pinned_scroll: ScrollHandle::new(),
             settings_toast: None,
             settings_toast_task: None,
             row_name_input,
@@ -2255,14 +2262,7 @@ impl Render for Home {
             });
         }
         let view = if self.settings_open() {
-            let clock_label = self.clock.read(cx).label.clone();
-            view.child(self.render_settings(
-                live_accent,
-                live_glow,
-                clock_label.as_ref(),
-                window,
-                cx,
-            ))
+            view.child(self.render_settings(live_accent, live_glow, window, cx))
         } else {
             view
         };

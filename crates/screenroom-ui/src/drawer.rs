@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use gpui::{
     BoxShadow, Context, Focusable, Hsla, KeyDownEvent, ObjectFit, ScrollHandle, Window, div, img,
-    prelude::*, px, rems, rgb, rgba,
+    linear_color_stop, linear_gradient, prelude::*, px, rems, rgb, rgba,
 };
 use gpui_kit::component::input::Input;
 use screenroom_core::{
@@ -107,6 +107,19 @@ fn drawer_tile(
                     .size_full()
                     .rounded(rems(0.625))
                     .object_fit(ObjectFit::Contain),
+            )
+        })
+        .when(banner.is_some(), |tile| {
+            tile.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(rems(0.625))
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(rgba(0x0a0d1300), 0.55),
+                        linear_color_stop(rgba(0x0a0d13bf), 1.0),
+                    )),
             )
         })
         .when(banner.is_none(), |tile| {
@@ -363,7 +376,7 @@ impl Home {
                 div()
                     .flex()
                     .flex_none()
-                    .items_center()
+                    .items_end()
                     .justify_between()
                     .gap_4()
                     .pb(rems(0.75))
@@ -372,21 +385,22 @@ impl Home {
                     .child(
                         div()
                             .flex()
-                            .items_baseline()
-                            .gap(rems(0.85))
-                            .child(settings::panel_heading("All apps"))
+                            .flex_col()
+                            .gap(rems(0.05))
                             .child(
                                 div()
-                                    .text_size(rems(0.75))
+                                    .text_size(rems(0.8125))
+                                    .line_height(rems(1.05))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(accent))
                                     .child(count_label.to_uppercase()),
-                            ),
+                            )
+                            .child(settings::panel_heading("All apps")),
                     )
                     .child(
                         div()
                             .min_w_0()
-                            .w(rems(20.0))
+                            .w(rems(16.0))
                             .child(Input::new(&self.search)),
                     ),
             )

@@ -276,6 +276,21 @@ pub struct FavoritesMoveMode {
     pub snapshot: Vec<String>,
 }
 
+/// The Back/Esc unwind steps for the two-pane settings surface, in the fixed
+/// order the key handler applies them: active modal first, then an active
+/// reorder/move session, then the drill-in sub-view, and finally the rail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsBackAction {
+    ModalClosed,
+    RowReorderReverted,
+    FavoritesMoveReverted {
+        app_id: String,
+        snapshot: Vec<String>,
+    },
+    SubViewClosed,
+    ReturnedToRail,
+}
+
 #[derive(Clone, Debug)]
 pub struct SettingsState {
     pub section: SettingsSection,
@@ -447,6 +462,47 @@ impl SettingsState {
         true
     }
 
+    /// Runs one Back/Esc unwind step: modal → reorder/move session → sub-view →
+    /// rail. Returns the step that was applied, or `None` when nothing was open
+    /// (the rail's own Back pops the settings route and is the caller's job).
+    pub fn back_step(&mut self, rows: &mut Vec<RowDefinition>) -> Option<SettingsBackAction> {
+        if self.modal.is_some() {
+            self.close_modal();
+            return Some(SettingsBackAction::ModalClosed);
+        }
+        if self.row_reorder.is_some() {
+            self.cancel_row_reorder(rows);
+            return Some(SettingsBackAction::RowReorderReverted);
+        }
+        if self.fav_move.is_some() {
+            let (app_id, snapshot) = self.cancel_fav_move()?;
+            return Some(SettingsBackAction::FavoritesMoveReverted { app_id, snapshot });
+        }
+        if self.sub_view.is_some() {
+            self.close_sub_view();
+            return Some(SettingsBackAction::SubViewClosed);
+        }
+        if self.focus_zone == SettingsFocusZone::Right {
+            self.focus_zone = SettingsFocusZone::Rail;
+            return Some(SettingsBackAction::ReturnedToRail);
+        }
+        None
+    }
+
+    /// Moves a horizontal strip selection one step. `←` on the first tile hands
+    /// focus back to the rail; `→` on the last tile and any other move clamps
+    /// inside the strip. Returns the new selection, or `None` at a strip edge.
+    pub fn move_strip(&mut self, index: usize, count: usize, forward: bool) -> Option<usize> {
+        if forward {
+            return (index + 1 < count).then_some(index + 1);
+        }
+        if index == 0 {
+            self.return_to_rail();
+            return None;
+        }
+        Some(index - 1)
+    }
+
     pub fn enter_fav_move(&mut self, app_id: String, favorites: &[String]) {
         self.modal = None;
         self.fav_move = Some(FavoritesMoveMode {
@@ -503,6 +559,11 @@ mod tests {
             GraphicsBackend::from_stored("unknown"),
             GraphicsBackend::Auto
         );
+
+        // Every stored spelling round-trips through the parser.
+        for backend in GraphicsBackend::ALL {
+            assert_eq!(GraphicsBackend::from_stored(backend.as_stored()), backend);
+        }
 
         assert_eq!(GraphicsBackend::Auto.cycle(1), GraphicsBackend::Vulkan);
         assert_eq!(GraphicsBackend::Vulkan.cycle(1), GraphicsBackend::Gles);
@@ -612,5 +673,130 @@ mod tests {
             state.focus_target,
             SettingsTarget::Provider("com.stremio.one".into())
         );
+    }
+
+    #[test]
+    fn horizontal_strips_return_to_the_rail_only_from_the_first_tile() {
+        let mut state = SettingsState::default();
+        state.select_section(SettingsSection::Appearance, true);
+        assert_eq!(state.focus_zone, SettingsFocusZone::Right);
+
+        // ← on the first tile hands focus back to the rail.
+        assert_eq!(state.move_strip(0, 6, false), None);
+        assert_eq!(state.focus_zone, SettingsFocusZone::Rail);
+
+        // From the rail again, → walks the strip with clamped edges.
+        state.enter_right_pane();
+        assert_eq!(state.move_strip(0, 6, true), Some(1));
+        assert_eq!(state.move_strip(1, 6, true), Some(2));
+
+        // → on the last tile stays put instead of exiting the strip.
+        assert_eq!(state.move_strip(5, 6, true), None);
+        assert_eq!(state.focus_zone, SettingsFocusZone::Right);
+
+        // ← walks back, and on the first tile hands focus to the rail.
+        assert_eq!(state.move_strip(2, 6, false), Some(1));
+        assert_eq!(state.move_strip(0, 6, false), None);
+        assert_eq!(state.focus_zone, SettingsFocusZone::Rail);
+
+        // An empty strip also falls back to the rail on ←, and never moves.
+        let mut favorites_state = SettingsState::default();
+        favorites_state.select_section(SettingsSection::Favorites, true);
+        assert_eq!(favorites_state.move_strip(0, 0, true), None);
+        assert_eq!(favorites_state.move_strip(0, 0, false), None);
+        assert_eq!(favorites_state.focus_zone, SettingsFocusZone::Rail);
+    }
+
+    #[test]
+    fn back_unwinds_modal_then_reorder_then_move_then_subview_then_rail() {
+        let mut rows = default_rows();
+        let row_id = rows[0].id.clone();
+        let mut state = SettingsState::default();
+        state.select_section(SettingsSection::HomeRows, true);
+
+        // With the right pane focused and nothing stacked, Back hands focus to
+        // the rail; on the rail itself it pops the route (the caller's job).
+        assert_eq!(
+            state.back_step(&mut rows),
+            Some(SettingsBackAction::ReturnedToRail)
+        );
+        assert_eq!(state.focus_zone, SettingsFocusZone::Rail);
+        assert_eq!(state.back_step(&mut rows), None);
+
+        state.enter_right_pane();
+
+        // Stack every layer: modal above reorder above move above sub-view.
+        // `enter_row_reorder` clears any modal, so the modal goes on last.
+        state.enter_row_reorder(row_id.clone(), &rows);
+        state.sub_view = Some(SettingsSubView::ProviderChannels {
+            package_name: "com.stremio.one".into(),
+            return_target: SettingsTarget::Provider("com.stremio.one".into()),
+        });
+        state.fav_move = Some(FavoritesMoveMode {
+            app_id: "app.a".into(),
+            snapshot: vec!["app.a".into(), "app.b".into()],
+        });
+        state.modal = Some(SettingsModal::RowOptions {
+            row_id: row_id.clone(),
+            selected: 0,
+            return_target: SettingsTarget::ActiveRow(row_id.clone()),
+        });
+
+        // 1. modal closes first, restoring its return target.
+        assert_eq!(
+            state.back_step(&mut rows),
+            Some(SettingsBackAction::ModalClosed)
+        );
+        assert!(state.modal.is_none());
+        assert_eq!(
+            state.focus_target,
+            SettingsTarget::ActiveRow(row_id.clone())
+        );
+
+        // 2. reorder mode reverts next, restoring the snapshot rows.
+        let snapshot_first = state
+            .row_reorder
+            .as_ref()
+            .map(|mode| mode.snapshot[0].id.clone())
+            .unwrap();
+        state.shift_reordering_row(&mut rows, 1);
+
+        assert!(matches!(
+            state.back_step(&mut rows),
+            Some(SettingsBackAction::RowReorderReverted)
+        ));
+        assert!(state.row_reorder.is_none());
+        assert_eq!(rows[0].id, snapshot_first);
+
+        // 3. favorites move mode reverts with its snapshot.
+        let Some(SettingsBackAction::FavoritesMoveReverted { app_id, snapshot }) =
+            state.back_step(&mut rows)
+        else {
+            panic!("expected FavoritesMoveReverted");
+        };
+        assert_eq!(app_id, "app.a");
+        assert_eq!(snapshot, vec!["app.a".to_owned(), "app.b".to_owned()]);
+        assert!(state.fav_move.is_none());
+
+        // 4. the sub-view closes next, restoring its return target.
+        assert_eq!(
+            state.back_step(&mut rows),
+            Some(SettingsBackAction::SubViewClosed)
+        );
+        assert!(state.sub_view.is_none());
+        assert_eq!(
+            state.focus_target,
+            SettingsTarget::Provider("com.stremio.one".into())
+        );
+
+        // 5. then the right pane returns to the rail.
+        assert_eq!(
+            state.back_step(&mut rows),
+            Some(SettingsBackAction::ReturnedToRail)
+        );
+        assert_eq!(state.focus_zone, SettingsFocusZone::Rail);
+
+        // 6. and Back on the rail pops the settings route in the caller.
+        assert_eq!(state.back_step(&mut rows), None);
     }
 }

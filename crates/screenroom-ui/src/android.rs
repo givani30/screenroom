@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     io::Cursor,
     sync::{Arc, LazyLock},
 };
@@ -9,12 +9,8 @@ use gpui::{Image, ImageFormat, RenderImage};
 use gpui_mobile::android::jni::{activity, with_env};
 use jni::{jni_sig, jni_str, objects::JValue};
 use screenroom_core::launcher::TvApp;
-use screenroom_core::rows::{
-    DEFAULT_INITIAL_ROW, ROWS_SCHEMA_VERSION, RowDefinition, default_rows, ensure_favorites_row,
-    ensure_watchlist_row_above_continue_watching, migrate_legacy_rows,
-};
 use screenroom_core::tv_listings::{Listing, ListingsSnapshot, ParsedListings};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 pub enum HostEvent {
     Home,
@@ -81,109 +77,11 @@ struct ReportedApp {
     banner: bool,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", default)]
-struct StoredPreferences {
-    compact_ui: bool,
-    clock24: bool,
-    glow: bool,
-    reduce_motion: bool,
-    graphics_backend: String,
-    media_cache_bytes: u64,
-    wallpaper: String,
-    #[serde(default)]
-    rows: Vec<RowDefinition>,
-    preferred_initial_row: Option<String>,
-    #[serde(default, skip_serializing)]
-    hidden_rows: BTreeSet<String>,
-    #[serde(default, skip_serializing)]
-    discovery_row_order: Vec<String>,
-    #[serde(default)]
-    rows_schema_version: u32,
-    hidden_listings: BTreeMap<String, i64>,
-}
-
-impl Default for StoredPreferences {
-    fn default() -> Self {
-        Self {
-            compact_ui: false,
-            clock24: true,
-            glow: true,
-            reduce_motion: false,
-            graphics_backend: "auto".to_owned(),
-            media_cache_bytes: 0,
-            wallpaper: crate::wallpapers::DEFAULT_WALLPAPER_ID.to_owned(),
-            rows: Vec::new(),
-            preferred_initial_row: Some(DEFAULT_INITIAL_ROW.to_owned()),
-            hidden_rows: BTreeSet::new(),
-            discovery_row_order: Vec::new(),
-            rows_schema_version: 0,
-            hidden_listings: BTreeMap::new(),
-        }
-    }
-}
-
-impl StoredPreferences {
-    fn into_preferences(self) -> crate::settings::Preferences {
-        let mut rows = if self.rows.is_empty() {
-            if !self.hidden_rows.is_empty() || !self.discovery_row_order.is_empty() {
-                migrate_legacy_rows(&self.hidden_rows, &self.discovery_row_order)
-            } else {
-                default_rows()
-            }
-        } else {
-            let mut rows = self.rows;
-            if self.rows_schema_version < ROWS_SCHEMA_VERSION {
-                ensure_watchlist_row_above_continue_watching(&mut rows);
-            }
-            rows
-        };
-        ensure_favorites_row(&mut rows);
-        let preferred_initial_row = match self.preferred_initial_row {
-            Some(ref id) if id.trim().is_empty() => Some(DEFAULT_INITIAL_ROW.to_owned()),
-            other => other,
-        };
-        crate::settings::Preferences {
-            compact_ui: self.compact_ui,
-            clock24: self.clock24,
-            glow: self.glow,
-            reduce_motion: self.reduce_motion,
-            graphics_backend: screenroom_core::settings::GraphicsBackend::from_stored(
-                &self.graphics_backend,
-            ),
-            media_cache_bytes: self.media_cache_bytes,
-            wallpaper: self.wallpaper,
-            rows,
-            preferred_initial_row,
-            hidden_listings: self.hidden_listings,
-            library: screenroom_core::library::LibraryState::default(),
-        }
-    }
-
-    fn from_preferences(prefs: &crate::settings::Preferences) -> Self {
-        Self {
-            compact_ui: prefs.compact_ui,
-            clock24: prefs.clock24,
-            glow: prefs.glow,
-            reduce_motion: prefs.reduce_motion,
-            graphics_backend: prefs.graphics_backend.as_stored().to_owned(),
-            media_cache_bytes: prefs.media_cache_bytes,
-            wallpaper: prefs.wallpaper.clone(),
-            rows: prefs.rows.clone(),
-            preferred_initial_row: prefs.preferred_initial_row.clone(),
-            hidden_rows: BTreeSet::new(),
-            discovery_row_order: Vec::new(),
-            rows_schema_version: ROWS_SCHEMA_VERSION,
-            hidden_listings: prefs.hidden_listings.clone(),
-        }
-    }
-}
-
 #[derive(Deserialize)]
 struct LauncherSnapshot {
     apps: Vec<ReportedApp>,
     favorites: Option<Vec<String>>,
-    settings: StoredPreferences,
+    settings: crate::settings::StoredPreferences,
 }
 
 pub struct Snapshot {
@@ -446,7 +344,9 @@ pub fn launch_trailer(youtube_key: &str) {
 }
 
 pub fn save_settings(settings: &crate::settings::Preferences) {
-    match serde_json::to_string(&StoredPreferences::from_preferences(settings)) {
+    match serde_json::to_string(&crate::settings::StoredPreferences::from_preferences(
+        settings,
+    )) {
         Ok(payload) => send_string(jni_str!("saveLauncherSettings"), &payload),
         Err(error) => log::error!("Could not encode launcher settings: {error}"),
     }

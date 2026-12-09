@@ -1,6 +1,8 @@
 //! Reusable focus and typography primitives for remote-first 10-foot layouts.
 
-use gpui::{AnyElement, BoxShadow, FontWeight, Hsla, div, prelude::*, px, rems, rgb, rgba};
+use gpui::{
+    BoxShadow, FontWeight, Hsla, ImageSource, ObjectFit, div, img, prelude::*, px, rems, rgb, rgba,
+};
 use screenroom_core::color::AmbientPalette;
 
 /// A large, high-contrast surface that reads clearly at television distance.
@@ -275,54 +277,50 @@ pub(crate) fn badge_color_for_id(id: &str) -> u32 {
     PALETTE[(hash as usize) % PALETTE.len()]
 }
 
-/// High-legibility 10-foot contextual footer hint bar with transient toast pill.
-pub(crate) fn keybar_footer(hints: &[&str], toast: Option<&str>) -> gpui::Div {
-    let mut hint_children: Vec<AnyElement> = Vec::new();
-    for (idx, hint) in hints.iter().enumerate() {
-        if idx > 0 {
-            hint_children.push(
-                div()
-                    .text_color(rgba(0x9aa7ba4d))
-                    .child("·")
-                    .into_any_element(),
-            );
+/// Renders the real app banner/icon when available, falling back to a letter badge.
+pub(crate) fn app_artwork_badge(
+    artwork: Option<&crate::AppArtwork>,
+    label: &str,
+    id: &str,
+    accent_rgb: [f32; 3],
+) -> gpui::Div {
+    if let Some(art) = artwork {
+        if art.banner {
+            return div()
+                .flex_none()
+                .w(px(56.0))
+                .h(px(32.0))
+                .rounded(rems(0.42))
+                .overflow_hidden()
+                .border_1()
+                .border_color(rgba(0xffffff1f))
+                .child(
+                    img(ImageSource::Image(art.image.clone()))
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
+                );
         }
-        hint_children.push(div().child((*hint).to_owned()).into_any_element());
+        return div()
+            .flex_none()
+            .w(px(36.0))
+            .h(px(36.0))
+            .rounded(rems(0.5))
+            .overflow_hidden()
+            .bg(rgba(0xffffff10))
+            .border_1()
+            .border_color(rgba(0xffffff1f))
+            .p(px(3.0))
+            .child(
+                img(ImageSource::Image(art.image.clone()))
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            );
     }
-
-    div()
-        .flex_none()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(rems(1.0))
-        .px(rems(1.75))
-        .py(rems(0.625))
-        .bg(rgb(0x080b10))
-        .border_t_1()
-        .border_color(rgba(0xffffff14))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(rems(0.75))
-                .text_size(rems(0.8125))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(0x9aa7ba))
-                .children(hint_children),
-        )
-        .when_some(toast, |bar, message| {
-            bar.child(
-                div()
-                    .px(rems(0.75))
-                    .py(rems(0.18))
-                    .rounded_full()
-                    .bg(rgba(0xffffff1f))
-                    .text_size(rems(0.78))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xf6f4f0))
-                    .child(message.to_owned()),
-            )
-        })
+    source_icon_badge(
+        SourceBadgeKind::App {
+            label,
+            color: badge_color_for_id(id),
+        },
+        accent_rgb,
+    )
 }
