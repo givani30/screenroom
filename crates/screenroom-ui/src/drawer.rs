@@ -7,6 +7,7 @@ use gpui::{
 use gpui_kit::component::input::Input;
 use screenroom_core::{
     color::AmbientPalette,
+    launcher::TvApp,
     navigation::{Direction, Route},
 };
 
@@ -16,6 +17,73 @@ use crate::{AppArtwork, Home, PressTarget, layout, settings, shelves::focus_ring
 pub(crate) struct DrawerState {
     pub(crate) selection: Option<String>,
     pub(crate) scroll: ScrollHandle,
+}
+
+/// What a raw key means to the app drawer, decided by `DrawerState`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DrawerKey {
+    /// One D-pad step through the tile grid.
+    Move(Direction),
+    /// Enter on the focused tile.
+    Activate,
+    /// Escape: leave the drawer (or the search field).
+    Back,
+}
+
+/// Where focus belongs after `DrawerState` moves the tile selection.
+pub(crate) enum DrawerMove {
+    /// A tile is selected; the grid owns keyboard focus and `row` should be
+    /// scrolled into view.
+    Tile { row: usize },
+    /// No tile is selected; the search field owns focus.
+    SearchField,
+}
+
+impl DrawerState {
+    /// Maps a raw key to a drawer intent. Left/right while the search field
+    /// has focus belong to the text cursor, not the tile grid.
+    pub(crate) fn key_intent(key: &str, search_focused: bool) -> Option<DrawerKey> {
+        match key {
+            "up" | "down" => Some(DrawerKey::Move(match key {
+                "up" => Direction::Up,
+                _ => Direction::Down,
+            })),
+            "left" | "right" if !search_focused => Some(DrawerKey::Move(match key {
+                "left" => Direction::Left,
+                _ => Direction::Right,
+            })),
+            "enter" if !search_focused => Some(DrawerKey::Activate),
+            "escape" => Some(DrawerKey::Back),
+            _ => None,
+        }
+    }
+
+    /// One D-pad step through the app grid; `selection` updates in place.
+    pub(crate) fn move_selection(
+        &mut self,
+        direction: Direction,
+        apps: &[&TvApp],
+        columns: usize,
+    ) -> DrawerMove {
+        let index = self
+            .selection
+            .as_deref()
+            .and_then(|id| apps.iter().position(|app| app.id == id));
+        let next = drawer_neighbor(index, direction, columns, apps.len());
+        self.selection = next.map(|index| apps[index].id.clone());
+        match next {
+            Some(index) => DrawerMove::Tile {
+                row: index / columns,
+            },
+            None => DrawerMove::SearchField,
+        }
+    }
+
+    /// The selected app, if it is still part of the live query results.
+    pub(crate) fn selected_app<'a>(&self, apps: &'a [&'a TvApp]) -> Option<&'a TvApp> {
+        let id = self.selection.as_deref()?;
+        apps.iter().copied().find(|app| app.id == id)
+    }
 }
 
 pub(crate) fn drawer_neighbor(
@@ -204,31 +272,25 @@ impl Home {
     ) {
         let query = self.search.read(cx).value();
         let apps: Vec<_> = self.launcher.matching_apps(&query).collect();
-        let index = self
-            .drawer
-            .selection
-            .as_deref()
-            .and_then(|id| apps.iter().position(|app| app.id == id));
         let columns = self.drawer_columns(window);
-        let next = drawer_neighbor(index, direction, columns, apps.len());
-        self.drawer.selection = next.map(|index| apps[index].id.clone());
-        if let Some(index) = next {
-            self.keyboard_focus.focus(window, cx);
-            self.drawer.scroll.scroll_to_item(index / columns);
-        } else {
-            self.search.read(cx).focus_handle(cx).focus(window, cx);
+        match self.drawer.move_selection(direction, &apps, columns) {
+            DrawerMove::Tile { row } => {
+                self.keyboard_focus.focus(window, cx);
+                self.drawer.scroll.scroll_to_item(row);
+            }
+            DrawerMove::SearchField => {
+                self.search.read(cx).focus_handle(cx).focus(window, cx);
+            }
         }
         cx.notify();
     }
 
     pub(crate) fn activate_drawer_selection(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.drawer.selection.clone() else {
+        let query = self.search.read(cx).value();
+        let apps: Vec<_> = self.launcher.matching_apps(&query).collect();
+        let Some(id) = self.drawer.selected_app(&apps).map(|app| app.id.clone()) else {
             return;
         };
-        let query = self.search.read(cx).value();
-        if !self.launcher.matches(&query, &id) {
-            return;
-        }
         #[cfg(target_os = "android")]
         crate::android::launch_app(&id);
         #[cfg(target_os = "linux")]
@@ -259,28 +321,14 @@ impl Home {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let key = event.keystroke.key.as_str();
-        match key {
-            "up" | "down" | "left" | "right" => {
-                if matches!(key, "left" | "right")
-                    && self.search.read(cx).focus_handle(cx).is_focused(window)
-                {
-                    return false;
-                }
+        let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
+        match DrawerState::key_intent(event.keystroke.key.as_str(), search_focused) {
+            Some(DrawerKey::Move(direction)) => {
                 self.cancel_long_press();
                 self.press.cancel();
-                let direction = match key {
-                    "up" => Direction::Up,
-                    "down" => Direction::Down,
-                    "left" => Direction::Left,
-                    _ => Direction::Right,
-                };
                 self.move_drawer_focus(direction, window, cx);
             }
-            "enter" => {
-                if self.search.read(cx).focus_handle(cx).is_focused(window) {
-                    return false;
-                }
+            Some(DrawerKey::Activate) => {
                 if !event.is_held
                     && let Some(id) = self.drawer.selection.clone()
                     && self.press.begin(PressTarget::Drawer(id.clone()))
@@ -297,10 +345,10 @@ impl Home {
                     });
                 }
             }
-            "escape" => {
+            Some(DrawerKey::Back) => {
                 self.cancel_long_press();
                 self.press.cancel();
-                if self.search.read(cx).focus_handle(cx).is_focused(window) {
+                if search_focused {
                     self.move_drawer_focus(Direction::Down, window, cx);
                     self.keyboard_focus.focus(window, cx);
                 } else {
@@ -312,7 +360,7 @@ impl Home {
                 }
                 cx.notify();
             }
-            _ => return false,
+            None => return false,
         }
         true
     }

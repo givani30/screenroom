@@ -90,6 +90,46 @@ pub(crate) struct SearchState {
     pub(crate) cache_valid: bool,
 }
 
+impl SearchState {
+    /// One D-pad step through the result groups; `selected` updates in place
+    /// and the result reports where keyboard focus belongs.
+    pub(crate) fn move_selection(&mut self, direction: &str) -> SearchMove {
+        let lengths: Vec<usize> = self.cached_groups.iter().map(|g| g.items.len()).collect();
+        let next = move_search_selection(self.selected, &lengths, direction);
+        self.selected = next;
+        if next.is_some() {
+            SearchMove::Results
+        } else {
+            SearchMove::Input
+        }
+    }
+
+    /// Escape from the search input: select the first result of the first
+    /// group, if any results are visible.
+    pub(crate) fn enter_grid_from_input(&mut self) {
+        let lengths: Vec<usize> = self.cached_groups.iter().map(|g| g.items.len()).collect();
+        self.selected = move_search_selection(None, &lengths, "down");
+    }
+
+    /// The currently selected result, cloned out of the group cache.
+    pub(crate) fn selected_item(&self) -> Option<SearchResultItem> {
+        let sel = self.selected?;
+        self.cached_groups
+            .get(sel.group)?
+            .items
+            .get(sel.item)
+            .cloned()
+    }
+}
+
+/// Where keyboard focus belongs after `SearchState` moves the selection.
+pub(crate) enum SearchMove {
+    /// A result is selected; the results grid owns keyboard focus.
+    Results,
+    /// No result is selected; the search input owns focus.
+    Input,
+}
+
 #[derive(Clone)]
 pub(crate) enum SearchResultItem {
     Tmdb {
@@ -430,11 +470,9 @@ impl Home {
     }
 
     fn selected_search_item(&mut self, cx: &Context<Self>) -> Option<SearchResultItem> {
-        let sel = self.global_search.selected?;
-        self.ensure_search_groups(cx)
-            .get(sel.group)
-            .and_then(|g| g.items.get(sel.item))
-            .cloned()
+        self.global_search.selected.as_ref()?;
+        self.ensure_search_groups(cx);
+        self.global_search.selected_item()
     }
 
     fn activate_search_item(
@@ -715,12 +753,8 @@ impl Home {
                 self.cancel_long_press();
                 self.press.cancel();
                 if input_focused {
-                    let lengths: Vec<usize> = self
-                        .ensure_search_groups(cx)
-                        .iter()
-                        .map(|g| g.items.len())
-                        .collect();
-                    self.global_search.selected = move_search_selection(None, &lengths, "down");
+                    self.ensure_search_groups(cx);
+                    self.global_search.enter_grid_from_input();
                     self.keyboard_focus.focus(window, cx);
                 } else {
                     self.global_search.tmdb_task = None;
@@ -737,20 +771,14 @@ impl Home {
             "up" | "down" | "left" | "right" => {
                 self.cancel_long_press();
                 self.press.cancel();
-                let lengths: Vec<usize> = self
-                    .ensure_search_groups(cx)
-                    .iter()
-                    .map(|g| g.items.len())
-                    .collect();
-                let next = move_search_selection(self.global_search.selected, &lengths, key);
-                self.global_search.selected = next;
-                if next.is_some() {
-                    self.keyboard_focus.focus(window, cx);
-                } else {
-                    self.global_search_input
+                self.ensure_search_groups(cx);
+                match self.global_search.move_selection(key) {
+                    SearchMove::Results => self.keyboard_focus.focus(window, cx),
+                    SearchMove::Input => self
+                        .global_search_input
                         .read(cx)
                         .focus_handle(cx)
-                        .focus(window, cx);
+                        .focus(window, cx),
                 }
                 cx.notify();
                 true
