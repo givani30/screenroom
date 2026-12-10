@@ -9,18 +9,53 @@ import android.view.accessibility.AccessibilityEvent
 
 class HomeOverride : AccessibilityService() {
     private var lastLaunch = 0L
+    private var watchedPackages: Set<String> = emptySet()
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        refreshWatchedPackages()
+    }
+
+    private fun refreshWatchedPackages(): Set<String> {
+        val packages = linkedSetOf(
+            "com.google.android.apps.tv.launcherx",
+            "com.google.android.tvlauncher",
+        )
+        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        packageManager.queryIntentActivities(homeIntent, 0)
+            .mapNotNull { it.activityInfo?.packageName }
+            .filter { it != packageName }
+            .forEach(packages::add)
+
+        if (packages != watchedPackages) {
+            watchedPackages = packages
+            serviceInfo = serviceInfo?.apply {
+                packageNames = packages.toTypedArray()
+            }
+        }
+        return watchedPackages
+    }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-            event.packageName != "com.google.android.apps.tv.launcherx" ||
             !Settings.canDrawOverlays(this)) return
 
+        val pkg = event.packageName?.toString() ?: return
+        val targets = watchedPackages.ifEmpty { refreshWatchedPackages() }
+        if (pkg !in targets) return
+
         val className = event.className?.toString().orEmpty()
+        val now = SystemClock.uptimeMillis()
         // Android handles Home first so HDMI playback devices can send One Touch Play.
-        if (className == "com.google.android.apps.tv.launcherx.home.HomeActivity") {
-            if (lastLaunch == 0L || SystemClock.uptimeMillis() - lastLaunch >= 600) showHome()
-        } else if (className.contains("Apps", ignoreCase = true)) {
-            if (lastLaunch == 0L || SystemClock.uptimeMillis() - lastLaunch >= 600) showAllApps()
+        if (className.contains("Apps", ignoreCase = true)) {
+            if (lastLaunch == 0L || now - lastLaunch >= 600) showAllApps()
+        } else if (
+            className == "com.google.android.apps.tv.launcherx.home.HomeActivity" ||
+            className.endsWith(".HomeActivity") ||
+            className.endsWith(".MainActivity") ||
+            className.contains("Launcher", ignoreCase = true)
+        ) {
+            if (lastLaunch == 0L || now - lastLaunch >= 600) showHome()
         }
     }
 

@@ -415,27 +415,44 @@ impl Home {
         }));
     }
 
-    pub(crate) fn ensure_wallpaper_previews(&mut self) {
-        if !self.backdrop.wallpaper_previews.is_empty() {
+    pub(crate) fn ensure_wallpaper_previews(&mut self, cx: &mut Context<Self>) {
+        if !self.backdrop.wallpaper_previews.is_empty()
+            || self.backdrop.wallpaper_previews_task.is_some()
+        {
             return;
         }
-        self.backdrop.wallpaper_previews = crate::wallpapers::PRESETS
-            .iter()
-            .map(|image| {
-                (
-                    image.id,
-                    ImageSource::Image(std::sync::Arc::new(gpui::Image::from_bytes(
-                        image.format,
-                        image.bytes.to_vec(),
-                    ))),
-                )
-            })
-            .collect();
+        let load = cx.background_executor().spawn(async move {
+            crate::wallpapers::PRESETS
+                .iter()
+                .filter_map(|preset| {
+                    let bytes = crate::wallpapers::load_bytes(preset)?;
+                    Some((preset.id, preset.format, bytes))
+                })
+                .collect::<Vec<(&'static str, gpui::ImageFormat, Vec<u8>)>>()
+        });
+        self.backdrop.wallpaper_previews_task = Some(cx.spawn(async move |home, cx| {
+            let loaded = load.await;
+            let _ = home.update(cx, |home, cx| {
+                home.backdrop.wallpaper_previews = loaded
+                    .into_iter()
+                    .map(|(id, format, bytes)| {
+                        (
+                            id,
+                            ImageSource::Image(std::sync::Arc::new(gpui::Image::from_bytes(
+                                format, bytes,
+                            ))),
+                        )
+                    })
+                    .collect();
+                home.backdrop.wallpaper_previews_task = None;
+                cx.notify();
+            });
+        }));
     }
 
     fn on_enter_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         match section {
-            SettingsSection::Appearance => self.ensure_wallpaper_previews(),
+            SettingsSection::Appearance => self.ensure_wallpaper_previews(cx),
             SettingsSection::System => {
                 #[cfg(target_os = "android")]
                 self.refresh_home_status(cx);

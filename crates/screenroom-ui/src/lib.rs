@@ -38,6 +38,7 @@ mod hero_stage;
 mod home_rows;
 mod layout;
 mod modals;
+mod onboarding;
 mod preferences;
 mod search;
 mod settings;
@@ -176,6 +177,7 @@ pub(crate) struct HomeBackdrop {
     pub(crate) screenroom_logo: ImageSource,
     pub(crate) active_wallpaper: String,
     pub(crate) wallpaper_previews: BTreeMap<&'static str, ImageSource>,
+    pub(crate) wallpaper_previews_task: Option<gpui::Task<()>>,
     pub(crate) _wallpaper_timer: gpui::Task<()>,
     pub(crate) hero_backdrop: Entity<hero::HeroBackdrop>,
     pub(crate) hero_stage: Entity<hero_stage::HeroStage>,
@@ -257,6 +259,8 @@ pub(crate) struct Home {
     _search_events: Subscription,
     _global_search_events: Subscription,
     _activation: Subscription,
+    onboarding: Option<Entity<onboarding::OnboardingView>>,
+    _onboarding_sub: Option<Subscription>,
 }
 
 impl Home {
@@ -373,6 +377,12 @@ impl Home {
                     .update(|window, cx| {
                         let _ = home.update(cx, |home, cx| match event {
                             android::HostEvent::Home => {
+                                // Ignore while the first-run wizard is open so
+                                // returning from Android permission dialogs in
+                                // Step 4 does not exit onboarding.
+                                if home.navigation.route() == &Route::Onboarding {
+                                    return;
+                                }
                                 home.catalog.close();
                                 home.settings.reset_transients();
                                 home.overlay = modals::OverlayState::None;
@@ -459,6 +469,7 @@ impl Home {
                 ))),
                 active_wallpaper: default_wallpaper.id.to_owned(),
                 wallpaper_previews: BTreeMap::new(),
+                wallpaper_previews_task: None,
                 _wallpaper_timer: wallpaper_timer,
                 hero_backdrop,
                 hero_stage,
@@ -507,6 +518,8 @@ impl Home {
             _search_events: search_events,
             _global_search_events: global_search_events,
             _activation: activation,
+            onboarding: None,
+            _onboarding_sub: None,
         };
         home.sync_clock(cx);
         #[cfg(target_os = "android")]
@@ -546,6 +559,11 @@ impl Home {
             demo::install(&mut home);
         }
         home.sync_shelves();
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("SCREENROOM_ONBOARDING").is_some() {
+            home.preferences.completed_onboarding = false;
+            home.open_onboarding(window, cx);
+        }
         home.maybe_match_focused_media(window, cx);
         home
     }
@@ -594,8 +612,9 @@ impl Home {
                             }
                             let initial_load = !home.android.loaded_preferences;
                             if initial_load {
-                                let favorites =
-                                    snapshot.favorites.unwrap_or_else(default_favorites);
+                                let favorites = snapshot.favorites.unwrap_or_else(|| {
+                                    default_favorites_for_installed(home.launcher.apps())
+                                });
                                 home.launcher.restore_favorites(favorites);
                                 home.preferences = snapshot.settings;
                                 home.sync_clock(cx);
@@ -603,7 +622,9 @@ impl Home {
                                 home.android.loaded_preferences = true;
                             }
                             home.sync_shelves();
-                            if initial_load && home.navigation.route() == &Route::Home {
+                            if initial_load && !home.preferences.completed_onboarding {
+                                home.open_onboarding(window, cx);
+                            } else if initial_load && home.navigation.route() == &Route::Home {
                                 home.navigation.home();
                                 home.scroll_to_focus();
                             }
@@ -924,24 +945,13 @@ impl Home {
     }
 
     fn decode_wallpaper(preset: &wallpapers::WallpaperPreset) -> (ImageSource, AmbientPalette) {
+        let bytes = wallpapers::load_bytes(preset).unwrap_or_default();
         #[cfg(target_os = "android")]
-        return artwork::decode_earth(preset.bytes)
-            .map(|(image, palette)| (ImageSource::Render(image), palette))
-            .unwrap_or_else(|| {
-                (
-                    ImageSource::Image(Arc::new(Image::from_bytes(
-                        preset.format,
-                        preset.bytes.to_vec(),
-                    ))),
-                    preset.palette,
-                )
-            });
-        #[cfg(not(target_os = "android"))]
+        if let Some((image, palette)) = artwork::decode_earth(&bytes) {
+            return (ImageSource::Render(image), palette);
+        }
         (
-            ImageSource::Image(Arc::new(Image::from_bytes(
-                preset.format,
-                preset.bytes.to_vec(),
-            ))),
+            ImageSource::Image(Arc::new(Image::from_bytes(preset.format, bytes))),
             preset.palette,
         )
     }
@@ -975,7 +985,64 @@ impl Home {
         cx.notify();
     }
 
+    pub(crate) fn open_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let apps = self.launcher.apps().to_vec();
+        let initial_favs = if self.launcher.favorite_ids().is_empty() {
+            default_favorites_for_installed(&apps)
+        } else {
+            self.launcher.favorite_ids().to_vec()
+        };
+        let view = cx.new(|cx| {
+            onboarding::OnboardingView::new(
+                apps,
+                initial_favs,
+                &self.app_artwork,
+                &self.listings.discovered_channels,
+                &self.preferences,
+                self.backdrop.screenroom_logo.clone(),
+                self.backdrop.earth_palette,
+                cx,
+            )
+        });
+        let sub = cx.subscribe_in(&view, window, |home, _, event, window, cx| {
+            match event {
+                onboarding::OnboardingFinished::Completed(result) => {
+                    home.launcher.restore_favorites(result.favorites.clone());
+                    home.preferences.rows = result.rows.clone();
+                    home.preferences.preferred_initial_row = result.preferred_initial_row.clone();
+                    home.preferences.glow = result.glow;
+                    home.preferences.compact_ui = result.compact_ui;
+                }
+                onboarding::OnboardingFinished::Skipped => {
+                    if home.launcher.favorite_ids().is_empty() {
+                        let defaults = default_favorites_for_installed(home.launcher.apps());
+                        home.launcher.restore_favorites(defaults);
+                    }
+                }
+            }
+            home.preferences.completed_onboarding = true;
+            home.onboarding = None;
+            home._onboarding_sub = None;
+            home.navigation.home();
+            home.save_favorites(cx);
+            home.apply_preferences(window, cx);
+            home.keyboard_focus.focus(window, cx);
+            home.scroll_to_focus();
+            home.maybe_match_focused_media(window, cx);
+            cx.notify();
+        });
+        let focus = view.read(cx).focus_handle(cx);
+        self.onboarding = Some(view);
+        self._onboarding_sub = Some(sub);
+        self.navigation.open(Route::Onboarding);
+        focus.focus(window, cx);
+        cx.notify();
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.navigation.route() == &Route::Onboarding {
+            return;
+        }
         let key = event.keystroke.key.as_str();
         if key == "all_apps" {
             if !event.is_held {
@@ -2367,6 +2434,12 @@ impl Render for Home {
                 cx,
             ))
         })
+        .when_some(
+            (self.navigation.route() == &Route::Onboarding)
+                .then(|| self.onboarding.clone())
+                .flatten(),
+            |view, onboarding| view.child(onboarding),
+        )
     }
 }
 
@@ -2408,26 +2481,40 @@ pub fn open_home(cx: &mut App) {
     if let Err(error) = cx.open_window(options, |window, cx| {
         window.set_window_title("Screenroom");
         let home = cx.new(|cx| Home::new(window, cx));
-        let keyboard_focus = home.read(cx).keyboard_focus.clone();
-        keyboard_focus.focus(window, cx);
+        // When startup routing opened the first-run wizard, it already focused
+        // the onboarding view; do not steal keyboard focus back to Home.
+        let onboarding_open = home.read(cx).navigation.route() == &Route::Onboarding;
+        if !onboarding_open {
+            let keyboard_focus = home.read(cx).keyboard_focus.clone();
+            keyboard_focus.focus(window, cx);
+        }
         cx.new(|cx| Root::new(home, window, cx))
     }) {
         log::error!("Could not open Screenroom: {error:#}");
     }
 }
 
-#[cfg(target_os = "android")]
-fn default_favorites() -> Vec<String> {
-    [
+fn default_favorites_for_installed(apps: &[screenroom_core::launcher::TvApp]) -> Vec<String> {
+    const PREFERRED: &[&str] = &[
         "org.smarttube.stable",
+        "com.google.android.youtube.tv",
         "com.netflix.ninja",
-        "com.crunchyroll.crunchyroid",
-        "org.jellyfin.androidtv",
-        "com.stremio.one",
+        "com.disney.disneyplus",
         "com.amazon.amazonvideo.livingroom",
-    ]
-    .map(str::to_owned)
-    .to_vec()
+        "org.jellyfin.androidtv",
+        "com.plexapp.android",
+        "com.stremio.one",
+    ];
+    let installed: Vec<String> = PREFERRED
+        .iter()
+        .filter(|pkg| apps.iter().any(|app| app.id == **pkg))
+        .map(|pkg| (*pkg).to_owned())
+        .collect();
+    if !installed.is_empty() {
+        installed
+    } else {
+        apps.iter().take(6).map(|app| app.id.clone()).collect()
+    }
 }
 
 #[cfg(target_os = "android")]

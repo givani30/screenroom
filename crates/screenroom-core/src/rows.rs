@@ -616,19 +616,11 @@ pub fn default_watchlist_row() -> RowDefinition {
     }
 }
 
-/// Default Home row layout matching the classic Screenroom experience.
+/// Default Home row layout for clean installs: Watchlist, Android Watch Next,
+/// Favorites, and TMDB Trending shelves (no hardcoded third-party channels).
 pub fn default_rows() -> Vec<RowDefinition> {
     vec![
         default_watchlist_row(),
-        RowDefinition {
-            id: "stremio".into(),
-            title: "Continue Watching".into(),
-            enabled: true,
-            source: RowSource::AppChannel(ChannelKey::by_display_name(
-                "com.stremio.one",
-                "Continue Watching",
-            )),
-        },
         RowDefinition {
             id: "watch-next".into(),
             title: "Continue Watching".into(),
@@ -646,15 +638,6 @@ pub fn default_rows() -> Vec<RowDefinition> {
             title: "Trending Movies".into(),
             enabled: true,
             source: RowSource::Tmdb(TmdbRowSpec::trending_movies()),
-        },
-        RowDefinition {
-            id: "recommended".into(),
-            title: "Recommended".into(),
-            enabled: true,
-            source: RowSource::AppChannel(ChannelKey::by_display_name(
-                "org.smarttube.stable",
-                "Recommended",
-            )),
         },
         RowDefinition {
             id: "trending-tv".into(),
@@ -1004,19 +987,47 @@ mod tests {
         );
 
         // Channel matching deduplicates across display_name and internal_provider_id.
+        let mut with_channel = rows.clone();
+        with_channel.push(RowDefinition {
+            id: "channel-1".into(),
+            title: "Continue Watching".into(),
+            enabled: true,
+            source: RowSource::AppChannel(ChannelKey::by_display_name(
+                "com.stremio.one",
+                "Continue Watching",
+            )),
+        });
         let stremio_with_pid = ChannelKey::from_metadata(
             "com.stremio.one",
             Some("continue"),
             Some("Continue Watching"),
             Some("5"),
         );
-        assert!(find_channel_row(&rows, &stremio_with_pid).is_some());
+        assert!(find_channel_row(&with_channel, &stremio_with_pid).is_some());
         let other = ChannelKey::by_display_name("com.plexapp.android", "On Deck");
-        assert!(find_channel_row(&rows, &other).is_none());
+        assert!(find_channel_row(&with_channel, &other).is_none());
 
         reset_rows_to_default(&mut rows, &mut preferred);
         assert_eq!(rows, default_rows());
         assert_eq!(preferred.as_deref(), Some(DEFAULT_INITIAL_ROW));
+    }
+
+    #[test]
+    fn clean_default_rows_have_no_hardcoded_app_channels_or_duplicate_titles() {
+        let rows = default_rows();
+        let mut titles = BTreeSet::new();
+        for row in &rows {
+            assert!(
+                !matches!(row.source, RowSource::AppChannel(_)),
+                "clean default_rows() must not hardcode AppChannel rows: {:?}",
+                row.id
+            );
+            assert!(
+                titles.insert(row.title.to_ascii_lowercase()),
+                "duplicate default row title: {}",
+                row.title
+            );
+        }
     }
 
     #[test]

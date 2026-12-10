@@ -34,6 +34,7 @@ pub enum Direction {
 pub enum Route {
     #[default]
     Home,
+    Onboarding,
     Search,
     AppDrawer,
     AppActions(String),

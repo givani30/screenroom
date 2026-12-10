@@ -120,6 +120,8 @@ class HomeActivity : GpuiInputActivity() {
 
     fun loadContentArtwork(value: String): ByteArray? = rustHost.loadContentArtwork(value)
 
+    fun loadAssetBytes(path: String): ByteArray? = rustHost.loadAssetBytes(path)
+
     fun requestListingsPermission() = rustHost.requestListingsPermission()
 
     fun launchListing(packageId: String, link: String) = rustHost.launchListing(packageId, link)

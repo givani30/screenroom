@@ -26,6 +26,7 @@ pub enum HomeSettingAction {
 
 #[derive(Clone, Debug)]
 pub struct Preferences {
+    pub completed_onboarding: bool,
     pub compact_ui: bool,
     pub clock24: bool,
     pub glow: bool,
@@ -42,6 +43,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            completed_onboarding: false,
             compact_ui: false,
             clock24: true,
             glow: true,
@@ -62,9 +64,16 @@ impl Default for Preferences {
 /// loading cleanly: missing booleans fall back to their historical values and
 /// unknown graphics backends fall back to `Auto`.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn default_true() -> bool {
+    true
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct StoredPreferences {
+    #[serde(default = "default_true")]
+    pub(crate) completed_onboarding: bool,
     pub(crate) compact_ui: bool,
     pub(crate) clock24: bool,
     pub(crate) glow: bool,
@@ -87,6 +96,7 @@ pub(crate) struct StoredPreferences {
 impl Default for StoredPreferences {
     fn default() -> Self {
         Self {
+            completed_onboarding: false,
             compact_ui: false,
             clock24: true,
             glow: true,
@@ -126,6 +136,7 @@ impl StoredPreferences {
             other => other,
         };
         Preferences {
+            completed_onboarding: self.completed_onboarding,
             compact_ui: self.compact_ui,
             clock24: self.clock24,
             glow: self.glow,
@@ -142,6 +153,7 @@ impl StoredPreferences {
 
     pub(crate) fn from_preferences(prefs: &Preferences) -> Self {
         Self {
+            completed_onboarding: prefs.completed_onboarding,
             compact_ui: prefs.compact_ui,
             clock24: prefs.clock24,
             glow: prefs.glow,
@@ -296,6 +308,34 @@ mod tests {
         let restored: StoredPreferences = serde_json::from_str(&json).unwrap();
         assert!(restored.reduce_motion);
         assert_eq!(restored.graphics_backend, "vulkan");
+    }
+
+    #[test]
+    fn onboarding_flag_migrates_true_for_legacy_json_and_false_for_fresh_install() {
+        let fresh = Preferences::default();
+        assert!(!fresh.completed_onboarding);
+        assert!(
+            !StoredPreferences::default()
+                .into_preferences()
+                .completed_onboarding
+        );
+
+        let legacy = r#"{
+            "compactUi": false,
+            "clock24": true,
+            "glow": true,
+            "wallpaper": "earth"
+        }"#;
+        let migrated = serde_json::from_str::<StoredPreferences>(legacy)
+            .unwrap()
+            .into_preferences();
+        assert!(migrated.completed_onboarding);
+
+        let round_trip: StoredPreferences = serde_json::from_str(
+            &serde_json::to_string(&StoredPreferences::from_preferences(&fresh)).unwrap(),
+        )
+        .unwrap();
+        assert!(!round_trip.completed_onboarding);
     }
 
     #[test]

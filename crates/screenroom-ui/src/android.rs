@@ -425,6 +425,33 @@ pub fn load_content_artwork(uri: &str) -> Option<Vec<u8>> {
     .ok()
 }
 
+pub fn load_asset_bytes(path: &str) -> Option<Vec<u8>> {
+    with_env(|env| {
+        let activity = activity(env)?;
+        let path = env.new_string(path).map_err(|error| error.to_string())?;
+        let value = env
+            .call_method(
+                &activity,
+                jni_str!("loadAssetBytes"),
+                jni_sig!("(Ljava/lang/String;)[B"),
+                &[JValue::Object(&path)],
+            )
+            .and_then(|result| result.l())
+            .map_err(|error| error.to_string())?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        let bytes = env
+            .cast_local::<jni::objects::JByteArray>(value)
+            .map_err(|error| error.to_string())?;
+        env.convert_byte_array(&bytes)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    })
+    .ok()
+    .flatten()
+}
+
 pub fn read_catalog_matches() -> Option<String> {
     read_string(jni_str!("readCatalogMatches")).ok()
 }

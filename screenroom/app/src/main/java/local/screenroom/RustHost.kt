@@ -64,9 +64,9 @@ class RustHost(private val activity: Activity) {
     }
 
     fun launcherSnapshot(): String {
-        // Pinned favorites always get artwork, even beyond the 48-app cap.
-        val favorites = preferences.getString("pins", null)?.split(',')?.filter { it.isNotEmpty() }?.toSet()
-            ?: emptySet()
+        val rawPins = preferences.getString("pins", null)
+        val favoritesList = rawPins?.split(',')?.filter { it.isNotEmpty() }
+        val favoriteSet = favoritesList?.toSet().orEmpty()
         val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER)
         val apps = activity.packageManager.queryIntentActivities(query, 0)
             .filter { it.activityInfo.packageName != activity.packageName }
@@ -74,7 +74,7 @@ class RustHost(private val activity: Activity) {
             .sortedBy { it.loadLabel(activity.packageManager).toString().lowercase() }
             .mapIndexed { index, entry ->
                 val info = entry.activityInfo
-                val artwork = if (index < 48 || info.packageName in favorites) {
+                val artwork = if (index < 48 || info.packageName in favoriteSet) {
                     loadAppArtwork(info)
                 } else {
                     null
@@ -87,7 +87,7 @@ class RustHost(private val activity: Activity) {
             }
         return JSONObject().put("apps", JSONArray(apps))
             .put("settings", launcherSettings())
-            .put("favorites", JSONArray(favorites.toList()))
+            .put("favorites", favoritesList?.let { JSONArray(it) } ?: JSONObject.NULL)
             .toString()
     }
 
@@ -134,6 +134,12 @@ class RustHost(private val activity: Activity) {
         }
     }
 
+    private fun hasExistingPreferences(): Boolean =
+        preferences.contains("rows") ||
+            preferences.contains("pins") ||
+            preferences.contains("wallpaper") ||
+            preferences.contains("hiddenRows")
+
     private fun launcherSettings() = JSONObject()
         .put("compactUi", preferences.getBoolean("compactUi", false))
         .put("clock24", preferences.getBoolean("clock24", true))
@@ -142,6 +148,10 @@ class RustHost(private val activity: Activity) {
         .put("graphicsBackend", preferences.getString("graphicsBackend", BuildConfig.GRAPHICS_BACKEND))
         .put("mediaCacheBytes", mediaCacheSize())
         .put("wallpaper", preferences.getString("wallpaper", "earth") ?: "earth")
+        .put(
+            "completedOnboarding",
+            preferences.getBoolean("completedOnboarding", hasExistingPreferences()),
+        )
         .apply {
             preferences.getString("rows", null)?.let { raw ->
                 runCatching { JSONArray(raw) }.getOrNull()?.let { put("rows", it) }
@@ -174,6 +184,7 @@ class RustHost(private val activity: Activity) {
             .putBoolean("clock24", settings.getBoolean("clock24"))
             .putBoolean("glow", settings.getBoolean("glow"))
             .putBoolean("reduceMotion", settings.optBoolean("reduceMotion", false))
+            .putBoolean("completedOnboarding", settings.optBoolean("completedOnboarding", true))
             .putString("graphicsBackend", settings.optString("graphicsBackend", BuildConfig.GRAPHICS_BACKEND))
             .putString("wallpaper", settings.optString("wallpaper", "earth"))
             .putString("hiddenListings", hiddenListings)
@@ -336,6 +347,13 @@ class RustHost(private val activity: Activity) {
             .remove("listings").commit()
         appArtwork.evictAll()
         return cleared && preferencesCleared && listingsCleared
+    }
+
+    fun loadAssetBytes(path: String): ByteArray? {
+        if (path.isBlank() || path.contains("..")) return null
+        return runCatching {
+            activity.assets.open(path).use { it.readBytes() }
+        }.getOrNull()
     }
 
     fun loadContentArtwork(value: String): ByteArray? {

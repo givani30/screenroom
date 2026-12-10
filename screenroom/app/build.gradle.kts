@@ -53,8 +53,8 @@ android {
         manifestPlaceholders["screenroomLabel"] = if (sideBySide) "Screenroom Dev" else "Screenroom"
         minSdk = 29
         targetSdk = 34
-        versionCode = versionOverride ?: 5
-        versionName = "0.2"
+        versionCode = versionOverride ?: 6
+        versionName = "0.3"
         buildConfigField("String", "GRAPHICS_BACKEND", "\"$graphicsBackend\"")
         buildConfigField("String", "TMDB_ACCESS_TOKEN", "\"$tmdbToken\"")
     }
@@ -88,13 +88,19 @@ android {
 
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 
-listOf("Debug" to debugRustLibraries, "Release" to releaseRustLibraries).forEach { (variant, directory) ->
+val requiredDebugAbis = listOf("armeabi-v7a")
+val requiredReleaseAbis = listOf("armeabi-v7a", "arm64-v8a")
+
+listOf(
+    Triple("Debug", debugRustLibraries, requiredDebugAbis),
+    Triple("Release", releaseRustLibraries, requiredReleaseAbis),
+).forEach { (variant, directory, abis) ->
     val verify = tasks.register("verify${variant}RustLibraries") {
         doLast {
-            check(directory.get().asFile.listFiles().orEmpty().any { abi ->
-                abi.resolve("libscreenroom_ui.so").isFile
-            }) {
-                "Build the $variant Rust library into ${directory.get().asFile}. See screenroom/README.md."
+            val root = directory.get().asFile
+            val missing = abis.filterNot { abi -> root.resolve("$abi/libscreenroom_ui.so").isFile }
+            check(missing.isEmpty()) {
+                "Missing $variant Rust libraries for ABIs ${missing.joinToString()} in $root. Run `just android-${variant.lowercase()}`."
             }
         }
     }
