@@ -38,6 +38,7 @@ mod hero_stage;
 mod home_rows;
 mod layout;
 mod modals;
+mod preferences;
 mod search;
 mod settings;
 mod shelves;
@@ -45,6 +46,7 @@ mod ten_foot;
 mod theme;
 #[cfg(any(target_os = "android", test))]
 mod tile_bake;
+mod tmdb_editor;
 mod wallpapers;
 
 pub(crate) use modals::modal_button;
@@ -236,7 +238,7 @@ pub(crate) struct Home {
     backdrop: HomeBackdrop,
     #[cfg(target_os = "android")]
     android: AndroidHost,
-    preferences: settings::Preferences,
+    preferences: preferences::Preferences,
     settings: screenroom_core::settings::SettingsState,
     settings_ui: SettingsUi,
     clock: Entity<Clock>,
@@ -475,7 +477,7 @@ impl Home {
                 home_status_task: None,
                 _host_events: host_events,
             },
-            preferences: settings::Preferences::default(),
+            preferences: preferences::Preferences::default(),
             settings: screenroom_core::settings::SettingsState::default(),
             settings_ui: SettingsUi {
                 motion: settings::SettingsMotion::default(),
@@ -692,7 +694,7 @@ impl Home {
         self.android.media_artwork.invalidate_requests();
         self.shelves.watchlist_index.clear();
         for (idx, item) in self.preferences.library.watchlist.iter().enumerate() {
-            let visible = item.is_available(&|pkg: &str| self.launcher.app(pkg).is_some())
+            let visible = item.is_available(|pkg: &str| self.launcher.app(pkg).is_some())
                 && !self.preferences.is_media_hidden(&item.media_key())
                 && item.tmdb_ref().is_none_or(|(kind, id)| {
                     !self.preferences.is_media_hidden(&MediaKey::tmdb(kind, id))
@@ -1158,15 +1160,15 @@ impl Home {
             let offset = handle.offset();
             let margin = px(10.0);
             let to = handle.bounds_for_item(index).map(|child| {
-                let x = if child.size.width + margin * 2.0 > bounds.size.width {
-                    bounds.left() + margin - child.left()
-                } else if child.left() + offset.x < bounds.left() + margin {
-                    bounds.left() + margin - child.left()
-                } else if child.right() + offset.x > bounds.right() - margin {
-                    bounds.right() - margin - child.right()
-                } else {
-                    offset.x
-                };
+                let x = crate::layout::focus_axis_offset(
+                    bounds.left(),
+                    bounds.right(),
+                    child.left(),
+                    child.right(),
+                    child.size.width,
+                    offset.x,
+                    margin,
+                );
                 point(x, offset.y)
             });
             match to {

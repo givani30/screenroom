@@ -101,8 +101,10 @@ pub(crate) enum SearchResultItem {
         key: MediaKey,
         title: String,
         subtitle: String,
-        listing: Option<Listing>,
-        watchlist_item: Option<WatchlistItem>,
+        // Boxed: `Listing`/`WatchlistItem` dwarf the other variants and this
+        // item is cloned for every selection change.
+        listing: Option<Box<Listing>>,
+        watchlist_item: Option<Box<WatchlistItem>>,
         in_watchlist: bool,
         hidden: bool,
     },
@@ -119,7 +121,7 @@ pub(crate) struct SearchGroup {
 pub(crate) fn collect_search_groups(
     query: &str,
     tmdb_results: &[Entry],
-    preferences: &settings::Preferences,
+    preferences: &crate::preferences::Preferences,
     listings: &std::collections::BTreeMap<String, Listing>,
     matching_apps: Vec<TvApp>,
     is_package_installed: impl Fn(&str) -> bool,
@@ -179,7 +181,7 @@ pub(crate) fn collect_search_groups(
             title: wl.title().to_owned(),
             subtitle,
             listing: None,
-            watchlist_item: Some(wl.clone()),
+            watchlist_item: Some(Box::new(wl.clone())),
             in_watchlist: true,
             hidden: false,
         });
@@ -208,7 +210,7 @@ pub(crate) fn collect_search_groups(
             key,
             title: listing.title.clone(),
             subtitle,
-            listing: Some(listing.clone()),
+            listing: Some(Box::new(listing.clone())),
             watchlist_item: None,
             in_watchlist,
             hidden,
@@ -502,7 +504,7 @@ impl Home {
                             });
                         } else {
                             actions.push(SearchContextAction::LaunchWatchlistChannel {
-                                item: wl.clone(),
+                                item: (**wl).clone(),
                             });
                         }
                         actions.push(SearchContextAction::ToggleWatchlist {
@@ -550,7 +552,8 @@ impl Home {
                     #[cfg(not(target_os = "android"))]
                     log::info!("Launch listing from search: {}", _listing.title);
                 } else if let Some(wl) = watchlist_item {
-                    if let Some((tmdb_id, entry)) = self.resolve_watchlist_tmdb_entry(&wl) {
+                    let wl = &*wl;
+                    if let Some((tmdb_id, entry)) = self.resolve_watchlist_tmdb_entry(wl) {
                         self.open_catalog_details(tmdb_id, entry, None, window, cx);
                     } else if let WatchlistItem::Channel {
                         package,
@@ -753,16 +756,17 @@ impl Home {
                 true
             }
             "enter" => {
-                if !event.is_held && self.press.begin(crate::PressTarget::Search) {
-                    if let Some(item) = self.selected_search_item(cx) {
-                        self.schedule_long_press(window, cx, move |home, window, cx| {
-                            if home.press.fire_long_press(&crate::PressTarget::Search)
-                                && home.navigation.route() == &Route::Search
-                            {
-                                home.activate_search_item(item, true, window, cx);
-                            }
-                        });
-                    }
+                if !event.is_held
+                    && self.press.begin(crate::PressTarget::Search)
+                    && let Some(item) = self.selected_search_item(cx)
+                {
+                    self.schedule_long_press(window, cx, move |home, window, cx| {
+                        if home.press.fire_long_press(&crate::PressTarget::Search)
+                            && home.navigation.route() == &Route::Search
+                        {
+                            home.activate_search_item(item, true, window, cx);
+                        }
+                    });
                 }
                 true
             }
@@ -1114,7 +1118,7 @@ mod tests {
 
     #[test]
     fn search_groups_include_hidden_items_and_deduplicate_watchlist_listings() {
-        let mut prefs = settings::Preferences::default();
+        let mut prefs = crate::preferences::Preferences::default();
         prefs.hide_media(MediaKey::tmdb(CatalogKind::Movie, 693134));
 
         let listing = Listing {

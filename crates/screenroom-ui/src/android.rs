@@ -81,14 +81,14 @@ struct ReportedApp {
 struct LauncherSnapshot {
     apps: Vec<ReportedApp>,
     favorites: Option<Vec<String>>,
-    settings: crate::settings::StoredPreferences,
+    settings: crate::preferences::StoredPreferences,
 }
 
 pub struct Snapshot {
     pub apps: Vec<TvApp>,
     pub artwork: BTreeMap<String, crate::AppArtwork>,
     pub favorites: Option<Vec<String>>,
-    pub settings: crate::settings::Preferences,
+    pub settings: crate::preferences::Preferences,
 }
 
 pub fn launcher_snapshot() -> Result<Snapshot, String> {
@@ -339,8 +339,8 @@ pub fn launch_trailer(youtube_key: &str) {
 
 static LIBRARY_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub fn save_preferences(settings: &crate::settings::Preferences) {
-    match serde_json::to_string(&crate::settings::StoredPreferences::from_preferences(
+pub fn save_preferences(settings: &crate::preferences::Preferences) {
+    match serde_json::to_string(&crate::preferences::StoredPreferences::from_preferences(
         settings,
     )) {
         Ok(payload) => send_string(jni_str!("saveLauncherSettings"), &payload),
@@ -381,8 +381,8 @@ pub fn media_cache_size() -> u64 {
     .unwrap_or(0)
 }
 
-pub fn open_home_setting(action: crate::settings::HomeSettingAction) {
-    use crate::settings::HomeSettingAction;
+pub fn open_home_setting(action: crate::preferences::HomeSettingAction) {
+    use crate::preferences::HomeSettingAction;
     match action {
         HomeSettingAction::ChooseHome => send_action(jni_str!("chooseHome")),
         HomeSettingAction::Overlay => send_action(jni_str!("openOverlaySettings")),

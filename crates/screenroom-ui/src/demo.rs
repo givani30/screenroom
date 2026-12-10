@@ -24,6 +24,9 @@ use screenroom_media::tmdb::{Details, Entry, Kind};
 
 use crate::Home;
 
+// Demo fixture builder: a flat field list mirrors the `Listing` shape, so the
+// sample data below stays readable.
+#[allow(clippy::too_many_arguments)]
 fn listing(
     id: &str,
     source: ListingSource,
@@ -170,9 +173,7 @@ fn encode_bmp_24(bgra: &[u8], width: u32, height: u32) -> Vec<u8> {
             out.push(bgra[idx + 1]);
             out.push(bgra[idx + 2]);
         }
-        for _ in 0..pad {
-            out.push(0);
-        }
+        out.extend(std::iter::repeat_n(0u8, pad as usize));
     }
     out
 }
@@ -798,10 +799,10 @@ pub fn install(home: &mut Home) {
 }
 
 /// Builds a demo catalog `Entry` from the shared sample-title table in
-/// `home_rows::PREVIEW_SAMPLES`, so the seven sample movies/shows are only
+/// `tmdb_editor::PREVIEW_SAMPLES`, so the seven sample movies/shows are only
 /// described once.
 fn demo_entry(tmdb_id: u64) -> Entry {
-    let sample = crate::home_rows::PREVIEW_SAMPLES
+    let sample = crate::tmdb_editor::PREVIEW_SAMPLES
         .iter()
         .find(|sample| sample.tmdb_id == tmdb_id)
         .unwrap_or_else(|| panic!("unknown demo sample title {tmdb_id}"));
@@ -828,7 +829,7 @@ fn demo_entry(tmdb_id: u64) -> Entry {
 }
 
 fn demo_catalog_pool() -> Vec<Entry> {
-    crate::home_rows::PREVIEW_SAMPLES
+    crate::tmdb_editor::PREVIEW_SAMPLES
         .iter()
         .map(|sample| demo_entry(sample.tmdb_id))
         .collect()
@@ -880,7 +881,7 @@ pub fn entries_for_tmdb_spec(spec: &TmdbRowSpec) -> Vec<Entry> {
                 entries.sort_by(|a, b| b.rating.unwrap_or(0.0).total_cmp(&a.rating.unwrap_or(0.0)))
             }
             TmdbSortOrder::ReleaseDateDesc => {
-                entries.sort_by(|a, b| b.year.unwrap_or(0).cmp(&a.year.unwrap_or(0)))
+                entries.sort_by_key(|entry| std::cmp::Reverse(entry.year.unwrap_or(0)))
             }
             TmdbSortOrder::PopularityDesc | TmdbSortOrder::RevenueDesc => {}
         }

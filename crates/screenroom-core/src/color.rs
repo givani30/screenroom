@@ -214,7 +214,7 @@ mod tests {
     fn extracts_cool_teal_matching_rgba_and_bgra() {
         let bgra = solid_bgra(20, 170, 195, 64, 36);
         let mut rgba = Vec::with_capacity(bgra.len());
-        for px in bgra.chunks_exact(4) {
+        for px in bgra.as_chunks::<4>().0 {
             rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
         }
         assert_eq!(

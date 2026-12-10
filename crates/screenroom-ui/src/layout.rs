@@ -55,13 +55,64 @@ pub fn drawer_tile_max_width_px(viewport_width_px: f32, rem_px: f32, columns: us
     ((viewport_width_px - rem_px.max(1.0) * gaps_rem) / columns as f32).max(0.0)
 }
 
+/// Offset along one scroll axis that brings a focused child into view with
+/// `margin` clearance on both viewport ends. Children larger than the viewport
+/// (plus margins) align to the leading margin, like children scrolled out
+/// beyond it; children already in view keep the current offset.
+pub fn focus_axis_offset(
+    viewport_start: gpui::Pixels,
+    viewport_end: gpui::Pixels,
+    child_start: gpui::Pixels,
+    child_end: gpui::Pixels,
+    child_size: gpui::Pixels,
+    current: gpui::Pixels,
+    margin: gpui::Pixels,
+) -> gpui::Pixels {
+    if child_size + margin * 2.0 > viewport_end - viewport_start
+        || child_start + current < viewport_start + margin
+    {
+        viewport_start + margin - child_start
+    } else if child_end + current > viewport_end - margin {
+        viewport_end - margin - child_end
+    } else {
+        current
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         APP_CARD_WIDTH_REM, DRAWER_TILE_MAX_WIDTH_REM, HERO_HEIGHT_FRACTION, HERO_MIN_HEIGHT_PX,
         MEDIA_CARD_WIDTH_REM, SHELF_CARDS_TOP_PAD_REM, SHELF_HEADING_LINE_HEIGHT_REM,
-        SHELF_ROW_TOP_PAD_REM, drawer_columns, drawer_tile_max_width_px, shelf_row_height_rem,
+        SHELF_ROW_TOP_PAD_REM, drawer_columns, drawer_tile_max_width_px, focus_axis_offset,
+        shelf_row_height_rem,
     };
+    use gpui::px;
+
+    #[test]
+    fn focus_axis_offset_reveals_child_with_margin_clearance() {
+        // Viewport [0, 1000), margin 36, child [200, 300).
+        let f = |start: f32, end: f32, current: f32| {
+            focus_axis_offset(
+                px(0.0),
+                px(1000.0),
+                px(start),
+                px(end),
+                px(end - start),
+                px(current),
+                px(36.0),
+            )
+        };
+        // Already in view: offset unchanged.
+        assert_eq!(f(200.0, 300.0, 0.0), px(0.0));
+        // Scrolled out above the leading margin: align child to the margin.
+        assert_eq!(f(20.0, 120.0, 0.0), px(16.0));
+        // Scrolled past the trailing margin: align child's end to the margin.
+        assert_eq!(f(900.0, 990.0, 0.0), px(-26.0));
+        // Child bigger than the viewport: align to the leading margin even
+        // though it also crosses the trailing edge.
+        assert_eq!(f(50.0, 1100.0, 0.0), px(-14.0));
+    }
 
     #[test]
     fn drawer_columns_and_tile_width_share_one_geometry() {

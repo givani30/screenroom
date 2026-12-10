@@ -26,7 +26,9 @@ pub(crate) enum MediaContextAction {
     },
     ToggleWatchlist {
         in_watchlist: bool,
-        item: Option<WatchlistItem>,
+        // Boxed: `WatchlistItem` dwarfs the other variants and this action is
+        // cloned into every context-menu render.
+        item: Option<Box<WatchlistItem>>,
         key: MediaKey,
     },
     ToggleHide {
@@ -186,7 +188,11 @@ impl Home {
                 actions.push(MediaContextAction::ToggleWatchlist {
                     in_watchlist,
                     item: (!in_watchlist).then(|| {
-                        WatchlistItem::from_listing(listing, crate::now_unix_secs(), matched_tmdb)
+                        Box::new(WatchlistItem::from_listing(
+                            listing,
+                            crate::now_unix_secs(),
+                            matched_tmdb,
+                        ))
                     }),
                     key: key.clone(),
                 });
@@ -201,8 +207,12 @@ impl Home {
             let hidden = self.preferences.is_media_hidden(&key);
             actions.push(MediaContextAction::ToggleWatchlist {
                 in_watchlist,
-                item: (!in_watchlist)
-                    .then(|| crate::watchlist_item_from_entry(entry, crate::now_unix_secs())),
+                item: (!in_watchlist).then(|| {
+                    Box::new(crate::watchlist_item_from_entry(
+                        entry,
+                        crate::now_unix_secs(),
+                    ))
+                }),
                 key: key.clone(),
             });
             actions.push(MediaContextAction::ToggleHide { hidden, key });
@@ -291,7 +301,7 @@ impl Home {
                 if in_watchlist {
                     self.preferences.remove_from_watchlist(&key);
                 } else if let Some(item) = item {
-                    self.preferences.add_to_watchlist(item);
+                    self.preferences.add_to_watchlist(*item);
                 }
                 self.apply_library(window, cx);
                 self.maybe_match_focused_media(window, cx);
