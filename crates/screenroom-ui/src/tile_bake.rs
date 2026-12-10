@@ -1,16 +1,13 @@
 /// Pre-bakes the media card bottom scrim and antialiased rounded corners into a
 /// straight-alpha BGRA image buffer so GPUI can draw it as a single plain sprite.
-#[cfg(any(target_os = "android", test))]
 use crate::layout;
 
-#[cfg(any(target_os = "android", test))]
 pub(crate) fn center_crop_media_tile(image: &image::DynamicImage) -> image::RgbaImage {
     image
         .resize_to_fill(320, 180, image::imageops::FilterType::Triangle)
         .into_rgba8()
 }
 
-#[cfg(any(target_os = "android", test))]
 fn bake_rounded_corners_bgra(pixels: &mut [u8], width: u32, height: u32, corner_radius_ratio: f32) {
     let w = width as usize;
     let h = height as usize;
@@ -44,7 +41,6 @@ fn bake_rounded_corners_bgra(pixels: &mut [u8], width: u32, height: u32, corner_
     }
 }
 
-#[cfg(any(target_os = "android", test))]
 pub(crate) fn bake_media_tile_bgra(pixels: &mut [u8], width: u32, height: u32) {
     let w = width as usize;
     let h = height as usize;
@@ -70,17 +66,17 @@ pub(crate) fn bake_media_tile_bgra(pixels: &mut [u8], width: u32, height: u32) {
         }
         let inv = 256 - alpha;
         let row = &mut pixels[y * w * 4..(y + 1) * w * 4];
+        let [sr, sg, sb] = crate::theme::BAKE_SCRIM_RGB;
         for px in row.as_chunks_mut::<4>().0 {
-            px[0] = ((u32::from(px[0]) * inv + 0x12 * alpha + 128) >> 8) as u8;
-            px[1] = ((u32::from(px[1]) * inv + 0x0c * alpha + 128) >> 8) as u8;
-            px[2] = ((u32::from(px[2]) * inv + 0x09 * alpha + 128) >> 8) as u8;
+            px[0] = ((u32::from(px[0]) * inv + sr * alpha + 128) >> 8) as u8;
+            px[1] = ((u32::from(px[1]) * inv + sg * alpha + 128) >> 8) as u8;
+            px[2] = ((u32::from(px[2]) * inv + sb * alpha + 128) >> 8) as u8;
         }
     }
 
     bake_rounded_corners_bgra(pixels, width, height, layout::MEDIA_CORNER_RADIUS_RATIO);
 }
 
-#[cfg(any(target_os = "android", test))]
 pub(crate) fn bake_app_banner_bgra(pixels: &mut [u8], width: u32, height: u32, veil_alpha: f32) {
     let w = width as usize;
     let h = height as usize;
@@ -91,10 +87,11 @@ pub(crate) fn bake_app_banner_bgra(pixels: &mut [u8], width: u32, height: u32, v
     let alpha = (veil_alpha.clamp(0.0, 1.0) * 256.0).round() as u32;
     if alpha > 0 {
         let inv = 256 - alpha;
+        let [vr, vg, vb] = crate::theme::BAKE_VEIL_RGB;
         for px in pixels.as_chunks_mut::<4>().0 {
-            px[0] = ((u32::from(px[0]) * inv + 0x13 * alpha + 128) >> 8) as u8;
-            px[1] = ((u32::from(px[1]) * inv + 0x0d * alpha + 128) >> 8) as u8;
-            px[2] = ((u32::from(px[2]) * inv + 0x0a * alpha + 128) >> 8) as u8;
+            px[0] = ((u32::from(px[0]) * inv + vr * alpha + 128) >> 8) as u8;
+            px[1] = ((u32::from(px[1]) * inv + vg * alpha + 128) >> 8) as u8;
+            px[2] = ((u32::from(px[2]) * inv + vb * alpha + 128) >> 8) as u8;
         }
     }
 

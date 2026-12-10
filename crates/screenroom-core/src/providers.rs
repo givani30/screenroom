@@ -28,17 +28,7 @@ const CRUNCHYROLL: &[ProviderApp] = &[ProviderApp {
     package: "com.crunchyroll.crunchyroid",
     watch_next: true,
 }];
-const STREMIO: &[ProviderApp] = &[ProviderApp {
-    label: "Stremio",
-    package: "com.stremio.one",
-    watch_next: true,
-}];
-const JELLYFIN: &[ProviderApp] = &[ProviderApp {
-    label: "Jellyfin",
-    package: "org.jellyfin.androidtv",
-    watch_next: true,
-}];
-const YOUTUBE: &[ProviderApp] = &[
+pub(crate) const YOUTUBE: &[ProviderApp] = &[
     ProviderApp {
         label: "SmartTube",
         package: "org.smarttube.stable",
@@ -124,7 +114,26 @@ pub const PROVIDER_MATCHES: &[ProviderMatch] = &[
         name_fragment: "plex",
         apps: PLEX,
     },
+    ProviderMatch {
+        name_fragment: "stremio",
+        apps: STREMIO_APPS,
+    },
+    ProviderMatch {
+        name_fragment: "jellyfin",
+        apps: JELLYFIN_APPS,
+    },
 ];
+
+const STREMIO_APPS: &[ProviderApp] = &[ProviderApp {
+    label: "Stremio",
+    package: "com.stremio.one",
+    watch_next: true,
+}];
+const JELLYFIN_APPS: &[ProviderApp] = &[ProviderApp {
+    label: "Jellyfin",
+    package: "org.jellyfin.androidtv",
+    watch_next: true,
+}];
 
 pub fn watch_next_publisher(package: &str) -> Option<&'static str> {
     PROVIDER_MATCHES
@@ -132,13 +141,6 @@ pub fn watch_next_publisher(package: &str) -> Option<&'static str> {
         .flat_map(|entry| entry.apps)
         .find(|app| app.watch_next && app.package == package)
         .map(|app| app.label)
-        .or_else(|| {
-            [STREMIO, JELLYFIN]
-                .into_iter()
-                .flatten()
-                .find(|app| app.watch_next && app.package == package)
-                .map(|app| app.label)
-        })
 }
 
 /// Returns the known display label for any provider package in the registry.
@@ -146,8 +148,6 @@ pub fn known_publisher(package: &str) -> Option<&'static str> {
     PROVIDER_MATCHES
         .iter()
         .flat_map(|entry| entry.apps)
-        .chain(STREMIO.iter())
-        .chain(JELLYFIN.iter())
         .find(|app| app.package == package)
         .map(|app| app.label)
 }
@@ -187,6 +187,12 @@ pub fn publisher_label(package: &str) -> String {
         Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
         None => package.to_owned(),
     }
+}
+
+/// Returns whether the package is one of the YouTube-like playback apps
+/// (SmartTube variants or the official YouTube for TV app).
+pub fn is_youtube_package(package: &str) -> bool {
+    YOUTUBE.iter().any(|app| app.package == package)
 }
 
 pub fn matching_provider_apps(name: &str) -> Option<&'static [ProviderApp]> {

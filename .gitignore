@@ -7,10 +7,6 @@ tv-inventory.txt
 tv-inventory.*.txt
 # Local Android TV workspace
 /README.local.md
-/cleanup-*.tsv
-/debloat-plan.md
-/inventory.sh
-/setup.sh
 /mockups/
 /screenroom.zip
 /screenroom/*.html
@@ -23,4 +19,7 @@ tv-inventory.*.txt
 *.keystore
 
 /target/
-/docs/screenroom_editorial_split_v2.html
+
+
+# td
+.todos/

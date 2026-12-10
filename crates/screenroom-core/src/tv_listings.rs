@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::providers::publisher_label;
+use crate::library::extract_youtube_video_id;
+use crate::providers::{is_youtube_package, publisher_label};
 use crate::rows::ChannelKey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -174,17 +175,15 @@ impl Listing {
     }
 
     pub fn is_youtube_like(&self) -> bool {
-        matches!(
-            self.package.as_str(),
-            "org.smarttube.stable" | "org.smarttube.beta" | "com.google.android.youtube.tv"
-        ) || self
-            .artwork
-            .as_deref()
-            .is_some_and(|uri| youtube_id(uri).is_some())
+        is_youtube_package(&self.package)
+            || self
+                .artwork
+                .as_deref()
+                .is_some_and(|uri| extract_youtube_video_id(uri).is_some())
             || self
                 .hero_artwork
                 .iter()
-                .any(|uri| youtube_id(uri).is_some())
+                .any(|uri| extract_youtube_video_id(uri).is_some())
     }
 
     /// Formats season/episode metadata for Continue Watching cards and hero copy.
@@ -575,7 +574,7 @@ impl Program {
             .into_iter()
             .flatten()
         {
-            if let Some(video) = youtube_id(uri) {
+            if let Some(video) = extract_youtube_video_id(uri) {
                 for size in ["maxresdefault", "hq720"] {
                     push_unique(
                         &mut hero_artwork,
@@ -637,25 +636,6 @@ impl Program {
                 .unwrap_or_default(),
         ))
     }
-}
-
-fn youtube_id(uri: &str) -> Option<&str> {
-    let path = uri
-        .strip_prefix("https://i.ytimg.com/")?
-        .split(['?', '#'])
-        .next()?;
-    let mut parts = path.split('/');
-    if !matches!(parts.next(), Some("vi" | "vi_webp")) {
-        return None;
-    }
-    let id = parts.next()?;
-    (parts.next().is_some()
-        && parts.next().is_none()
-        && id.len() == 11
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
-    .then_some(id)
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {

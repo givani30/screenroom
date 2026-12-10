@@ -13,7 +13,6 @@ use screenroom_core::color::AmbientPalette;
 
 use crate::Home;
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DetailsAction {
     ResumeListing { id: String, publisher: String },
@@ -133,7 +132,7 @@ pub(crate) fn render(
     let root = div()
         .absolute()
         .inset_0()
-        .bg(rgb(0x0a0d13))
+        .bg(rgb(crate::theme::BASE_BACKGROUND))
         .overflow_hidden()
         .child(
             img(backdrop)
@@ -167,7 +166,7 @@ pub(crate) fn render(
     let root = root.child(div().absolute().inset_0().bg(linear_gradient(
         180.0,
         linear_color_stop(rgba(0x0a0d1300), 0.30),
-        linear_color_stop(rgb(0x0a0d13), 1.0),
+        linear_color_stop(rgb(crate::theme::BASE_BACKGROUND), 1.0),
     )));
 
     root.child(
@@ -205,7 +204,7 @@ pub(crate) fn render(
                     .child(
                         div()
                             .flex_none()
-                            .font_family("Instrument Serif")
+                            .font_family(crate::theme::SERIF_FONT)
                             .text_size(rems(title_rem))
                             .line_height(rems(title_rem * 1.04))
                             .text_color(rgb(0xf6f4f0))
@@ -412,7 +411,7 @@ fn action_pill(label: &str, primary: bool, focused: bool, shadow_hsla: Hsla) -> 
 
     if focused {
         base.bg(rgb(0xf4f2ee))
-            .text_color(rgb(0x0a0d13))
+            .text_color(rgb(crate::theme::BASE_BACKGROUND))
             .border_color(rgb(0xffffff))
             .shadow(vec![
                 BoxShadow::new(px(0.0), px(5.0), shadow_hsla).blur_radius(px(10.0)),
@@ -450,7 +449,7 @@ fn action_icon_circle(
 
     if focused {
         base.bg(rgb(0xf4f2ee))
-            .text_color(rgb(0x0a0d13))
+            .text_color(rgb(crate::theme::BASE_BACKGROUND))
             .border_color(rgb(0xffffff))
             .shadow(vec![
                 BoxShadow::new(px(0.0), px(5.0), shadow_hsla).blur_radius(px(10.0)),

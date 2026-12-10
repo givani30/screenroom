@@ -146,9 +146,7 @@ fn bake_app_banner(bytes: &[u8]) -> (Option<Arc<RenderImage>>, Option<Arc<Render
         return (None, None);
     };
     let mut focused = decoded.into_rgba8();
-    for pixel in focused.pixels_mut() {
-        pixel.0.swap(0, 2);
-    }
+    crate::artwork::swap_bgra(&mut focused);
     let (width, height) = focused.dimensions();
     let mut unfocused = focused.clone();
     crate::tile_bake::bake_app_banner_bgra(focused.as_mut(), width, height, 0.0);
@@ -159,12 +157,8 @@ fn bake_app_banner(bytes: &[u8]) -> (Option<Arc<RenderImage>>, Option<Arc<Render
         crate::layout::APP_BANNER_UNFOCUSED_VEIL_ALPHA,
     );
     (
-        Some(Arc::new(RenderImage::new(smallvec::smallvec![
-            image::Frame::new(focused)
-        ]))),
-        Some(Arc::new(RenderImage::new(smallvec::smallvec![
-            image::Frame::new(unfocused)
-        ]))),
+        Some(crate::artwork::render_image(focused)),
+        Some(crate::artwork::render_image(unfocused)),
     )
 }
 
@@ -396,7 +390,6 @@ pub struct HomeStatus {
     pub home: Option<String>,
     pub overlay: bool,
     pub accessibility: bool,
-    pub projectivy: bool,
 }
 
 pub fn home_status() -> Option<HomeStatus> {
@@ -435,12 +428,21 @@ pub fn save_catalog_matches(payload: &str) {
     send_string(jni_str!("saveCatalogMatches"), payload);
 }
 
-pub fn artwork_cache_dir() -> Option<std::path::PathBuf> {
+/// Cache directories are stable for the lifetime of the process, so the JNI
+/// round-trip only runs once instead of on every image/row fetch.
+static ARTWORK_CACHE_DIR: LazyLock<Option<std::path::PathBuf>> = LazyLock::new(|| {
     read_string(jni_str!("artworkCacheDir"))
         .ok()
         .map(Into::into)
+});
+
+static TMDB_CACHE_DIR: LazyLock<Option<std::path::PathBuf>> =
+    LazyLock::new(|| read_string(jni_str!("tmdbCacheDir")).ok().map(Into::into));
+
+pub fn artwork_cache_dir() -> Option<std::path::PathBuf> {
+    ARTWORK_CACHE_DIR.clone()
 }
 
 pub fn tmdb_cache_dir() -> Option<std::path::PathBuf> {
-    read_string(jni_str!("tmdbCacheDir")).ok().map(Into::into)
+    TMDB_CACHE_DIR.clone()
 }

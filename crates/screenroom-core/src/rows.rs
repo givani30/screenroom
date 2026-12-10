@@ -456,6 +456,21 @@ const TV_GENRES: &[TmdbOption] = &[
     },
 ];
 
+/// Maps a standard TMDB genre ID to its display label without extra API calls.
+/// Shared with `screenroom-media` so the genre tables only live here.
+pub fn tmdb_genre_label(id: u32) -> Option<&'static str> {
+    const TV_MOVIE: TmdbOption = TmdbOption {
+        id: 10770,
+        label: "TV Movie",
+    };
+    MOVIE_GENRES
+        .iter()
+        .chain(TV_GENRES.iter())
+        .chain(std::iter::once(&TV_MOVIE))
+        .find(|option| option.id == id)
+        .map(|option| option.label)
+}
+
 const MIXED_GENRES: &[TmdbOption] = &[
     TmdbOption {
         id: 16,

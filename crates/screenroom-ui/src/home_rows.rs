@@ -822,14 +822,18 @@ impl Home {
                 }
                 true
             }
-            SettingsModal::RenameRow { focus, .. } => {
+            SettingsModal::RenameRow { focus, .. } | SettingsModal::TmdbTitle { focus, .. } => {
+                // Both rename-style modals share identical navigation; only
+                // the commit action differs.
+                let is_row_rename =
+                    matches!(self.settings.modal, Some(SettingsModal::RenameRow { .. }));
                 match key {
                     "up" => {
                         if focus != RenameModalFocus::Input {
-                            if let Some(SettingsModal::RenameRow { focus, .. }) =
-                                self.settings.modal.as_mut()
+                            if let Some(modal) =
+                                rename_modal_focus_mut(self.settings.modal.as_mut())
                             {
-                                *focus = RenameModalFocus::Input;
+                                *modal = RenameModalFocus::Input;
                             }
                             self.row_name_input
                                 .read(cx)
@@ -839,28 +843,28 @@ impl Home {
                     }
                     "down" => {
                         if focus == RenameModalFocus::Input {
-                            if let Some(SettingsModal::RenameRow { focus, .. }) =
-                                self.settings.modal.as_mut()
+                            if let Some(modal) =
+                                rename_modal_focus_mut(self.settings.modal.as_mut())
                             {
-                                *focus = RenameModalFocus::Save;
+                                *modal = RenameModalFocus::Save;
                             }
                             self.keyboard_focus.focus(window, cx);
                         }
                     }
                     "left" => {
                         if focus == RenameModalFocus::Cancel
-                            && let Some(SettingsModal::RenameRow { focus, .. }) =
-                                self.settings.modal.as_mut()
+                            && let Some(modal) =
+                                rename_modal_focus_mut(self.settings.modal.as_mut())
                         {
-                            *focus = RenameModalFocus::Save;
+                            *modal = RenameModalFocus::Save;
                         }
                     }
                     "right" => {
                         if focus == RenameModalFocus::Save
-                            && let Some(SettingsModal::RenameRow { focus, .. }) =
-                                self.settings.modal.as_mut()
+                            && let Some(modal) =
+                                rename_modal_focus_mut(self.settings.modal.as_mut())
                         {
-                            *focus = RenameModalFocus::Cancel;
+                            *modal = RenameModalFocus::Cancel;
                         }
                     }
                     "escape" => {
@@ -869,65 +873,11 @@ impl Home {
                     }
                     "enter" => match focus {
                         RenameModalFocus::Input | RenameModalFocus::Save => {
-                            self.commit_row_rename_modal(window, cx);
-                        }
-                        RenameModalFocus::Cancel => {
-                            self.settings.close_modal();
-                            self.keyboard_focus.focus(window, cx);
-                        }
-                    },
-                    _ => return false,
-                }
-                true
-            }
-            SettingsModal::TmdbTitle { focus, .. } => {
-                match key {
-                    "up" => {
-                        if focus != RenameModalFocus::Input {
-                            if let Some(SettingsModal::TmdbTitle { focus, .. }) =
-                                self.settings.modal.as_mut()
-                            {
-                                *focus = RenameModalFocus::Input;
+                            if is_row_rename {
+                                self.commit_row_rename_modal(window, cx);
+                            } else {
+                                self.commit_tmdb_title_modal(window, cx);
                             }
-                            self.row_name_input
-                                .read(cx)
-                                .focus_handle(cx)
-                                .focus(window, cx);
-                        }
-                    }
-                    "down" => {
-                        if focus == RenameModalFocus::Input {
-                            if let Some(SettingsModal::TmdbTitle { focus, .. }) =
-                                self.settings.modal.as_mut()
-                            {
-                                *focus = RenameModalFocus::Save;
-                            }
-                            self.keyboard_focus.focus(window, cx);
-                        }
-                    }
-                    "left" => {
-                        if focus == RenameModalFocus::Cancel
-                            && let Some(SettingsModal::TmdbTitle { focus, .. }) =
-                                self.settings.modal.as_mut()
-                        {
-                            *focus = RenameModalFocus::Save;
-                        }
-                    }
-                    "right" => {
-                        if focus == RenameModalFocus::Save
-                            && let Some(SettingsModal::TmdbTitle { focus, .. }) =
-                                self.settings.modal.as_mut()
-                        {
-                            *focus = RenameModalFocus::Cancel;
-                        }
-                    }
-                    "escape" => {
-                        self.settings.close_modal();
-                        self.keyboard_focus.focus(window, cx);
-                    }
-                    "enter" => match focus {
-                        RenameModalFocus::Input | RenameModalFocus::Save => {
-                            self.commit_tmdb_title_modal(window, cx);
                         }
                         RenameModalFocus::Cancel => {
                             self.settings.close_modal();
@@ -1223,7 +1173,7 @@ impl Home {
                             .bg(rgb(accent))
                             .text_size(rems(0.8125))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0x0a0d13))
+                            .text_color(rgb(crate::theme::BASE_BACKGROUND))
                             .child("↑ ↓ Moving")
                             .into_any_element()
                     } else {
@@ -1880,7 +1830,7 @@ impl Home {
                             div()
                                 .text_size(rems(1.5))
                                 .line_height(rems(1.6))
-                                .font_family("Instrument Serif")
+                                .font_family(crate::theme::SERIF_FONT)
                                 .text_color(rgb(0xf6f4f0))
                                 .child(title_display.clone()),
                         )
@@ -2488,6 +2438,15 @@ impl Home {
     }
 }
 
+fn rename_modal_focus_mut(modal: Option<&mut SettingsModal>) -> Option<&mut RenameModalFocus> {
+    match modal {
+        Some(SettingsModal::RenameRow { focus, .. } | SettingsModal::TmdbTitle { focus, .. }) => {
+            Some(focus)
+        }
+        _ => None,
+    }
+}
+
 fn row_subtitle(row: &RowDefinition) -> String {
     match &row.source {
         RowSource::System(SystemRow::Watchlist) => "Built-in · Watchlist".into(),
@@ -2671,20 +2630,29 @@ fn cycle_slice<T: PartialEq + Clone>(options: &[T], current: &T, forward: bool) 
     options[next].clone()
 }
 
-struct PreviewSample {
-    title: &'static str,
-    media_type: TmdbMediaType,
-    year: u16,
-    rating: f32,
-    votes: u32,
-    genre_ids: &'static [u32],
-    color_a: u32,
-    color_b: u32,
+/// Canonical sample titles shared with the Linux demo fixtures (`demo.rs`):
+/// one table describing the seven sample movies/shows used across the UI.
+pub(crate) struct PreviewSample {
+    // Only the Linux demo fixtures consume the TMDB id and overview text.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub(crate) tmdb_id: u64,
+    pub(crate) title: &'static str,
+    pub(crate) media_type: TmdbMediaType,
+    pub(crate) year: u16,
+    pub(crate) rating: f32,
+    pub(crate) votes: u32,
+    pub(crate) genre_ids: &'static [u32],
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub(crate) overview: &'static str,
+    pub(crate) color_a: u32,
+    pub(crate) color_b: u32,
 }
 
-const PREVIEW_SAMPLES: &[PreviewSample] = &[
+pub(crate) const PREVIEW_SAMPLES: &[PreviewSample] = &[
     PreviewSample {
+        tmdb_id: 693134,
         title: "Dune: Part Two",
+        overview: "Paul Atreides unites with Chani and the Fremen while seeking revenge against the conspirators who destroyed his family.",
         media_type: TmdbMediaType::Movie,
         year: 2024,
         rating: 8.2,
@@ -2694,7 +2662,9 @@ const PREVIEW_SAMPLES: &[PreviewSample] = &[
         color_b: 0xc97d2a,
     },
     PreviewSample {
+        tmdb_id: 335984,
         title: "Blade Runner 2049",
+        overview: "A young blade runner's discovery of a long-buried secret leads him to track down former blade runner Rick Deckard.",
         media_type: TmdbMediaType::Movie,
         year: 2017,
         rating: 7.9,
@@ -2704,7 +2674,9 @@ const PREVIEW_SAMPLES: &[PreviewSample] = &[
         color_b: 0x2898b2,
     },
     PreviewSample {
+        tmdb_id: 872585,
         title: "Oppenheimer",
+        overview: "The story of J. Robert Oppenheimer's role in the development of the atomic bomb during World War II.",
         media_type: TmdbMediaType::Movie,
         year: 2023,
         rating: 8.1,
@@ -2714,7 +2686,9 @@ const PREVIEW_SAMPLES: &[PreviewSample] = &[
         color_b: 0xd66224,
     },
     PreviewSample {
+        tmdb_id: 157336,
         title: "Interstellar",
+        overview: "A team of explorers travels through a wormhole in space in an attempt to ensure humanity's survival.",
         media_type: TmdbMediaType::Movie,
         year: 2014,
         rating: 8.4,
@@ -2724,7 +2698,9 @@ const PREVIEW_SAMPLES: &[PreviewSample] = &[
         color_b: 0x4476ba,
     },
     PreviewSample {
+        tmdb_id: 126308,
         title: "Shōgun",
+        overview: "In Japan in the year 1600, Lord Yoshii Toranaga fights for his life as his enemies on the Council of Regents unite against him.",
         media_type: TmdbMediaType::Tv,
         year: 2024,
         rating: 8.5,
@@ -2734,7 +2710,9 @@ const PREVIEW_SAMPLES: &[PreviewSample] = &[
         color_b: 0xb03834,
     },
     PreviewSample {
+        tmdb_id: 94997,
         title: "Pluto",
+        overview: "When the world's seven most advanced robots and their human allies are murdered one by one, Inspector Gesicht discovers he is also in danger.",
         media_type: TmdbMediaType::Tv,
         year: 2023,
         rating: 8.1,
@@ -2744,7 +2722,9 @@ const PREVIEW_SAMPLES: &[PreviewSample] = &[
         color_b: 0x34a286,
     },
     PreviewSample {
+        tmdb_id: 95396,
         title: "Dark Matter",
+        overview: "A physicist is abducted into an alternate version of his life and must navigate a labyrinth of realities to return home.",
         media_type: TmdbMediaType::Tv,
         year: 2024,
         rating: 7.8,

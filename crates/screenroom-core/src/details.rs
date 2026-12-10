@@ -182,18 +182,12 @@ pub fn is_valid_youtube_key(key: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-/// Preferred trailer playback apps in priority order.
-pub const TRAILER_APPS: &[(&str, &str)] = &[
-    ("SmartTube", "org.smarttube.stable"),
-    ("SmartTube", "org.smarttube.beta"),
-    ("YouTube", "com.google.android.youtube.tv"),
-];
-
-/// Returns the highest-priority installed trailer playback app `(label, package)`.
+/// Returns the highest-priority installed trailer playback app `(label, package)`
+/// from the shared provider registry's YouTube-like apps.
 pub fn preferred_trailer_app(installed_apps: &[TvApp]) -> Option<(&'static str, &'static str)> {
-    TRAILER_APPS
+    crate::providers::YOUTUBE
         .iter()
-        .copied()
+        .map(|app| (app.label, app.package))
         .find(|(_, package)| installed_apps.iter().any(|app| app.id == *package))
 }
 

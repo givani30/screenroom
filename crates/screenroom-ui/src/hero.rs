@@ -40,8 +40,10 @@ pub(crate) fn omitted_layer() -> OmitLayer {
             let mut value = [0u8; 92]; // Android PROP_VALUE_MAX, including NUL.
             let len = unsafe {
                 __system_property_get(c"debug.screenroom.omit".as_ptr(), value.as_mut_ptr().cast())
-            };
-            match &value[..len as usize] {
+            }
+            .max(0) as usize;
+            // A negative return would otherwise index out of bounds.
+            match &value[..len.min(value.len())] {
                 b"backdrop" => OmitLayer::Backdrop,
                 b"tint" => OmitLayer::Tint,
                 b"foreground" => OmitLayer::Foreground,
@@ -273,7 +275,7 @@ impl Render for HeroBackdrop {
             backdrop.child(div().absolute().inset_0().bg(linear_gradient(
                 180.0,
                 linear_color_stop(rgba(tint), 0.0),
-                linear_color_stop(rgb(0x0a0d13), 1.0),
+                linear_color_stop(rgb(crate::theme::BASE_BACKGROUND), 1.0),
             )))
         })
     }

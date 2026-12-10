@@ -507,11 +507,7 @@ impl Home {
             if !self.catalog.pruned_cache {
                 self.catalog.pruned_cache = true;
                 runtime.spawn(async move {
-                    if let Some(dir) = tokio::task::spawn_blocking(android::tmdb_cache_dir)
-                        .await
-                        .ok()
-                        .flatten()
-                    {
+                    if let Some(dir) = android::tmdb_cache_dir() {
                         let _ = tokio::task::spawn_blocking(move || {
                             let _ = RowCache::prune_orphans(&dir, &HashSet::new());
                         })
@@ -580,10 +576,7 @@ impl Home {
                 .ok()
                 .flatten()
                 .ok_or("Could not read TMDB settings")?;
-                let cache_dir = tokio::task::spawn_blocking(android::tmdb_cache_dir)
-                    .await
-                    .ok()
-                    .flatten();
+                let cache_dir = android::tmdb_cache_dir();
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_err(|_| "Could not read the system clock")?

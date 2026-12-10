@@ -20,9 +20,6 @@ use crate::{Error, client, decode, endpoint};
 
 const MATCH_TTL: u64 = 30 * 24 * 60 * 60;
 const MISS_TTL: u64 = 6 * 60 * 60;
-const AVAILABLE_TTL: u64 = 6 * 60 * 60;
-const UNAVAILABLE_TTL: u64 = 30 * 60;
-const MOVIE_SHELF_TTL: u64 = 48 * 60 * 60;
 pub const ROW_CACHE_TTL: u64 = 6 * 60 * 60;
 pub const ROW_STALE_TTL: u64 = 7 * 24 * 60 * 60;
 
@@ -274,86 +271,6 @@ impl Tmdb {
             cache.records.remove(&key);
         }
         Ok(entry)
-    }
-
-    pub async fn trending(
-        &self,
-        kind: Kind,
-        cache: &mut TrendingCache,
-        now: u64,
-        force: bool,
-    ) -> Result<Vec<Entry>, Error> {
-        let titles: Titles = self.get(&["trending", kind.path(), "week"], &[]).await?;
-        let mut ids = HashSet::new();
-        let mut entries = titles
-            .results
-            .into_iter()
-            .filter_map(|title| title.entry(kind))
-            .filter(|entry| ids.insert(entry.id))
-            .take(20)
-            .collect::<Vec<_>>();
-        if kind == Kind::Tv {
-            self.hydrate_card_backdrops(&mut entries).await;
-            return Ok(entries);
-        }
-        let outcomes = &cache.outcomes;
-        let ids: Vec<_> = entries.iter().map(|entry| entry.id).collect();
-        let results = stream::iter(ids.into_iter().map(|id| async move {
-            let cached = outcomes.get(&id).copied();
-            if !force && cached.is_some_and(|result| result.fresh(now, result.refresh_ttl())) {
-                return (id, cached);
-            }
-            let queried = self
-                .get::<Offers>(&["movie", &id.to_string(), "watch", "providers"], &[])
-                .await;
-            let availability = queried
-                .ok()
-                .map(|offers| Availability {
-                    available: offers.has_digital_offer(),
-                    checked_at: now,
-                })
-                .or(cached);
-            (id, availability)
-        }))
-        .buffer_unordered(5)
-        .collect::<Vec<_>>()
-        .await;
-        cache.outcomes.extend(
-            results
-                .into_iter()
-                .filter_map(|(id, result)| result.map(|result| (id, result))),
-        );
-        cache.language.clone_from(&self.language);
-        let mut available_entries = entries
-            .into_iter()
-            .filter(|entry| {
-                cache
-                    .outcomes
-                    .get(&entry.id)
-                    .is_some_and(|outcome| outcome.available && outcome.fresh(now, MOVIE_SHELF_TTL))
-            })
-            .collect::<Vec<_>>();
-        self.hydrate_card_backdrops(&mut available_entries).await;
-        cache.movies = available_entries
-            .into_iter()
-            .filter_map(|entry| {
-                let outcome = cache.outcomes.get(&entry.id)?;
-                Some(CachedMovie {
-                    entry,
-                    checked_at: outcome.checked_at,
-                })
-            })
-            .collect();
-        let mut outcomes: Vec<_> = cache
-            .outcomes
-            .iter()
-            .map(|(id, value)| (*id, value.checked_at))
-            .collect();
-        outcomes.sort_by_key(|(_, checked)| std::cmp::Reverse(*checked));
-        for (id, _) in outcomes.into_iter().skip(100) {
-            cache.outcomes.remove(&id);
-        }
-        Ok(cache.cached_movies(&self.language, now))
     }
 
     pub async fn details(&self, entry: &Entry) -> Result<Details, Error> {
@@ -765,56 +682,6 @@ struct MatchRecord {
     entry: Option<Entry>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
-pub struct TrendingCache {
-    language: String,
-    outcomes: BTreeMap<u64, Availability>,
-    movies: Vec<CachedMovie>,
-}
-
-impl TrendingCache {
-    pub fn cached_movies(&self, language: &str, now: u64) -> Vec<Entry> {
-        if self.language != language {
-            return Vec::new();
-        }
-        self.movies
-            .iter()
-            .filter(|movie| {
-                now.checked_sub(movie.checked_at)
-                    .is_some_and(|age| age < MOVIE_SHELF_TTL)
-            })
-            .map(|movie| movie.entry.clone())
-            .collect()
-    }
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-struct Availability {
-    available: bool,
-    checked_at: u64,
-}
-
-impl Availability {
-    fn fresh(self, now: u64, lifetime: u64) -> bool {
-        now.checked_sub(self.checked_at)
-            .is_some_and(|age| age < lifetime)
-    }
-
-    fn refresh_ttl(self) -> u64 {
-        if self.available {
-            AVAILABLE_TTL
-        } else {
-            UNAVAILABLE_TTL
-        }
-    }
-}
-
-#[derive(Deserialize, Serialize)]
-struct CachedMovie {
-    entry: Entry,
-    checked_at: u64,
-}
-
 #[derive(Deserialize)]
 struct Offers {
     results: BTreeMap<String, Market>,
@@ -935,38 +802,10 @@ impl Title {
     }
 }
 
-/// Maps standard TMDB movie & TV genre IDs to display labels without extra API calls.
+/// Maps standard TMDB movie & TV genre IDs to display labels without extra API
+/// calls; the tables live in `screenroom-core::rows`.
 pub fn tmdb_genre_name(id: u32) -> Option<&'static str> {
-    Some(match id {
-        12 => "Adventure",
-        14 => "Fantasy",
-        16 => "Animation",
-        18 => "Drama",
-        27 => "Horror",
-        28 => "Action",
-        35 => "Comedy",
-        36 => "History",
-        37 => "Western",
-        53 => "Thriller",
-        80 => "Crime",
-        99 => "Documentary",
-        878 => "Sci-Fi",
-        9648 => "Mystery",
-        10402 => "Music",
-        10749 => "Romance",
-        10751 => "Family",
-        10752 => "War",
-        10759 => "Action & Adventure",
-        10762 => "Kids",
-        10763 => "News",
-        10764 => "Reality",
-        10765 => "Sci-Fi & Fantasy",
-        10766 => "Soap",
-        10767 => "Talk",
-        10768 => "War & Politics",
-        10770 => "TV Movie",
-        _ => return None,
-    })
+    screenroom_core::rows::tmdb_genre_label(id)
 }
 
 fn matching_titles(
@@ -1472,51 +1311,6 @@ mod tests {
             cached(tmdb.match_entry(&query, &mut cache, now, false)).unwrap(),
             None
         );
-    }
-
-    #[test]
-    fn trending_shelf_expires_after_two_days_and_matches_the_language() {
-        let entry = sample_entry(11, 2025);
-        let cache = TrendingCache {
-            language: "en-US".into(),
-            movies: vec![CachedMovie {
-                entry: entry.clone(),
-                checked_at: 1_000,
-            }],
-            ..TrendingCache::default()
-        };
-        assert_eq!(
-            cache.cached_movies("en-US", 1_000 + MOVIE_SHELF_TTL - 1),
-            [entry]
-        );
-        assert!(
-            cache
-                .cached_movies("en-US", 1_000 + MOVIE_SHELF_TTL)
-                .is_empty()
-        );
-        assert!(cache.cached_movies("nl-NL", 1_100).is_empty());
-        assert_eq!(MOVIE_SHELF_TTL, 48 * 60 * 60);
-    }
-
-    #[test]
-    fn availability_refresh_uses_the_reference_lifetimes() {
-        let available = Availability {
-            available: true,
-            checked_at: 1_000,
-        };
-        let unavailable = Availability {
-            available: false,
-            checked_at: 1_000,
-        };
-        assert_eq!(available.refresh_ttl(), AVAILABLE_TTL);
-        assert_eq!(unavailable.refresh_ttl(), UNAVAILABLE_TTL);
-        assert_eq!(AVAILABLE_TTL, 6 * 60 * 60);
-        assert_eq!(UNAVAILABLE_TTL, 30 * 60);
-        let lifetime = available.refresh_ttl();
-        assert!(available.fresh(1_000 + lifetime - 1, lifetime));
-        assert!(!available.fresh(1_000 + lifetime, lifetime));
-        // A future timestamp is not treated as fresh.
-        assert!(!unavailable.fresh(999, unavailable.refresh_ttl()));
     }
 
     #[test]

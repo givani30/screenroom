@@ -67,11 +67,10 @@ fn drawer_tile(
     label: &str,
     focused: bool,
     artwork: Option<&AppArtwork>,
-    editing: bool,
     pinned: bool,
     accent_rgb: [f32; 3],
 ) -> impl IntoElement {
-    let banner = artwork.filter(|image| image.banner && !editing);
+    let banner = artwork.filter(|image| image.banner);
     let icon = artwork.filter(|image| !image.banner);
     let accent = AmbientPalette::to_rgb_u32(accent_rgb);
     let shadow: Hsla = rgba(0x00000072).into();
@@ -83,8 +82,8 @@ fn drawer_tile(
         .items_center()
         .gap_3()
         .px(rems(0.95))
-        .when(editing, |tile| tile.h(rems(3.0)))
-        .when(!editing, |tile| tile.w_full().aspect_ratio(16.0 / 9.0))
+        .w_full()
+        .aspect_ratio(16.0 / 9.0)
         .rounded(rems(0.625))
         .border_1()
         .border_color(rgba(if focused { 0xeef3fbdd } else { 0xffffff12 }))
@@ -125,35 +124,7 @@ fn drawer_tile(
         .when(banner.is_none(), |tile| {
             tile.child(div().flex_1().min_w_0().truncate().child(label.to_owned()))
         })
-        .when(editing, |tile| {
-            tile.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(rems(0.35))
-                    .px(rems(0.6))
-                    .py(rems(0.2))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(rgba(if pinned { 0xffffff28 } else { 0xffffff14 }))
-                    .bg(if pinned {
-                        rgba(0xffffff1a)
-                    } else {
-                        rgba(0x0b0f16aa)
-                    })
-                    .when(pinned, |pill| {
-                        pill.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(accent)))
-                    })
-                    .child(
-                        div()
-                            .text_size(rems(0.75))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(if pinned { 0xf4f2ee } else { 0x9aa5b6 }))
-                            .child(if pinned { "Pinned" } else { "Available" }),
-                    ),
-            )
-        })
-        .when(!editing && pinned && focused, |tile| {
+        .when(pinned && focused, |tile| {
             tile.child(
                 div()
                     .absolute()
@@ -461,7 +432,6 @@ impl Home {
                                         &app.label,
                                         focused,
                                         artwork,
-                                        false,
                                         pinned,
                                         live_accent,
                                     ))

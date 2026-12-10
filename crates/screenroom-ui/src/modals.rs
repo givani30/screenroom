@@ -623,6 +623,14 @@ impl Home {
                     Focus::Shelf { item: Some(id), .. } => {
                         if let Some(listing) = self.listings.get(id) {
                             (listing.publisher.to_uppercase(), listing.title.clone())
+                        } else if let Some(item) = self.watchlist_item_by_id(id) {
+                            let eyebrow = match item {
+                                WatchlistItem::Channel { publisher, .. } => {
+                                    publisher.to_uppercase()
+                                }
+                                WatchlistItem::Tmdb { .. } => "WATCHLIST".to_owned(),
+                            };
+                            (eyebrow, item.title().to_owned())
                         } else {
                             let t = self
                                 .catalog
@@ -765,7 +773,7 @@ impl Home {
                                         .py(rems(0.55))
                                         .rounded_full()
                                         .bg(rgb(0xf4f2ee))
-                                        .text_color(rgb(0x0a0d13))
+                                        .text_color(rgb(crate::theme::BASE_BACKGROUND))
                                         .text_size(rems(0.875))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .child("Save order"),

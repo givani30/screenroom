@@ -557,18 +557,7 @@ pub fn install(home: &mut Home) {
 
     let movies_data = [
         (
-            Entry {
-                kind: Kind::Movie,
-                id: 693134,
-                title: "Dune: Part Two".into(),
-                overview: Some("Paul Atreides unites with Chani and the Fremen while seeking revenge against the conspirators who destroyed his family.".into()),
-                backdrop_path: None,
-                card_backdrop_path: None,
-                poster_path: None,
-                rating: Some(8.2),
-                year: Some(2024),
-                genres: vec!["Sci-Fi".into(), "Adventure".into(), "Drama".into()],
-            },
+            demo_entry(693134),
             Details {
                 runtime_minutes: Some(166),
                 last_episode_runtime: false,
@@ -582,18 +571,7 @@ pub fn install(home: &mut Home) {
             cinema_art([120, 62, 18], [208, 128, 42], [44, 24, 14]),
         ),
         (
-            Entry {
-                kind: Kind::Movie,
-                id: 335984,
-                title: "Blade Runner 2049".into(),
-                overview: Some("A young blade runner's discovery of a long-buried secret leads him to track down former blade runner Rick Deckard.".into()),
-                backdrop_path: None,
-                card_backdrop_path: None,
-                poster_path: None,
-                rating: Some(7.9),
-                year: Some(2017),
-                genres: vec!["Sci-Fi".into(), "Mystery".into(), "Drama".into()],
-            },
+            demo_entry(335984),
             Details {
                 runtime_minutes: Some(164),
                 last_episode_runtime: false,
@@ -607,18 +585,7 @@ pub fn install(home: &mut Home) {
             cinema_art([18, 76, 102], [40, 152, 178], [16, 26, 44]),
         ),
         (
-            Entry {
-                kind: Kind::Movie,
-                id: 872585,
-                title: "Oppenheimer".into(),
-                overview: Some("The story of J. Robert Oppenheimer's role in the development of the atomic bomb during World War II.".into()),
-                backdrop_path: None,
-                card_backdrop_path: None,
-                poster_path: None,
-                rating: Some(8.1),
-                year: Some(2023),
-                genres: vec!["Drama".into(), "History".into()],
-            },
+            demo_entry(872585),
             Details {
                 runtime_minutes: Some(181),
                 last_episode_runtime: false,
@@ -632,18 +599,7 @@ pub fn install(home: &mut Home) {
             cinema_art([136, 38, 22], [214, 98, 36], [34, 16, 18]),
         ),
         (
-            Entry {
-                kind: Kind::Movie,
-                id: 157336,
-                title: "Interstellar".into(),
-                overview: Some("A team of explorers travels through a wormhole in space in an attempt to ensure humanity's survival.".into()),
-                backdrop_path: None,
-                card_backdrop_path: None,
-                poster_path: None,
-                rating: Some(8.4),
-                year: Some(2014),
-                genres: vec!["Adventure".into(), "Drama".into(), "Sci-Fi".into()],
-            },
+            demo_entry(157336),
             Details {
                 runtime_minutes: Some(169),
                 last_episode_runtime: false,
@@ -660,18 +616,7 @@ pub fn install(home: &mut Home) {
 
     let shows_data = [
         (
-            Entry {
-                kind: Kind::Tv,
-                id: 126308,
-                title: "Shōgun".into(),
-                overview: Some("In Japan in the year 1600, Lord Yoshii Toranaga fights for his life as his enemies on the Council of Regents unite against him.".into()),
-                backdrop_path: None,
-                card_backdrop_path: None,
-                poster_path: None,
-                rating: Some(8.5),
-                year: Some(2024),
-                genres: vec!["Drama".into(), "War & Politics".into()],
-            },
+            demo_entry(126308),
             Details {
                 runtime_minutes: Some(60),
                 last_episode_runtime: false,
@@ -685,24 +630,17 @@ pub fn install(home: &mut Home) {
             cinema_art([112, 24, 34], [176, 56, 52], [26, 18, 24]),
         ),
         (
-            Entry {
-                kind: Kind::Tv,
-                id: 94997,
-                title: "Pluto".into(),
-                overview: Some("When the world's seven most advanced robots and their human allies are murdered one by one, Inspector Gesicht discovers he is also in danger.".into()),
-                backdrop_path: None,
-                card_backdrop_path: None,
-                poster_path: None,
-                rating: Some(8.1),
-                year: Some(2023),
-                genres: vec!["Animation".into(), "Sci-Fi & Fantasy".into(), "Mystery".into()],
-            },
+            demo_entry(94997),
             Details {
                 runtime_minutes: Some(58),
                 last_episode_runtime: false,
                 seasons: Some(1),
                 tagline: None,
-                genres: vec!["Animation".into(), "Sci-Fi & Fantasy".into(), "Mystery".into()],
+                genres: vec![
+                    "Animation".into(),
+                    "Sci-Fi & Fantasy".into(),
+                    "Mystery".into(),
+                ],
                 imdb_id: Some("tt26737616".into()),
                 watch_providers: vec!["Netflix".into()],
                 trailer_key: Some("6W1d_5N2p8w".into()),
@@ -710,18 +648,7 @@ pub fn install(home: &mut Home) {
             cinema_art([22, 84, 72], [52, 162, 134], [14, 30, 34]),
         ),
         (
-            Entry {
-                kind: Kind::Tv,
-                id: 95396,
-                title: "Dark Matter".into(),
-                overview: Some("A physicist is abducted into an alternate version of his life and must navigate a labyrinth of realities to return home.".into()),
-                backdrop_path: None,
-                card_backdrop_path: None,
-                poster_path: None,
-                rating: Some(7.8),
-                year: Some(2024),
-                genres: vec!["Sci-Fi & Fantasy".into(), "Drama".into()],
-            },
+            demo_entry(95396),
             Details {
                 runtime_minutes: Some(52),
                 last_episode_runtime: false,
@@ -862,93 +789,41 @@ pub fn install(home: &mut Home) {
     sync_demo_tmdb_rows(home);
 }
 
+/// Builds a demo catalog `Entry` from the shared sample-title table in
+/// `home_rows::PREVIEW_SAMPLES`, so the seven sample movies/shows are only
+/// described once.
+fn demo_entry(tmdb_id: u64) -> Entry {
+    let sample = crate::home_rows::PREVIEW_SAMPLES
+        .iter()
+        .find(|sample| sample.tmdb_id == tmdb_id)
+        .unwrap_or_else(|| panic!("unknown demo sample title {tmdb_id}"));
+    Entry {
+        kind: match sample.media_type {
+            TmdbMediaType::Movie => Kind::Movie,
+            _ => Kind::Tv,
+        },
+        id: sample.tmdb_id,
+        title: sample.title.into(),
+        overview: Some(sample.overview.into()),
+        backdrop_path: None,
+        card_backdrop_path: None,
+        poster_path: None,
+        rating: Some(f64::from(sample.rating)),
+        year: Some(sample.year),
+        genres: sample
+            .genre_ids
+            .iter()
+            .filter_map(|id| screenroom_core::rows::tmdb_genre_label(*id))
+            .map(str::to_owned)
+            .collect(),
+    }
+}
+
 fn demo_catalog_pool() -> Vec<Entry> {
-    vec![
-        Entry {
-            kind: Kind::Movie,
-            id: 693134,
-            title: "Dune: Part Two".into(),
-            overview: Some("Paul Atreides unites with Chani and the Fremen while seeking revenge against the conspirators who destroyed his family.".into()),
-            backdrop_path: None,
-            card_backdrop_path: None,
-            poster_path: None,
-            rating: Some(8.2),
-            year: Some(2024),
-            genres: vec!["Sci-Fi".into(), "Adventure".into(), "Drama".into()],
-        },
-        Entry {
-            kind: Kind::Movie,
-            id: 335984,
-            title: "Blade Runner 2049".into(),
-            overview: Some("A young blade runner's discovery of a long-buried secret leads him to track down former blade runner Rick Deckard.".into()),
-            backdrop_path: None,
-            card_backdrop_path: None,
-            poster_path: None,
-            rating: Some(7.9),
-            year: Some(2017),
-            genres: vec!["Sci-Fi".into(), "Mystery".into(), "Drama".into()],
-        },
-        Entry {
-            kind: Kind::Movie,
-            id: 872585,
-            title: "Oppenheimer".into(),
-            overview: Some("The story of J. Robert Oppenheimer's role in the development of the atomic bomb during World War II.".into()),
-            backdrop_path: None,
-            card_backdrop_path: None,
-            poster_path: None,
-            rating: Some(8.1),
-            year: Some(2023),
-            genres: vec!["Drama".into(), "History".into()],
-        },
-        Entry {
-            kind: Kind::Movie,
-            id: 157336,
-            title: "Interstellar".into(),
-            overview: Some("A team of explorers travels through a wormhole in space in an attempt to ensure humanity's survival.".into()),
-            backdrop_path: None,
-            card_backdrop_path: None,
-            poster_path: None,
-            rating: Some(8.4),
-            year: Some(2014),
-            genres: vec!["Adventure".into(), "Drama".into(), "Sci-Fi".into()],
-        },
-        Entry {
-            kind: Kind::Tv,
-            id: 126308,
-            title: "Shōgun".into(),
-            overview: Some("In Japan in the year 1600, Lord Yoshii Toranaga fights for his life as his enemies on the Council of Regents unite against him.".into()),
-            backdrop_path: None,
-            card_backdrop_path: None,
-            poster_path: None,
-            rating: Some(8.5),
-            year: Some(2024),
-            genres: vec!["Drama".into(), "War & Politics".into()],
-        },
-        Entry {
-            kind: Kind::Tv,
-            id: 94997,
-            title: "Pluto".into(),
-            overview: Some("When the world's seven most advanced robots and their human allies are murdered one by one, Inspector Gesicht discovers he is also in danger.".into()),
-            backdrop_path: None,
-            card_backdrop_path: None,
-            poster_path: None,
-            rating: Some(8.1),
-            year: Some(2023),
-            genres: vec!["Animation".into(), "Sci-Fi & Fantasy".into(), "Mystery".into()],
-        },
-        Entry {
-            kind: Kind::Tv,
-            id: 95396,
-            title: "Dark Matter".into(),
-            overview: Some("A physicist is abducted into an alternate version of his life and must navigate a labyrinth of realities to return home.".into()),
-            backdrop_path: None,
-            card_backdrop_path: None,
-            poster_path: None,
-            rating: Some(7.8),
-            year: Some(2024),
-            genres: vec!["Sci-Fi & Fantasy".into(), "Drama".into()],
-        },
-    ]
+    crate::home_rows::PREVIEW_SAMPLES
+        .iter()
+        .map(|sample| demo_entry(sample.tmdb_id))
+        .collect()
 }
 
 /// Builds deterministic demo entries matching `spec` for Linux row editor testing.

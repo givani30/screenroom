@@ -943,7 +943,7 @@ impl Home {
                         .child(
                             div()
                                 .text_size(rems(1.375))
-                                .font_family("Instrument Serif")
+                                .font_family(crate::theme::SERIF_FONT)
                                 .text_color(rgb(0xf4f2ee))
                                 .child(menu.title.clone()),
                         )

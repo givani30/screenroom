@@ -371,7 +371,7 @@ pub fn panel_heading(title: &str) -> gpui::Div {
         .flex_none()
         .text_size(rems(2.375))
         .line_height(rems(2.5))
-        .font_family("Instrument Serif")
+        .font_family(crate::theme::SERIF_FONT)
         .text_color(rgb(0xf6f4f0))
         .child(title.to_owned())
 }
@@ -618,15 +618,9 @@ impl Home {
         self.settings_scroll_reset();
 
         let reduce = self.preferences.reduce_motion || cx.reduce_motion();
-        let rem_px = if self.preferences.compact_ui {
-            14.4
-        } else {
-            16.0
-        };
-        let pitch_px = 3.2 * rem_px;
-        self.settings_motion
-            .rail_y
-            .snap(section.index() as f32 * pitch_px);
+        self.settings_motion.rail_y.snap(
+            section.index() as f32 * crate::theme::rail_item_pitch(self.preferences.compact_ui),
+        );
         self.settings_motion
             .trigger_pane_enter(Instant::now(), reduce);
 
@@ -722,12 +716,7 @@ impl Home {
 
     fn retarget_settings_rail(&mut self, cx: &Context<Self>) {
         let reduce = self.preferences.reduce_motion || cx.reduce_motion();
-        let rem_px = if self.preferences.compact_ui {
-            14.4
-        } else {
-            16.0
-        };
-        let pitch_px = 3.2 * rem_px;
+        let pitch_px = crate::theme::rail_item_pitch(self.preferences.compact_ui);
         self.settings_motion
             .retarget_rail(self.settings.section, pitch_px, Instant::now(), reduce);
     }
@@ -1365,7 +1354,7 @@ impl Home {
                                                 div()
                                                     .text_size(rems(1.875))
                                                     .line_height(rems(1.95))
-                                                    .font_family("Instrument Serif")
+                                                    .font_family(crate::theme::SERIF_FONT)
                                                     .text_color(rgb(0xf6f4f0))
                                                     .child("Settings"),
                                             ),
@@ -1499,172 +1488,21 @@ impl Home {
 
     fn render_contextual_upper_right_art(
         &self,
-        live_accent: [f32; 3],
+        _live_accent: [f32; 3],
         wp_preset: &'static crate::wallpapers::WallpaperPreset,
         _window: &Window,
     ) -> gpui::Div {
-        let accent = AmbientPalette::to_rgb_u32(live_accent);
-        let art = match self.settings.section {
-            SettingsSection::Appearance => {
-                if let Some(src) = self.wallpaper_previews.get(wp_preset.id) {
-                    img(src.clone())
-                        .size_full()
-                        .object_fit(gpui::ObjectFit::Cover)
-                        .opacity(0.48)
-                        .into_any_element()
-                } else {
-                    div().into_any_element()
-                }
-            }
-            SettingsSection::HomeRows => div()
+        // Only rendered for the Appearance section (see the call site); the
+        // per-section arms that used to live here were unreachable.
+        debug_assert_eq!(self.settings.section, SettingsSection::Appearance);
+        let art = if let Some(src) = self.wallpaper_previews.get(wp_preset.id) {
+            img(src.clone())
                 .size_full()
-                .p(rems(1.75))
-                .flex()
-                .flex_col()
-                .items_end()
-                .justify_center()
-                .gap(rems(0.65))
-                .opacity(0.28)
-                .child(
-                    div()
-                        .flex()
-                        .gap(rems(0.6))
-                        .child(
-                            div()
-                                .w(px(112.0))
-                                .h(px(63.0))
-                                .rounded(rems(0.5))
-                                .bg(rgba(0xffffff29))
-                                .border_1()
-                                .border_color(rgba(0xffffff40)),
-                        )
-                        .child(
-                            div()
-                                .w(px(112.0))
-                                .h(px(63.0))
-                                .rounded(rems(0.5))
-                                .bg(rgba(0xffffff1a))
-                                .border_1()
-                                .border_color(rgba(0xffffff26)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(rems(0.5))
-                        .child(
-                            div()
-                                .w(px(80.0))
-                                .h(px(45.0))
-                                .rounded(rems(0.4))
-                                .bg(rgba(0xffffff1f)),
-                        )
-                        .child(
-                            div()
-                                .w(px(80.0))
-                                .h(px(45.0))
-                                .rounded(rems(0.4))
-                                .bg(rgba(0xffffff14)),
-                        )
-                        .child(
-                            div()
-                                .w(px(80.0))
-                                .h(px(45.0))
-                                .rounded(rems(0.4))
-                                .bg(rgba(0xffffff14)),
-                        ),
-                )
-                .into_any_element(),
-            SettingsSection::Favorites => {
-                let app_id = self.settings.focused_app_id.as_deref().unwrap_or("app");
-                let label = self
-                    .launcher
-                    .app(app_id)
-                    .map(|a| a.label.as_str())
-                    .unwrap_or("App");
-                let mark: String = label
-                    .chars()
-                    .find(|c| c.is_alphanumeric())
-                    .map(|c| c.to_uppercase().to_string())
-                    .unwrap_or_else(|| "A".into());
-                let color = badge_color_for_id(app_id);
-                div()
-                    .size_full()
-                    .pr(rems(2.5))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .child(
-                        div()
-                            .w(px(112.0))
-                            .h(px(112.0))
-                            .rounded(rems(1.5))
-                            .bg(rgb(color))
-                            .opacity(0.38)
-                            .border_1()
-                            .border_color(rgba(0xffffff1f))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(rems(3.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgba(0xffffff66))
-                            .child(mark),
-                    )
-                    .into_any_element()
-            }
-            SettingsSection::Sources => div()
-                .size_full()
-                .pr(rems(3.0))
-                .flex()
-                .items_center()
-                .justify_end()
-                .opacity(0.24)
-                .child(
-                    div()
-                        .w(px(120.0))
-                        .h(px(120.0))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(rgb(accent))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .w(px(72.0))
-                                .h(px(72.0))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(rgb(accent))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    div().w(px(16.0)).h(px(16.0)).rounded_full().bg(rgb(accent)),
-                                ),
-                        ),
-                )
-                .into_any_element(),
-            SettingsSection::System | SettingsSection::Credits => div()
-                .size_full()
-                .pr(rems(3.0))
-                .flex()
-                .items_center()
-                .justify_end()
-                .opacity(if self.settings.section == SettingsSection::Credits {
-                    0.14
-                } else {
-                    0.22
-                })
-                .child(
-                    div()
-                        .text_size(rems(7.5))
-                        .font_family("Instrument Serif")
-                        .text_color(rgb(accent))
-                        .child("S"),
-                )
-                .into_any_element(),
+                .object_fit(gpui::ObjectFit::Cover)
+                .opacity(0.48)
+                .into_any_element()
+        } else {
+            div().into_any_element()
         };
 
         div()

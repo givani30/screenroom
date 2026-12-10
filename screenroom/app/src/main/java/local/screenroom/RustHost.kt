@@ -3,7 +3,6 @@ package local.screenroom
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
-import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -41,7 +40,7 @@ class RustHost(private val activity: Activity) {
 
     fun saveLibrarySnapshot(payload: String) {
         runCatching {
-            val temp = java.io.File(activity.filesDir, "screenroom-library-v1.json.tmp")
+            val temp = java.io.File.createTempFile("screenroom-library", ".tmp", activity.filesDir)
             FileOutputStream(temp).use { stream ->
                 stream.write(payload.toByteArray(Charsets.UTF_8))
                 stream.fd.sync()
@@ -65,6 +64,9 @@ class RustHost(private val activity: Activity) {
     }
 
     fun launcherSnapshot(): String {
+        // Pinned favorites always get artwork, even beyond the 48-app cap.
+        val favorites = preferences.getString("pins", null)?.split(',')?.filter { it.isNotEmpty() }?.toSet()
+            ?: emptySet()
         val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER)
         val apps = activity.packageManager.queryIntentActivities(query, 0)
             .filter { it.activityInfo.packageName != activity.packageName }
@@ -72,17 +74,20 @@ class RustHost(private val activity: Activity) {
             .sortedBy { it.loadLabel(activity.packageManager).toString().lowercase() }
             .mapIndexed { index, entry ->
                 val info = entry.activityInfo
-                val artwork = if (index < 48) loadAppArtwork(info) else null
+                val artwork = if (index < 48 || info.packageName in favorites) {
+                    loadAppArtwork(info)
+                } else {
+                    null
+                }
                 JSONObject()
                     .put("id", info.packageName)
                     .put("label", entry.loadLabel(activity.packageManager).toString())
                     .put("artwork", artwork?.encoded)
                     .put("banner", artwork?.banner ?: false)
             }
-        val favorites = preferences.getString("pins", null)?.split(',')?.filter { it.isNotEmpty() }
         return JSONObject().put("apps", JSONArray(apps))
             .put("settings", launcherSettings())
-            .put("favorites", favorites?.let { JSONArray(it) } ?: JSONObject.NULL)
+            .put("favorites", JSONArray(favorites.toList()))
             .toString()
     }
 
@@ -143,14 +148,25 @@ class RustHost(private val activity: Activity) {
             }
             preferences.getString("preferredInitialRow", null)?.let { put("preferredInitialRow", it) }
         }
-        .put("hiddenRows", JSONArray(preferences.getStringSet("hiddenRows", emptySet()).orEmpty()))
-        .put("discoveryRowOrder", JSONArray(preferences.getString("discoveryRowOrder", "").orEmpty().split('|')))
+        .put("rowsSchemaVersion", preferences.getInt("rowsSchemaVersion", 1))
+        .apply {
+            // Legacy row keys only matter until the migrated schema version
+            // has been persisted; afterwards the `rows` array is the source of truth.
+            if (preferences.getInt("rowsSchemaVersion", 1) < ROWS_SCHEMA_VERSION) {
+                put("hiddenRows", JSONArray(preferences.getStringSet("hiddenRows", emptySet()).orEmpty()))
+                put(
+                    "discoveryRowOrder",
+                    JSONArray(preferences.getString("discoveryRowOrder", "").orEmpty().split('|')),
+                )
+            }
+        }
         .put("hiddenListings", JSONObject(preferences.getString("hiddenListings", "{}") ?: "{}"))
 
     fun saveLauncherSettings(payload: String) {
         val settings = JSONObject(payload)
-        val hidden = settings.optJSONArray("hiddenRows")
-        val order = settings.optJSONArray("discoveryRowOrder")
+        val schemaVersion = settings.optInt("rowsSchemaVersion", 1)
+        val hidden = if (schemaVersion < ROWS_SCHEMA_VERSION) settings.optJSONArray("hiddenRows") else null
+        val order = if (schemaVersion < ROWS_SCHEMA_VERSION) settings.optJSONArray("discoveryRowOrder") else null
         val rows = settings.optJSONArray("rows")
         val hiddenListings = settings.optJSONObject("hiddenListings")?.toString() ?: "{}"
         val editor = preferences.edit()
@@ -161,6 +177,7 @@ class RustHost(private val activity: Activity) {
             .putString("graphicsBackend", settings.optString("graphicsBackend", BuildConfig.GRAPHICS_BACKEND))
             .putString("wallpaper", settings.optString("wallpaper", "earth"))
             .putString("hiddenListings", hiddenListings)
+            .putInt("rowsSchemaVersion", schemaVersion)
         if (rows != null) {
             editor.putString("rows", rows.toString())
         }
@@ -197,7 +214,6 @@ class RustHost(private val activity: Activity) {
             .put("home", home ?: JSONObject.NULL)
             .put("overlay", android.provider.Settings.canDrawOverlays(activity))
             .put("accessibility", services.any { it.startsWith("${activity.packageName}/") })
-            .put("projectivy", services.any { it.startsWith("com.spocky.projengmenu/") })
             .toString()
     }
 
@@ -292,19 +308,17 @@ class RustHost(private val activity: Activity) {
 
     fun artworkCacheDir(): String = activity.cacheDir.resolve("rust-artwork-v1").absolutePath
 
-    fun tmdbCacheDir(): String {
-        // Row results now live in the file-backed per-query cache.
-        activity.getSharedPreferences("tmdb-rust-v1", Activity.MODE_PRIVATE).edit().remove("trending").apply()
-        return activity.cacheDir.resolve("rust-tmdb-v1").absolutePath
-    }
+    fun tmdbCacheDir(): String = activity.cacheDir.resolve("rust-tmdb-v1").absolutePath
 
     fun mediaCacheSize(): Long {
         val directoryBytes = listOf("rust-artwork-v1", "rust-tmdb-v1").sumOf { name ->
             val directory = activity.cacheDir.resolve(name)
             if (directory.exists()) directory.walkTopDown().filter { it.isFile }.sumOf { it.length() } else 0L
         }
-        val matchesBytes = java.io.File(activity.applicationInfo.dataDir, "shared_prefs/tmdb-rust-v1.xml").length()
-        return directoryBytes + matchesBytes
+        val preferencesBytes = listOf("tmdb-rust-v1", "media-cache-v1").sumOf { name ->
+            java.io.File(activity.applicationInfo.dataDir, "shared_prefs/$name.xml").length()
+        }
+        return directoryBytes + preferencesBytes
     }
 
     fun clearMediaCache(): Boolean {
@@ -318,8 +332,10 @@ class RustHost(private val activity: Activity) {
         }
         val preferencesCleared = activity.getSharedPreferences("tmdb-rust-v1", Activity.MODE_PRIVATE).edit()
             .remove("matches").remove("trending").commit()
+        val listingsCleared = activity.getSharedPreferences("media-cache-v1", Activity.MODE_PRIVATE).edit()
+            .remove("listings").commit()
         appArtwork.evictAll()
-        return cleared && preferencesCleared
+        return cleared && preferencesCleared && listingsCleared
     }
 
     fun loadContentArtwork(value: String): ByteArray? {
@@ -363,7 +379,10 @@ class RustHost(private val activity: Activity) {
         }
     }
 
-    private companion object {
+    companion object {
         const val LISTINGS_REQUEST = 100
+
+        /** Schema version of the persisted `rows` array; see `screenroom-core/src/rows.rs`. */
+        const val ROWS_SCHEMA_VERSION = 2
     }
 }

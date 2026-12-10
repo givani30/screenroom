@@ -51,7 +51,7 @@ pub(crate) fn editorial_heading(title: &str) -> gpui::Div {
     div()
         .text_size(rems(2.375))
         .line_height(rems(2.55))
-        .font_family("Instrument Serif")
+        .font_family(crate::theme::SERIF_FONT)
         .text_color(rgb(0xf6f4f0))
         .child(title.to_owned())
 }

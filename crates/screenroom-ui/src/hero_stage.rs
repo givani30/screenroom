@@ -212,7 +212,7 @@ impl Render for HeroStage {
                     )
                     .child(
                         div()
-                            .font_family("Instrument Serif")
+                            .font_family(crate::theme::SERIF_FONT)
                             .text_size(rems(title_rem))
                             .line_height(rems(title_rem * 1.04))
                             .text_color(rgb(0xf6f4f0))

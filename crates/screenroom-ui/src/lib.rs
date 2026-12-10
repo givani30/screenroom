@@ -35,6 +35,8 @@ mod search;
 mod settings;
 mod shelves;
 mod ten_foot;
+mod theme;
+#[cfg(any(target_os = "android", test))]
 mod tile_bake;
 mod wallpapers;
 
@@ -158,6 +160,7 @@ pub(crate) struct Home {
     artwork: ImageSource,
     screenroom_logo: ImageSource,
     active_wallpaper: String,
+    active_rem_size: f32,
     wallpaper_previews: BTreeMap<&'static str, ImageSource>,
     _wallpaper_timer: gpui::Task<()>,
     hero_backdrop: Entity<hero::HeroBackdrop>,
@@ -367,8 +370,11 @@ impl Home {
                     .await;
                 if home
                     .update(cx, |home, cx| {
-                        home.sync_wallpaper(cx);
-                        cx.notify();
+                        // Only wake render when the wallpaper preset actually
+                        // rotated; keeps idle frames at zero between rotations.
+                        if home.sync_wallpaper(cx) {
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -397,6 +403,7 @@ impl Home {
                 include_bytes!("../assets/screenroom-logo.png").to_vec(),
             ))),
             active_wallpaper: default_wallpaper.id.to_owned(),
+            active_rem_size: 16.0,
             wallpaper_previews: wallpapers::PRESETS
                 .iter()
                 .map(|image| {
@@ -880,11 +887,14 @@ impl Home {
         )
     }
 
-    pub(crate) fn sync_wallpaper(&mut self, cx: &mut Context<Self>) {
+    /// Syncs the active wallpaper with the current rotation. Returns whether
+    /// the preset actually changed, so periodic callers can skip notifying
+    /// (and waking render) when nothing rotated.
+    pub(crate) fn sync_wallpaper(&mut self, cx: &mut Context<Self>) -> bool {
         let preset =
             wallpapers::image_for_set(&self.preferences.wallpaper, wallpapers::current_rotation());
         if self.active_wallpaper == preset.id {
-            return;
+            return false;
         }
         let (artwork, palette) = Self::decode_wallpaper(preset);
         self.artwork = artwork.clone();
@@ -893,6 +903,7 @@ impl Home {
         self.hero_backdrop.update(cx, |backdrop, cx| {
             backdrop.set_fallback(artwork, palette, cx);
         });
+        true
     }
 
     pub(crate) fn save_favorites(&mut self, cx: &mut Context<Self>) {
@@ -1961,11 +1972,13 @@ fn toolbar_button(label: &str, focused: bool) -> impl IntoElement {
 
 impl Render for Home {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        window.set_rem_size(px(if self.preferences.compact_ui {
-            14.4
-        } else {
-            16.0
-        }));
+        // Changing the rem size invalidates layout; only touch it when
+        // `compact_ui` actually toggled.
+        let rem_size = theme::rem_px(self.preferences.compact_ui);
+        if self.active_rem_size != rem_size {
+            window.set_rem_size(px(rem_size));
+            self.active_rem_size = rem_size;
+        }
         #[cfg(target_os = "android")]
         let (hero, tiles) = if self.navigation.route() == &Route::Home {
             self.prepare_artwork(window, cx)
@@ -2068,7 +2081,6 @@ impl Render for Home {
         };
         let parallax_target = self.backdrop_parallax_target(focus);
         let has_hero_stage = !matches!(hero_content, hero_stage::HeroContent::Empty);
-        let reduce_motion = self.preferences.reduce_motion;
         let toolbar_search_focused = *focus == Focus::ToolbarSearch;
         let toolbar_apps_focused = *focus == Focus::Toolbar;
         let toolbar_settings_focused = *focus == Focus::ToolbarSettings;
@@ -2103,8 +2115,8 @@ impl Render for Home {
             .capture_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .size_full()
-            .bg(rgb(0x0a0d13))
-            .font_family("Manrope")
+            .bg(rgb(crate::theme::BASE_BACKGROUND))
+            .font_family(crate::theme::UI_FONT)
             .text_color(rgb(0xf1f0ee))
             .flex()
             .flex_col()
@@ -2304,7 +2316,7 @@ pub fn open_home(cx: &mut App) {
     if let Err(error) = cx
         .text_system()
         .add_fonts(vec![Cow::Borrowed(include_bytes!(
-            "../../../screenroom/app/src/main/res/font/instrument_serif.ttf"
+            "../assets/instrument_serif.ttf"
         ))])
     {
         log::warn!("Could not load Instrument Serif: {error:#}");

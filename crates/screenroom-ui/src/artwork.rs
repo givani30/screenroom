@@ -133,10 +133,7 @@ impl Home {
         let candidates = request.candidates.clone();
         let hero = request.hero;
         let work = AbortOnDropHandle::new(runtime.spawn(async move {
-            let directory = tokio::task::spawn_blocking(android::artwork_cache_dir)
-                .await
-                .ok()
-                .flatten();
+            let directory = android::artwork_cache_dir();
             for uri in candidates.iter() {
                 if let Some(image) = load_artwork(uri.clone(), hero, directory.as_deref()).await {
                     return Some(image);
@@ -336,6 +333,19 @@ fn store_artwork(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Swaps an RGBA8 image's channels into BGRA order in place, the layout GPUI's
+/// software path and `extract_ambient_bgra` expect.
+pub(crate) fn swap_bgra(pixels: &mut image::RgbaImage) {
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+}
+
+/// Wraps a single-frame image as a GPUI [`RenderImage`].
+pub(crate) fn render_image(pixels: image::RgbaImage) -> Arc<RenderImage> {
+    Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(pixels)]))
+}
+
 fn decode(bytes: &[u8], hero: bool) -> Option<(Arc<RenderImage>, Option<AmbientPalette>)> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -351,9 +361,7 @@ fn decode(bytes: &[u8], hero: bool) -> Option<(Arc<RenderImage>, Option<AmbientP
     } else {
         crate::tile_bake::center_crop_media_tile(&image)
     };
-    for pixel in pixels.pixels_mut() {
-        pixel.0.swap(0, 2);
-    }
+    swap_bgra(&mut pixels);
     let palette = if hero {
         let (width, height) = pixels.dimensions();
         Some(extract_ambient_bgra(pixels.as_raw(), width, height))
@@ -362,10 +370,7 @@ fn decode(bytes: &[u8], hero: bool) -> Option<(Arc<RenderImage>, Option<AmbientP
         crate::tile_bake::bake_media_tile_bgra(pixels.as_mut(), width, height);
         None
     };
-    Some((
-        Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(pixels)])),
-        palette,
-    ))
+    Some((render_image(pixels), palette))
 }
 
 pub fn decode_earth(bytes: &[u8]) -> Option<(Arc<RenderImage>, AmbientPalette)> {
@@ -375,15 +380,10 @@ pub fn decode_earth(bytes: &[u8]) -> Option<(Arc<RenderImage>, AmbientPalette)> 
         .decode()
         .ok()?;
     let mut pixels = image.thumbnail(960, 640).into_rgba8();
-    for pixel in pixels.pixels_mut() {
-        pixel.0.swap(0, 2);
-    }
+    swap_bgra(&mut pixels);
     let (width, height) = pixels.dimensions();
     let palette = extract_ambient_bgra(pixels.as_raw(), width, height);
-    Some((
-        Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(pixels)])),
-        palette,
-    ))
+    Some((render_image(pixels), palette))
 }
 
 impl Home {
@@ -538,7 +538,6 @@ impl Home {
                     .items
                     .get(index + 1)
                     .or_else(|| index.checked_sub(1).and_then(|index| row.items.get(index)))?;
-                self.catalog.matched_artwork(next)?;
                 Some(next.clone())
             })
             .and_then(|id| self.artwork_request(&id, true));

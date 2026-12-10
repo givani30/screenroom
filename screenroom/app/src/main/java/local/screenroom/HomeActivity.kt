@@ -126,10 +126,6 @@ class HomeActivity : GpuiInputActivity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, results)
-        if (requestCode == LISTINGS_REQUEST) nativeListingsChanged()
-    }
-
-    private companion object {
-        const val LISTINGS_REQUEST = 100
+        if (requestCode == RustHost.LISTINGS_REQUEST) nativeListingsChanged()
     }
 }

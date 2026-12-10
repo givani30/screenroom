@@ -87,17 +87,6 @@ impl SettingsSection {
         }
     }
 
-    pub fn subtitle(self) -> &'static str {
-        match self {
-            Self::Appearance => "Wallpaper, glow & density",
-            Self::HomeRows => "Shelves, TMDB & channels",
-            Self::Favorites => "Pinned Home apps & order",
-            Self::Sources => "TMDB & TV listings",
-            Self::System => "Launcher, override & advanced",
-            Self::Credits => "Licenses & attribution",
-        }
-    }
-
     pub fn default_target(self) -> SettingsTarget {
         match self {
             Self::Appearance => SettingsTarget::WallpaperStrip,
