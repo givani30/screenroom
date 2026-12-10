@@ -697,6 +697,16 @@ impl Home {
             return false;
         }
 
+        // Android IMEs commit composed text without an `InputEvent::Change`,
+        // so leaving the field (Down/Back) must sync the query for the TMDB
+        // task and the live query gate to see what the user typed.
+        if input_focused
+            && matches!(key, "down" | "escape")
+            && self.global_search_input.read(cx).value() != self.global_search.query
+        {
+            self.on_global_search_change(window, cx);
+        }
+
         match key {
             "escape" => {
                 self.cancel_long_press();
@@ -783,7 +793,10 @@ impl Home {
         let accent = AmbientPalette::to_rgb_u32(live_accent);
         let _ = self.ensure_search_groups(cx);
         let groups = &self.global_search.cached_groups;
-        let query_trimmed = self.global_search.query.trim();
+        // Gate on the live field value: Android IME text can reach the input
+        // without an `InputEvent::Change`, leaving `global_search.query` stale
+        // until a commit path syncs it.
+        let query_trimmed = self.global_search_input.read(cx).value().trim().to_owned();
 
         let body = if query_trimmed.is_empty() {
             div()

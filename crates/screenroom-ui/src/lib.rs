@@ -300,6 +300,10 @@ impl Home {
                 if matches!(event, InputEvent::PressEnter { .. })
                     && home.navigation.route() == &Route::Search
                 {
+                    // Android IMEs deliver composed text without an
+                    // `InputEvent::Change`, so sync the query at Enter before
+                    // building groups or the live query gate stays stale.
+                    home.on_global_search_change(window, cx);
                     let lengths: Vec<usize> = home
                         .ensure_search_groups(cx)
                         .iter()
