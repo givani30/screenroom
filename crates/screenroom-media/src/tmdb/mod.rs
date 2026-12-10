@@ -1,177 +1,24 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    fs,
-    io::Write as _,
-    path::Path,
-    sync::{
-        LazyLock, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    collections::{BTreeMap, HashSet},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
 use futures_util::{StreamExt, stream};
 use reqwest::{Client, Url};
-use screenroom_core::library::WatchlistItem;
 pub use screenroom_core::rows::{TmdbMediaType, TmdbPreset, TmdbRowSpec, TmdbSortOrder};
-use serde::{Deserialize, Serialize};
-use unicode_normalization::UnicodeNormalization;
+use serde::Deserialize;
 
 use crate::{Error, client, decode, endpoint};
 
-const MATCH_TTL: u64 = 30 * 24 * 60 * 60;
-const MISS_TTL: u64 = 6 * 60 * 60;
-pub const ROW_CACHE_TTL: u64 = 6 * 60 * 60;
-pub const ROW_STALE_TTL: u64 = 7 * 24 * 60 * 60;
+mod cache;
+mod model;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Kind {
-    Movie,
-    Tv,
-}
-
-impl Kind {
-    pub fn path(self) -> &'static str {
-        match self {
-            Self::Movie => "movie",
-            Self::Tv => "tv",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct Entry {
-    pub kind: Kind,
-    pub id: u64,
-    pub title: String,
-    pub overview: Option<String>,
-    pub backdrop_path: Option<String>,
-    #[serde(default)]
-    pub card_backdrop_path: Option<String>,
-    pub poster_path: Option<String>,
-    pub rating: Option<f64>,
-    pub year: Option<u16>,
-    #[serde(default)]
-    pub genres: Vec<String>,
-}
-
-impl Entry {
-    pub fn card_tile_artwork(&self) -> Option<String> {
-        self.card_backdrop_path
-            .as_deref()
-            .map(|path| format!("https://image.tmdb.org/t/p/w780{path}"))
-    }
-
-    pub fn tile_artwork(&self) -> Option<String> {
-        self.card_tile_artwork()
-            .or_else(|| {
-                self.backdrop_path
-                    .as_deref()
-                    .map(|path| format!("https://image.tmdb.org/t/p/w780{path}"))
-            })
-            .or_else(|| {
-                self.poster_path
-                    .as_deref()
-                    .map(|path| format!("https://image.tmdb.org/t/p/w342{path}"))
-            })
-    }
-
-    pub fn poster_artwork(&self) -> Option<String> {
-        self.poster_path
-            .as_deref()
-            .map(|path| format!("https://image.tmdb.org/t/p/w342{path}"))
-    }
-
-    pub fn hero_artwork(&self) -> Option<String> {
-        self.backdrop_path
-            .as_deref()
-            .map(|path| format!("https://image.tmdb.org/t/p/w1280{path}"))
-    }
-}
-
-pub fn watchlist_tile_artwork(item: &WatchlistItem) -> Option<String> {
-    let WatchlistItem::Tmdb {
-        card_backdrop_path,
-        backdrop_path,
-        poster_path,
-        ..
-    } = item
-    else {
-        return None;
-    };
-    card_backdrop_path
-        .as_deref()
-        .filter(|path| valid_image(path))
-        .map(|path| format!("https://image.tmdb.org/t/p/w780{path}"))
-        .or_else(|| {
-            backdrop_path
-                .as_deref()
-                .filter(|path| valid_image(path))
-                .map(|path| format!("https://image.tmdb.org/t/p/w780{path}"))
-        })
-        .or_else(|| {
-            poster_path
-                .as_deref()
-                .filter(|path| valid_image(path))
-                .map(|path| format!("https://image.tmdb.org/t/p/w342{path}"))
-        })
-}
-
-pub fn watchlist_hero_artwork(item: &WatchlistItem) -> Option<String> {
-    let WatchlistItem::Tmdb {
-        backdrop_path,
-        card_backdrop_path,
-        ..
-    } = item
-    else {
-        return None;
-    };
-    backdrop_path
-        .as_deref()
-        .filter(|path| valid_image(path))
-        .map(|path| format!("https://image.tmdb.org/t/p/w1280{path}"))
-        .or_else(|| {
-            card_backdrop_path
-                .as_deref()
-                .filter(|path| valid_image(path))
-                .map(|path| format!("https://image.tmdb.org/t/p/w1280{path}"))
-        })
-}
-
-pub struct Query<'a> {
-    pub title: &'a str,
-    pub kind: Option<Kind>,
-    pub year: Option<u16>,
-    pub tmdb_id: Option<u64>,
-    pub imdb_id: Option<&'a str>,
-}
-
-impl Query<'_> {
-    fn cache_key(&self, normalized: &str, language: &str) -> String {
-        serde_json::json!([
-            normalized,
-            self.kind,
-            self.year,
-            self.tmdb_id,
-            self.imdb_id,
-            language
-        ])
-        .to_string()
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Details {
-    pub runtime_minutes: Option<u16>,
-    pub last_episode_runtime: bool,
-    pub seasons: Option<u16>,
-    pub tagline: Option<String>,
-    pub genres: Vec<String>,
-    pub imdb_id: Option<String>,
-    pub watch_providers: Vec<String>,
-    pub trailer_key: Option<String>,
-}
+pub use cache::{CachedRow, MatchCache, ROW_CACHE_TTL, ROW_STALE_TTL, RowCache, row_cache_key};
+use cache::{DIGITAL_OFFER_CACHE, DIGITAL_OFFER_CAP, normalize};
+use model::valid_image;
+use model::valid_imdb;
+pub use model::{Details, Entry, Kind, Query, watchlist_hero_artwork, watchlist_tile_artwork};
 
 #[derive(Clone)]
 pub struct Tmdb {
@@ -426,46 +273,6 @@ impl Tmdb {
     }
 }
 
-const DIGITAL_OFFER_TTL: Duration = Duration::from_secs(6 * 60 * 60);
-const DIGITAL_OFFER_CAP: usize = 1024;
-
-#[derive(Default)]
-struct DigitalOfferCache {
-    entries: HashMap<u64, (Instant, bool)>,
-}
-
-impl DigitalOfferCache {
-    fn get_at(&mut self, movie_id: u64, now: Instant) -> Option<bool> {
-        let &(recorded_at, available) = self.entries.get(&movie_id)?;
-        if now.saturating_duration_since(recorded_at) < DIGITAL_OFFER_TTL {
-            Some(available)
-        } else {
-            self.entries.remove(&movie_id);
-            None
-        }
-    }
-
-    fn insert_at(&mut self, movie_id: u64, available: bool, now: Instant, cap: usize) {
-        self.entries.retain(|_, (recorded_at, _)| {
-            now.saturating_duration_since(*recorded_at) < DIGITAL_OFFER_TTL
-        });
-        if self.entries.len() >= cap
-            && !self.entries.contains_key(&movie_id)
-            && let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (recorded_at, _))| *recorded_at)
-                .map(|(id, _)| *id)
-        {
-            self.entries.remove(&oldest);
-        }
-        self.entries.insert(movie_id, (now, available));
-    }
-}
-
-static DIGITAL_OFFER_CACHE: LazyLock<Mutex<DigitalOfferCache>> =
-    LazyLock::new(|| Mutex::new(DigitalOfferCache::default()));
-
 fn multi_search_entries(results: Titles, limit: usize) -> Vec<Entry> {
     let mut seen = HashSet::new();
     results
@@ -657,164 +464,6 @@ pub fn merge_mixed_entries(movies: Vec<Entry>, tv: Vec<Entry>, limit: usize) -> 
 }
 
 /// Returns a stable 128-bit FNV-1a hex key for a canonicalized `TmdbRowSpec` + language.
-pub fn row_cache_key(spec: &TmdbRowSpec, default_language: &str) -> String {
-    let clean = spec.sanitized();
-    let lang = clean
-        .language
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_language);
-    let payload = serde_json::json!(["v2", &clean, lang]).to_string();
-    let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-    for byte in payload.as_bytes() {
-        hash ^= u128::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
-    }
-    format!("{hash:032x}")
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct CachedRow {
-    pub fetched_at: u64,
-    pub language: String,
-    pub entries: Vec<Entry>,
-}
-
-pub struct RowCache;
-
-impl RowCache {
-    pub fn read(dir: &Path, key: &str, now: u64) -> Option<(Vec<Entry>, bool)> {
-        let path = dir.join(format!("{key}.json"));
-        let raw = fs::read_to_string(path).ok()?;
-        let cached: CachedRow = serde_json::from_str(&raw).ok()?;
-        let age = now.checked_sub(cached.fetched_at)?;
-        if age >= ROW_STALE_TTL {
-            return None;
-        }
-        let is_fresh = age < ROW_CACHE_TTL;
-        Some((cached.entries, is_fresh))
-    }
-
-    pub fn write(
-        dir: &Path,
-        key: &str,
-        language: &str,
-        entries: &[Entry],
-        now: u64,
-    ) -> std::io::Result<()> {
-        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-        fs::create_dir_all(dir)?;
-        let payload = serde_json::to_string(&CachedRow {
-            fetched_at: now,
-            language: language.to_owned(),
-            entries: entries.to_vec(),
-        })
-        .map_err(std::io::Error::other)?;
-        let path = dir.join(format!("{key}.json"));
-        let (temp, mut file) = loop {
-            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let temp = dir.join(format!("{key}.{id}.tmp"));
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)
-            {
-                Ok(file) => break (temp, file),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            }
-        };
-        if let Err(error) = file.write_all(payload.as_bytes()) {
-            let _ = fs::remove_file(&temp);
-            return Err(error);
-        }
-        drop(file);
-        if let Err(error) = fs::rename(&temp, &path) {
-            let _ = fs::remove_file(&temp);
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    pub fn prune_orphans(dir: &Path, active_keys: &HashSet<String>) -> std::io::Result<usize> {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return Ok(0);
-        };
-        let mut removed = 0;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if !active_keys.contains(stem) && fs::remove_file(&path).is_ok() {
-                removed += 1;
-            }
-        }
-        Ok(removed)
-    }
-}
-
-#[derive(Default, Deserialize, Serialize)]
-pub struct MatchCache {
-    records: BTreeMap<String, MatchRecord>,
-    #[serde(skip)]
-    revision: u64,
-}
-
-impl MatchCache {
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    pub fn cached_entry(&self, query: &Query<'_>, language: &str, now: u64) -> Option<&Entry> {
-        self.records
-            .get(&query.cache_key(&normalize(query.title), language))
-            .filter(|record| now < record.until)?
-            .entry
-            .as_ref()
-    }
-
-    pub fn lookup(&self, query: &Query<'_>, language: &str, now: u64) -> Option<Option<Entry>> {
-        let key = query.cache_key(&normalize(query.title), language);
-        self.records
-            .get(&key)
-            .filter(|record| now < record.until)
-            .map(|record| record.entry.clone())
-    }
-
-    pub fn record(&mut self, query: &Query<'_>, language: &str, now: u64, entry: Option<Entry>) {
-        let key = query.cache_key(&normalize(query.title), language);
-        self.revision += 1;
-        self.records.retain(|_, record| record.until > now);
-        let ttl = if entry.is_some() { MATCH_TTL } else { MISS_TTL };
-        self.records.insert(
-            key,
-            MatchRecord {
-                until: now.saturating_add(ttl),
-                entry,
-            },
-        );
-        let mut keys: Vec<_> = self
-            .records
-            .iter()
-            .map(|(key, value)| (key.clone(), value.until))
-            .collect();
-        keys.sort_by_key(|(_, until)| std::cmp::Reverse(*until));
-        for (key, _) in keys.into_iter().skip(256) {
-            self.records.remove(&key);
-        }
-    }
-}
-
-#[derive(Deserialize, Serialize)]
-struct MatchRecord {
-    until: u64,
-    entry: Option<Entry>,
-}
-
 #[derive(Deserialize)]
 struct Offers {
     results: BTreeMap<String, Market>,
@@ -1266,31 +915,13 @@ mod trailer_tests {
     }
 }
 
-fn valid_imdb(id: &str) -> bool {
-    id.strip_prefix("tt")
-        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
-}
-
-fn valid_image(path: &str) -> bool {
-    path.strip_prefix('/')
-        .and_then(|path| path.rsplit_once('.'))
-        .is_some_and(|(stem, extension)| {
-            !stem.is_empty()
-                && stem.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                && matches!(extension, "jpg" | "png")
-        })
-}
-
-fn normalize(title: &str) -> String {
-    title
-        .nfkc()
-        .flat_map(char::to_lowercase)
-        .filter(|character| character.is_alphanumeric())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use super::cache::{
+        DIGITAL_OFFER_TTL, DigitalOfferCache, MATCH_TTL, MISS_TTL, MatchRecord, normalize,
+    };
     use super::*;
 
     #[test]
