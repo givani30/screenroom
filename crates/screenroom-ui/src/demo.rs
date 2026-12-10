@@ -211,7 +211,7 @@ pub fn install(home: &mut Home) {
         Some("51"),
     );
 
-    home.discovered_channels = vec![
+    home.listings.discovered_channels = vec![
         ChannelMeta {
             key: stremio_continue.clone(),
             channel_id: "10".into(),
@@ -531,27 +531,27 @@ pub fn install(home: &mut Home) {
         ),
     ];
 
-    home.watch_next_ids = listings
+    home.listings.watch_next_ids = listings
         .iter()
         .filter(|item| item.is_watch_next())
         .map(|item| item.id.clone())
         .collect();
-    home.channel_listing_ids = listings
+    home.listings.channel_listing_ids = listings
         .iter()
         .filter(|item| !item.is_watch_next() && item.id != "tv:stremio:preview:dup")
         .map(|item| item.id.clone())
         .collect();
-    home.listings = listings
+    home.listings.entries = listings
         .into_iter()
         .map(|item| (item.id.clone(), item))
         .collect();
 
-    if let Some(video) = home.listings.get_mut("tv:smarttube:preview:1") {
+    if let Some(video) = home.listings.entries.get_mut("tv:smarttube:preview:1") {
         video.intent = Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".into());
         video.artwork = Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".into());
         video.hero_artwork = vec!["https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg".into()];
     }
-    if let Some(video) = home.listings.get("tv:smarttube:preview:1") {
+    if let Some(video) = home.listings.entries.get("tv:smarttube:preview:1") {
         home.preferences.library = demo_library_state(video);
     }
 
@@ -742,8 +742,10 @@ pub fn install(home: &mut Home) {
         ),
     ];
     for (id, (source, palette), card_source) in listing_art {
-        home.demo_tiles.insert(id.into(), card_source);
-        home.demo_heroes.insert(id.into(), (source, palette));
+        home.backdrop.demo_tiles.insert(id.into(), card_source);
+        home.backdrop
+            .demo_heroes
+            .insert(id.into(), (source, palette));
     }
 
     let card_art_from_palette = |palette: &AmbientPalette| {
@@ -767,17 +769,23 @@ pub fn install(home: &mut Home) {
     let mut details = HashMap::new();
     for (entry, item_details, (source, palette)) in movies_data {
         let id = format!("tmdb:{}:{}", entry.kind.path(), entry.id);
-        home.demo_tiles
+        home.backdrop
+            .demo_tiles
             .insert(id.clone(), card_art_from_palette(&palette));
-        home.demo_heroes.insert(id.clone(), (source, palette));
+        home.backdrop
+            .demo_heroes
+            .insert(id.clone(), (source, palette));
         details.insert(id, item_details);
         movies.push(entry);
     }
     for (entry, item_details, (source, palette)) in shows_data {
         let id = format!("tmdb:{}:{}", entry.kind.path(), entry.id);
-        home.demo_tiles
+        home.backdrop
+            .demo_tiles
             .insert(id.clone(), card_art_from_palette(&palette));
-        home.demo_heroes.insert(id.clone(), (source, palette));
+        home.backdrop
+            .demo_heroes
+            .insert(id.clone(), (source, palette));
         details.insert(id, item_details);
         shows.push(entry);
     }

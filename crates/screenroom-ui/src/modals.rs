@@ -1,17 +1,14 @@
 use std::time::Instant;
 
-use gpui::{Context, ImageSource, KeyDownEvent, ScrollHandle, Window, div, prelude::*, rems, rgb};
+use gpui::{Context, KeyDownEvent, Window, div, prelude::*, rems, rgb};
 use screenroom_core::{
     color::AmbientPalette,
-    launcher::{AppAction, FavoriteOrder, app_actions},
+    launcher::{AppAction, app_actions},
     library::{MediaKey, WatchlistItem},
     navigation::{Focus, Route},
 };
 
-use crate::{
-    Home, layout, settings,
-    shelves::{CardKind, card},
-};
+use crate::{Home, PressTarget, settings};
 
 #[derive(Clone, Debug)]
 pub(crate) enum MediaContextAction {
@@ -81,11 +78,6 @@ pub(crate) enum OverlayState {
     ContextActions {
         selected: usize,
     },
-    MoveFavorite {
-        draft: FavoriteOrder,
-        scroll: ScrollHandle,
-        return_action: usize,
-    },
 }
 
 pub(crate) fn modal_button(
@@ -109,14 +101,14 @@ pub(crate) fn modal_button(
 impl Home {
     pub(crate) fn open_app_actions(&mut self, id: String, cx: &mut Context<Self>) {
         self.navigation.open(Route::AppActions(id));
-        self.route_transition = Some(Instant::now());
+        self.motion.route_transition = Some(Instant::now());
         self.overlay = OverlayState::AppActions { selected: 0 };
         cx.notify();
     }
 
     pub(crate) fn open_context_actions(&mut self, origin: Focus, cx: &mut Context<Self>) {
         self.navigation.open(Route::ContextActions(origin));
-        self.route_transition = Some(Instant::now());
+        self.motion.route_transition = Some(Instant::now());
         self.overlay = OverlayState::ContextActions { selected: 0 };
         cx.notify();
     }
@@ -154,8 +146,8 @@ impl Home {
             actions.push(MediaContextAction::ToggleHide { hidden: false, key });
             return actions;
         }
-        if let Some(listing) = self.listings.get(id) {
-            let is_continue = self.row_metadata.get(row).is_some_and(|meta| {
+        if let Some(listing) = self.listings.entries.get(id) {
+            let is_continue = self.shelves.row_metadata.get(row).is_some_and(|meta| {
                 matches!(
                     meta.kind,
                     crate::ShelfRowKind::WatchNext
@@ -237,7 +229,7 @@ impl Home {
         self.navigation.back();
         match action {
             MediaContextAction::Resume { id, .. } => {
-                if let Some(_listing) = self.listings.get(&id) {
+                if let Some(_listing) = self.listings.entries.get(&id) {
                     #[cfg(target_os = "android")]
                     crate::android::launch_listing(_listing);
                     #[cfg(target_os = "linux")]
@@ -280,7 +272,7 @@ impl Home {
                 } else {
                     #[cfg(target_os = "android")]
                     if let Some(entry) = self.catalog.matched_artwork(&id).cloned() {
-                        let listing = self.listings.get(&id).map(|item| {
+                        let listing = self.listings.entries.get(&id).map(|item| {
                             (
                                 item.id.clone(),
                                 item.publisher.clone(),
@@ -301,7 +293,7 @@ impl Home {
                 } else if let Some(item) = item {
                     self.preferences.add_to_watchlist(item);
                 }
-                self.apply_settings(window, cx);
+                self.apply_library(window, cx);
                 self.maybe_match_focused_media(window, cx);
             }
             MediaContextAction::ToggleHide { hidden, key } => {
@@ -310,12 +302,12 @@ impl Home {
                 } else {
                     self.preferences.hide_media(key);
                 }
-                self.apply_settings(window, cx);
+                self.apply_library(window, cx);
                 self.maybe_match_focused_media(window, cx);
             }
             MediaContextAction::HideFromContinueWatching { id, played } => {
                 self.preferences.hide_listing(id, played);
-                self.apply_settings(window, cx);
+                self.apply_preferences(window, cx);
                 self.maybe_match_focused_media(window, cx);
             }
         }
@@ -343,60 +335,22 @@ impl Home {
                         (selected + 1).min(last)
                     };
                     self.overlay = OverlayState::AppActions { selected: next };
-                    self.select_press = None;
+                    self.press.cancel();
                 }
                 "enter" => {
                     if !event.is_held {
-                        self.select_press.get_or_insert_with(|| {
-                            (Instant::now(), self.navigation.focus().clone())
-                        });
+                        self.press
+                            .ensure(PressTarget::Home(self.navigation.focus().clone()));
                     }
                 }
                 "escape" => {
-                    self.select_press = None;
+                    self.press.cancel();
                     self.overlay = OverlayState::None;
                     self.navigation.back();
                     self.scroll_to_focus();
                     if self.navigation.route() == &Route::Home {
                         self.maybe_match_focused_media(window, cx);
                     }
-                }
-                _ => return true,
-            }
-            cx.stop_propagation();
-            cx.notify();
-            return true;
-        }
-        if let Route::MoveFavorite(id) = self.navigation.route() {
-            let id = id.clone();
-            match key {
-                "left" | "right" => {
-                    if let OverlayState::MoveFavorite { draft, scroll, .. } = &mut self.overlay {
-                        self.launcher.shift_favorite(draft, &id, key == "right");
-                        if let Some(position) = draft.visible_position(&self.launcher, &id) {
-                            scroll.scroll_to_item(position - 1);
-                        }
-                    }
-                    self.select_press = None;
-                }
-                "enter" => {
-                    if !event.is_held {
-                        self.select_press.get_or_insert_with(|| {
-                            (Instant::now(), self.navigation.focus().clone())
-                        });
-                    }
-                }
-                "escape" => {
-                    self.select_press = None;
-                    let return_action = match &self.overlay {
-                        OverlayState::MoveFavorite { return_action, .. } => *return_action,
-                        _ => 0,
-                    };
-                    self.overlay = OverlayState::AppActions {
-                        selected: return_action,
-                    };
-                    self.navigation.back();
-                    self.scroll_to_focus();
                 }
                 _ => return true,
             }
@@ -419,17 +373,16 @@ impl Home {
                         (selected + 1).min(last)
                     };
                     self.overlay = OverlayState::ContextActions { selected: next };
-                    self.select_press = None;
+                    self.press.cancel();
                 }
                 "enter" => {
                     if !event.is_held {
-                        self.select_press.get_or_insert_with(|| {
-                            (Instant::now(), self.navigation.focus().clone())
-                        });
+                        self.press
+                            .ensure(PressTarget::Home(self.navigation.focus().clone()));
                     }
                 }
                 "escape" => {
-                    self.select_press = None;
+                    self.press.cancel();
                     self.overlay = OverlayState::None;
                     self.navigation.back();
                     self.scroll_to_focus();
@@ -452,7 +405,9 @@ impl Home {
         cx: &mut Context<Self>,
     ) -> bool {
         if let Route::AppActions(id) = self.navigation.route() {
-            if self.select_press.take().is_some() && self.launcher.app(id).is_some() {
+            if matches!(self.press.release(), Some(PressTarget::Home(_)))
+                && self.launcher.app(id).is_some()
+            {
                 let id = id.clone();
                 let pinned = self.launcher.is_pinned(&id);
                 let selected = match &self.overlay {
@@ -464,33 +419,13 @@ impl Home {
                     .is_some_and(|action| *action == AppAction::Move)
                 {
                     self.navigation.back();
-                    if self.navigation.route() == &Route::AppDrawer {
-                        self.overlay = OverlayState::None;
-                        self.open_settings(
-                            screenroom_core::settings::SettingsSection::Favorites,
-                            true,
-                            cx,
-                        );
-                        self.enter_favorites_move_mode(&id, cx);
-                        cx.notify();
-                        cx.stop_propagation();
-                        return true;
-                    }
-                    self.navigation.open(Route::AppActions(id.clone()));
-                    // "Move favorite" opens the ordering editor and keeps the
-                    // saved order untouched until it is saved.
-                    let draft = self.launcher.favorite_order();
-                    let scroll = ScrollHandle::new();
-                    if let Some(position) = draft.visible_position(&self.launcher, &id) {
-                        scroll.scroll_to_item(position - 1);
-                    }
-                    self.overlay = OverlayState::MoveFavorite {
-                        draft,
-                        scroll,
-                        return_action: selected,
-                    };
-                    self.navigation.open(Route::MoveFavorite(id));
-                    self.route_transition = Some(Instant::now());
+                    self.overlay = OverlayState::None;
+                    self.open_settings(
+                        screenroom_core::settings::SettingsSection::Favorites,
+                        true,
+                        cx,
+                    );
+                    self.enter_favorites_move_mode(&id, cx);
                     cx.notify();
                     cx.stop_propagation();
                     return true;
@@ -509,30 +444,12 @@ impl Home {
             return true;
         }
         if let Route::ContextActions(origin) = self.navigation.route().clone() {
-            if self.select_press.take().is_some() {
+            if matches!(self.press.release(), Some(PressTarget::Home(_))) {
                 let index = match &self.overlay {
                     OverlayState::ContextActions { selected } => *selected,
                     _ => 0,
                 };
                 self.activate_media_context_action(&origin, index, window, cx);
-            }
-            cx.stop_propagation();
-            return true;
-        }
-        if let Route::MoveFavorite(_) = self.navigation.route() {
-            if self.select_press.take().is_some()
-                && let OverlayState::MoveFavorite { draft, .. } = std::mem::take(&mut self.overlay)
-            {
-                self.launcher.restore_favorites(draft.ids().to_vec());
-                self.save_favorites(cx);
-                // Saving returns to the panel the options were opened from.
-                self.navigation.back();
-                self.navigation.back();
-                self.scroll_to_focus();
-                if self.navigation.route() == &Route::Home {
-                    self.maybe_match_focused_media(window, cx);
-                }
-                cx.notify();
             }
             cx.stop_propagation();
             return true;
@@ -543,9 +460,7 @@ impl Home {
     pub(crate) fn render_overlay(
         &self,
         live_accent: [f32; 3],
-        live_shadow: [f32; 3],
         route_entrance: f32,
-        window: &Window,
         cx: &Context<Self>,
     ) -> Option<gpui::Div> {
         match self.navigation.route() {
@@ -599,8 +514,7 @@ impl Home {
                                             ) {
                                                 home.overlay =
                                                     OverlayState::AppActions { selected: index };
-                                                home.select_press = Some((
-                                                    Instant::now(),
+                                                home.press.ensure(PressTarget::Home(
                                                     home.navigation.focus().clone(),
                                                 ));
                                                 home.activate_pressed(window, cx);
@@ -621,7 +535,7 @@ impl Home {
                 let options = self.media_context_actions(&origin);
                 let (eyebrow, title) = match &origin {
                     Focus::Shelf { item: Some(id), .. } => {
-                        if let Some(listing) = self.listings.get(id) {
+                        if let Some(listing) = self.listings.entries.get(id) {
                             (listing.publisher.to_uppercase(), listing.title.clone())
                         } else if let Some(item) = self.watchlist_item_by_id(id) {
                             let eyebrow = match item {
@@ -678,118 +592,6 @@ impl Home {
                                     },
                                 )
                             })),
-                    ),
-                )
-            }
-            Route::MoveFavorite(id) => {
-                let (draft, scroll) = match &self.overlay {
-                    OverlayState::MoveFavorite { draft, scroll, .. } => {
-                        (draft.clone(), scroll.clone())
-                    }
-                    _ => (self.launcher.favorite_order(), ScrollHandle::new()),
-                };
-                let visible: Vec<_> = draft
-                    .ids()
-                    .iter()
-                    .filter_map(|app| self.launcher.app(app))
-                    .collect();
-                let label = self
-                    .launcher
-                    .app(id)
-                    .map_or("App unavailable", |app| app.label.as_str())
-                    .to_owned();
-                let subtitle = draft.visible_position(&self.launcher, id).map_or_else(
-                    || "Left and Right reorder · Back cancels".into(),
-                    |position| {
-                        format!(
-                            "Position {position} of {}   ·   Left / Right to move   ·   Back cancels",
-                            visible.len()
-                        )
-                    },
-                );
-                Some(
-                    settings::modal_scrim(route_entrance).child(
-                        settings::modal_dialog_frame(44.0, route_entrance)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(rems(0.15))
-                                    .child(
-                                        div()
-                                            .text_size(rems(0.7))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(AmbientPalette::to_rgb_u32(
-                                                live_accent,
-                                            )))
-                                            .child("REORDER FAVORITES"),
-                                    )
-                                    .child(settings::panel_heading(&label))
-                                    .child(
-                                        div()
-                                            .text_size(rems(0.8125))
-                                            .text_color(rgb(0x9ca6b6))
-                                            .child(subtitle),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("move-favorites")
-                                    .flex()
-                                    .gap(rems(layout::SHELF_CARD_GAP_REM))
-                                    .py(rems(0.75))
-                                    .px(rems(0.4))
-                                    .overflow_x_scroll()
-                                    .track_scroll(&scroll)
-                                    .children(visible.into_iter().map(|app| {
-                                        let highlighted = app.id == *id;
-                                        let art = self.app_artwork.get(&app.id);
-                                        let kind = if art.is_some_and(|a| a.banner) {
-                                            CardKind::AppBanner
-                                        } else {
-                                            CardKind::App
-                                        };
-                                        let icon = art.map(|a| ImageSource::Image(a.image.clone()));
-                                        card(
-                                            &app.label,
-                                            highlighted,
-                                            kind,
-                                            icon,
-                                            None,
-                                            None,
-                                            if highlighted { 1.0 } else { 0.0 },
-                                            live_shadow,
-                                            window.rem_size().as_f32(),
-                                            window.scale_factor().max(1.0),
-                                        )
-                                    })),
-                            )
-                            .child(
-                                div().flex().child(modal_button(
-                                    "Save order",
-                                    true,
-                                    div()
-                                        .px(rems(1.25))
-                                        .py(rems(0.55))
-                                        .rounded_full()
-                                        .bg(rgb(0xf4f2ee))
-                                        .text_color(rgb(crate::theme::BASE_BACKGROUND))
-                                        .text_size(rems(0.875))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child("Save order"),
-                                    cx,
-                                    |home, window, cx| {
-                                        if matches!(home.navigation.route(), Route::MoveFavorite(_))
-                                        {
-                                            home.select_press = Some((
-                                                Instant::now(),
-                                                home.navigation.focus().clone(),
-                                            ));
-                                            home.activate_pressed(window, cx);
-                                        }
-                                    },
-                                )),
-                            ),
                     ),
                 )
             }

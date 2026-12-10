@@ -84,9 +84,10 @@ pub(crate) struct SearchState {
     pub(crate) tmdb_error: Option<String>,
     pub(crate) tmdb_task: Option<gpui::Task<()>>,
     pub(crate) selected: Option<SearchSelection>,
-    pub(crate) press: Option<Instant>,
     pub(crate) context_menu: Option<SearchContextMenu>,
     pub(crate) scroll: ScrollHandle,
+    pub(crate) cached_groups: Vec<SearchGroup>,
+    pub(crate) cache_valid: bool,
 }
 
 #[derive(Clone)]
@@ -291,14 +292,16 @@ impl Home {
         self.global_search.tmdb_results.clear();
         self.global_search.tmdb_loading = false;
         self.global_search.tmdb_error = None;
+        self.invalidate_search_cache();
         self.global_search.selected = None;
-        self.global_search.press = None;
+        self.cancel_long_press();
+        self.press.cancel();
         self.global_search.context_menu = None;
         self.global_search.scroll.scroll_to_item(0);
         self.global_search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.navigation.open(Route::Search);
-        self.route_transition = Some(Instant::now());
+        self.motion.route_transition = Some(Instant::now());
         self.global_search_input
             .read(cx)
             .focus_handle(cx)
@@ -313,10 +316,12 @@ impl Home {
         }
         self.global_search.query = query.clone();
         self.global_search.selected = None;
-        self.global_search.press = None;
+        self.cancel_long_press();
+        self.press.cancel();
         self.global_search.context_menu = None;
         self.global_search.tmdb_task = None;
         self.global_search.tmdb_error = None;
+        self.invalidate_search_cache();
 
         let trimmed = query.trim().to_owned();
         if trimmed.chars().count() < 2 {
@@ -365,28 +370,10 @@ impl Home {
                     let q = query_for_task.clone();
                     runtime
                         .spawn(async move {
-                            let options_raw =
-                                tokio::task::spawn_blocking(crate::android::catalog_options)
-                                    .await
-                                    .ok()
-                                    .and_then(Result::ok);
-                            let Some(options_raw) = options_raw else {
-                                return Err("Could not read TMDB settings".to_owned());
-                            };
-                            #[derive(serde::Deserialize)]
-                            struct Opts {
-                                token: String,
-                                language: String,
-                            }
-                            let Ok(opts) = serde_json::from_str::<Opts>(&options_raw) else {
-                                return Err("Could not parse TMDB settings".to_owned());
-                            };
-                            let Some(client) =
-                                screenroom_media::tmdb::Tmdb::new(&opts.token, &opts.language)
-                                    .map_err(|_| "Could not initialize TMDB".to_owned())?
-                            else {
-                                return Err("TMDB access token is not configured".to_owned());
-                            };
+                            let client = crate::catalog::tmdb_client()
+                                .await
+                                .map_err(str::to_owned)?
+                                .ok_or_else(|| "TMDB access token is not configured".to_owned())?;
                             client
                                 .search_multi(&q, 12)
                                 .await
@@ -410,6 +397,7 @@ impl Home {
                                 home.global_search.tmdb_error = Some(err);
                             }
                         }
+                        home.invalidate_search_cache();
                         cx.notify();
                     }
                 });
@@ -418,23 +406,30 @@ impl Home {
         }
     }
 
-    pub(crate) fn search_groups(&self, cx: &Context<Self>) -> Vec<SearchGroup> {
-        let query = self.global_search_input.read(cx).value();
-        let apps: Vec<TvApp> = self.launcher.matching_apps(&query).cloned().collect();
-        collect_search_groups(
-            &query,
-            &self.global_search.tmdb_results,
-            &self.preferences,
-            &self.listings,
-            apps,
-            |pkg| self.launcher.app(pkg).is_some(),
-        )
+    pub(crate) fn invalidate_search_cache(&mut self) {
+        self.global_search.cache_valid = false;
     }
 
-    fn selected_search_item(&self, cx: &Context<Self>) -> Option<SearchResultItem> {
+    pub(crate) fn ensure_search_groups(&mut self, cx: &Context<Self>) -> &[SearchGroup] {
+        if !self.global_search.cache_valid {
+            let query = self.global_search_input.read(cx).value();
+            let apps: Vec<TvApp> = self.launcher.matching_apps(&query).cloned().collect();
+            self.global_search.cached_groups = collect_search_groups(
+                &query,
+                &self.global_search.tmdb_results,
+                &self.preferences,
+                &self.listings.entries,
+                apps,
+                |pkg| self.launcher.app(pkg).is_some(),
+            );
+            self.global_search.cache_valid = true;
+        }
+        &self.global_search.cached_groups
+    }
+
+    fn selected_search_item(&mut self, cx: &Context<Self>) -> Option<SearchResultItem> {
         let sel = self.global_search.selected?;
-        let groups = self.search_groups(cx);
-        groups
+        self.ensure_search_groups(cx)
             .get(sel.group)
             .and_then(|g| g.items.get(sel.item))
             .cloned()
@@ -610,7 +605,7 @@ impl Home {
                 self.open_catalog_details(id, entry, listing, window, cx);
             }
             SearchContextAction::LaunchListing { id, .. } => {
-                if let Some(_listing) = self.listings.get(&id) {
+                if let Some(_listing) = self.listings.entries.get(&id) {
                     #[cfg(target_os = "android")]
                     crate::android::launch_listing(_listing);
                     #[cfg(not(target_os = "android"))]
@@ -650,7 +645,7 @@ impl Home {
                 } else if let Some(item) = item {
                     self.preferences.add_to_watchlist(item);
                 }
-                self.apply_settings(window, cx);
+                self.apply_library(window, cx);
             }
             SearchContextAction::ToggleHide { hidden, key } => {
                 if hidden {
@@ -658,7 +653,7 @@ impl Home {
                 } else {
                     self.preferences.hide_media(key);
                 }
-                self.apply_settings(window, cx);
+                self.apply_library(window, cx);
             }
         }
         cx.notify();
@@ -705,11 +700,11 @@ impl Home {
         match key {
             "escape" => {
                 self.cancel_long_press();
-                self.global_search.press = None;
+                self.press.cancel();
                 if input_focused {
                     let lengths: Vec<usize> = self
-                        .search_groups(cx)
-                        .into_iter()
+                        .ensure_search_groups(cx)
+                        .iter()
                         .map(|g| g.items.len())
                         .collect();
                     self.global_search.selected = move_search_selection(None, &lengths, "down");
@@ -728,10 +723,10 @@ impl Home {
             }
             "up" | "down" | "left" | "right" => {
                 self.cancel_long_press();
-                self.global_search.press = None;
+                self.press.cancel();
                 let lengths: Vec<usize> = self
-                    .search_groups(cx)
-                    .into_iter()
+                    .ensure_search_groups(cx)
+                    .iter()
                     .map(|g| g.items.len())
                     .collect();
                 let next = move_search_selection(self.global_search.selected, &lengths, key);
@@ -748,14 +743,12 @@ impl Home {
                 true
             }
             "enter" => {
-                if !event.is_held && self.global_search.press.is_none() {
-                    self.global_search.press = Some(Instant::now());
+                if !event.is_held && self.press.begin(crate::PressTarget::Search) {
                     if let Some(item) = self.selected_search_item(cx) {
                         self.schedule_long_press(window, cx, move |home, window, cx| {
-                            if home.global_search.press.take().is_some()
+                            if home.press.fire_long_press(&crate::PressTarget::Search)
                                 && home.navigation.route() == &Route::Search
                             {
-                                home.suppress_enter_until_up = true;
                                 home.activate_search_item(item, true, window, cx);
                             }
                         });
@@ -768,10 +761,6 @@ impl Home {
     }
 
     pub(crate) fn search_key_up(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.cancel_long_press();
-        if self.global_search.press.take().is_none() {
-            return false;
-        }
         if let Some(item) = self.selected_search_item(cx) {
             self.activate_search_item(item, false, window, cx);
         } else {
@@ -785,14 +774,15 @@ impl Home {
     }
 
     pub(crate) fn render_search(
-        &self,
+        &mut self,
         live_accent: [f32; 3],
         live_glow: [f32; 3],
         route_entrance: f32,
         cx: &Context<Self>,
     ) -> gpui::Div {
         let accent = AmbientPalette::to_rgb_u32(live_accent);
-        let groups = self.search_groups(cx);
+        let _ = self.ensure_search_groups(cx);
+        let groups = &self.global_search.cached_groups;
         let query_trimmed = self.global_search.query.trim();
 
         let body = if query_trimmed.is_empty() {
@@ -859,7 +849,7 @@ impl Home {
                             .child(err.clone()),
                     )
                 })
-                .children(groups.into_iter().enumerate().map(|(g_idx, group)| {
+                .children(groups.iter().enumerate().map(|(g_idx, group)| {
                     div()
                         .flex()
                         .flex_col()
@@ -872,14 +862,14 @@ impl Home {
                                 .child(group.title),
                         )
                         .child(div().flex().flex_wrap().gap(rems(0.75)).children(
-                            group.items.into_iter().enumerate().map(|(i_idx, item)| {
+                            group.items.iter().enumerate().map(|(i_idx, item)| {
                                 let focused = self.global_search.selected
                                     == Some(SearchSelection {
                                         group: g_idx,
                                         item: i_idx,
                                     });
-                                let card_el = self.render_search_card(&item, focused, accent);
-                                let label = match &item {
+                                let card_el = self.render_search_card(item, focused, accent);
+                                let label = match item {
                                     SearchResultItem::Tmdb { entry, .. } => entry.title.clone(),
                                     SearchResultItem::Channel { title, .. } => title.clone(),
                                     SearchResultItem::App { app } => app.label.clone(),

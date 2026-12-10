@@ -47,9 +47,37 @@ static MATCH_CACHE: LazyLock<Mutex<Option<MatchCache>>> = LazyLock::new(|| Mutex
 
 #[cfg(target_os = "android")]
 #[derive(Deserialize)]
-struct Options {
-    token: String,
-    language: String,
+pub(crate) struct CatalogOptions {
+    pub(crate) token: String,
+    pub(crate) language: String,
+}
+
+#[cfg(target_os = "android")]
+static TMDB_CLIENT: std::sync::Mutex<Option<Option<Tmdb>>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "android")]
+pub(crate) async fn tmdb_client() -> Result<Option<Tmdb>, &'static str> {
+    {
+        let guard = TMDB_CLIENT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = guard.as_ref() {
+            return Ok(cached.clone());
+        }
+    }
+    let options = tokio::task::spawn_blocking(|| {
+        serde_json::from_str::<CatalogOptions>(&android::catalog_options().ok()?).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .ok_or("Could not read TMDB settings")?;
+    let client =
+        Tmdb::new(&options.token, &options.language).map_err(|_| "Could not initialize TMDB")?;
+    let mut guard = TMDB_CLIENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok(guard.get_or_insert(client).clone())
 }
 
 #[cfg(target_os = "android")]
@@ -413,7 +441,11 @@ impl Home {
         {
             let _ = cx;
             let Some(entry) = self.catalog.details_entry.as_ref() else {
-                return (self.artwork.clone(), None, self.earth_palette);
+                return (
+                    self.backdrop.artwork.clone(),
+                    None,
+                    self.backdrop.earth_palette,
+                );
             };
             let backdrop = Request::new(entry.hero_artwork(), true);
             let viewport = window.viewport_size();
@@ -423,7 +455,9 @@ impl Home {
                 None
             };
             let backdrop_resolved = backdrop.and_then(|request| {
-                if let Some((image, palette)) = self.media_artwork.image_with_palette(&request) {
+                if let Some((image, palette)) =
+                    self.android.media_artwork.image_with_palette(&request)
+                {
                     Some((ImageSource::Render(image), palette))
                 } else {
                     self.request_artwork(request, window, cx);
@@ -431,7 +465,7 @@ impl Home {
                 }
             });
             let poster = poster.and_then(|request| {
-                if let Some(image) = self.media_artwork.image(&request) {
+                if let Some(image) = self.android.media_artwork.image(&request) {
                     Some(ImageSource::Render(image))
                 } else {
                     self.request_artwork(request, window, cx);
@@ -439,12 +473,13 @@ impl Home {
                 }
             });
             let (backdrop_img, palette) = match backdrop_resolved {
-                Some((image, palette)) => (image, palette.unwrap_or(self.earth_palette)),
+                Some((image, palette)) => (image, palette.unwrap_or(self.backdrop.earth_palette)),
                 None => (
-                    self.artwork.clone(),
-                    self.media_artwork
+                    self.backdrop.artwork.clone(),
+                    self.android
+                        .media_artwork
                         .displayed_hero_palette()
-                        .unwrap_or(self.earth_palette),
+                        .unwrap_or(self.backdrop.earth_palette),
                 ),
             };
             (backdrop_img, poster, palette)
@@ -453,24 +488,33 @@ impl Home {
         {
             let _ = cx;
             let Some(entry) = self.catalog.details_entry.as_ref() else {
-                return (self.artwork.clone(), None, self.earth_palette);
+                return (
+                    self.backdrop.artwork.clone(),
+                    None,
+                    self.backdrop.earth_palette,
+                );
             };
             let id = entry_id(entry);
             let (backdrop_img, palette) = self
+                .backdrop
                 .demo_heroes
                 .get(&id)
                 .cloned()
-                .unwrap_or_else(|| (self.artwork.clone(), self.earth_palette));
+                .unwrap_or_else(|| (self.backdrop.artwork.clone(), self.backdrop.earth_palette));
             let viewport = window.viewport_size();
             let poster = (viewport.width >= px(740.0) && viewport.height >= px(390.0))
-                .then(|| self.demo_tiles.get(&id).cloned())
+                .then(|| self.backdrop.demo_tiles.get(&id).cloned())
                 .flatten();
             (backdrop_img, poster, palette)
         }
         #[cfg(not(any(target_os = "android", target_os = "linux")))]
         {
             let _ = (window, cx);
-            (self.artwork.clone(), None, self.earth_palette)
+            (
+                self.backdrop.artwork.clone(),
+                None,
+                self.backdrop.earth_palette,
+            )
         }
     }
 
@@ -569,23 +613,18 @@ impl Home {
 
             let (updates, receiver) = async_channel::unbounded();
             let request = AbortOnDropHandle::new(runtime.spawn(async move {
-                let options = tokio::task::spawn_blocking(|| {
-                    serde_json::from_str::<Options>(&android::catalog_options().ok()?).ok()
-                })
-                .await
-                .ok()
-                .flatten()
-                .ok_or("Could not read TMDB settings")?;
+                let client = tmdb_client().await?;
+                let language = client.as_ref().map_or("en-US", Tmdb::language).to_owned();
                 let cache_dir = android::tmdb_cache_dir();
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_err(|_| "Could not read the system clock")?
                     .as_secs();
-                let key = row_cache_key(&spec, &options.language);
+                let key = row_cache_key(&spec, &language);
 
                 if let (Some(dir), Some(specs)) = (&cache_dir, prune_specs) {
                     let dir = dir.clone();
-                    let lang = options.language.clone();
+                    let lang = language.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         let active: HashSet<String> =
                             specs.iter().map(|s| row_cache_key(s, &lang)).collect();
@@ -614,9 +653,7 @@ impl Home {
                     return Ok(());
                 }
 
-                let Some(client) = Tmdb::new(&options.token, &options.language)
-                    .map_err(|_| "Could not initialize TMDB")?
-                else {
+                let Some(client) = client else {
                     return Err("Set TMDB_ACCESS_TOKEN in the repository .env and rebuild");
                 };
 
@@ -627,7 +664,7 @@ impl Home {
                 let _ = updates.try_send(RowUpdate::Live(entries.clone()));
 
                 if let Some(dir) = cache_dir {
-                    let lang = options.language;
+                    let lang = language;
                     let _ = tokio::task::spawn_blocking(move || {
                         let _ = RowCache::write(&dir, &key, &lang, &entries, now);
                     })
@@ -690,7 +727,7 @@ impl Home {
         cx: &mut Context<Self>,
     ) {
         self.navigation.open(Route::Details(id.clone()));
-        self.route_transition = Some(Instant::now());
+        self.motion.route_transition = Some(Instant::now());
         self.catalog.close();
         self.catalog.details_entry = Some(entry.clone());
         self.catalog.details_listing = listing;
@@ -706,12 +743,7 @@ impl Home {
             cx.notify();
             let Ok(runtime) = &*MEDIA_RUNTIME else { return };
             let request = AbortOnDropHandle::new(runtime.spawn(async move {
-                let options = tokio::task::spawn_blocking(|| {
-                    serde_json::from_str::<Options>(&android::catalog_options().ok()?).ok()
-                })
-                .await
-                .ok()??;
-                let client = Tmdb::new(&options.token, &options.language).ok()??;
+                let client = tmdb_client().await.ok()??;
                 client.details(&entry).await.ok()
             }));
             self.catalog.details_task = Some(cx.spawn_in(window, async move |home, cx| {
@@ -767,28 +799,38 @@ impl MatchTarget {
 }
 
 #[cfg(target_os = "android")]
-async fn match_options() -> Option<Options> {
-    tokio::task::spawn_blocking(|| {
-        serde_json::from_str::<Options>(&android::catalog_options().ok()?).ok()
-    })
-    .await
-    .ok()?
+static MATCH_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "android")]
+pub(crate) fn reset_match_cache() {
+    if let Ok(mut guard) = MATCH_CACHE.try_lock() {
+        *guard = Some(MatchCache::default());
+        return;
+    }
+    if let Ok(runtime) = &*MEDIA_RUNTIME {
+        runtime.spawn(async {
+            *MATCH_CACHE.lock().await = Some(MatchCache::default());
+        });
+    }
 }
 
 #[cfg(target_os = "android")]
-async fn match_cache() -> tokio::sync::MutexGuard<'static, Option<MatchCache>> {
-    let mut cache = MATCH_CACHE.lock().await;
-    if cache.is_none() {
-        let saved = tokio::task::spawn_blocking(|| {
-            android::read_catalog_matches()
-                .and_then(|value| serde_json::from_str::<MatchCache>(&value).ok())
-                .unwrap_or_default()
-        })
-        .await
-        .unwrap_or_default();
-        *cache = Some(saved);
+async fn ensure_match_cache() {
+    {
+        let cache = MATCH_CACHE.lock().await;
+        if cache.is_some() {
+            return;
+        }
     }
-    cache
+    let saved = tokio::task::spawn_blocking(|| {
+        android::read_catalog_matches()
+            .and_then(|value| serde_json::from_str::<MatchCache>(&value).ok())
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    let mut cache = MATCH_CACHE.lock().await;
+    cache.get_or_insert(saved);
 }
 
 #[cfg(target_os = "android")]
@@ -799,6 +841,7 @@ impl Home {
         }
         let targets: Vec<_> = self
             .listings
+            .entries
             .values()
             .filter_map(MatchTarget::for_listing)
             .collect();
@@ -807,13 +850,11 @@ impl Home {
             return;
         };
         let request = AbortOnDropHandle::new(runtime.spawn(async move {
-            let Some(options) = match_options().await else {
+            let Some(client) = tmdb_client().await.ok().flatten() else {
                 return HashMap::new();
             };
-            if options.token.trim().is_empty() {
-                return HashMap::new();
-            }
-            let cache = match_cache().await;
+            ensure_match_cache().await;
+            let cache = MATCH_CACHE.lock().await;
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -824,7 +865,7 @@ impl Home {
                     let entry =
                         cache
                             .as_ref()?
-                            .cached_entry(&target.query(), &options.language, now)?;
+                            .cached_entry(&target.query(), client.language(), now)?;
                     Some((target.id, entry.clone()))
                 })
                 .collect()
@@ -833,7 +874,7 @@ impl Home {
             let matches = request.await.unwrap_or_default();
             let _ = cx.update(|window, cx| {
                 let _ = home.update(cx, |home, cx| {
-                    home.media_artwork.invalidate_requests();
+                    home.android.media_artwork.invalidate_requests();
                     home.catalog.artwork_matches = matches;
                     home.catalog.cached_matches_loaded = true;
                     home.catalog.cached_matches_task = None;
@@ -855,6 +896,7 @@ impl Home {
         let target = match self.navigation.focus() {
             Focus::Shelf { item: Some(id), .. } if self.navigation.route() == &Route::Home => self
                 .listings
+                .entries
                 .get(id)
                 .filter(|item| self.catalog.matched_artwork(&item.id).is_none())
                 .and_then(MatchTarget::for_listing),
@@ -871,24 +913,35 @@ impl Home {
         let request_target = target.clone();
         let request = AbortOnDropHandle::new(runtime.spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let options = match_options().await?;
-            let mut shared_cache = match_cache().await;
-            let cache = shared_cache.as_mut()?;
-            let revision = cache.revision();
-            let client = Tmdb::new(&options.token, &options.language).ok()??;
+            let client = tmdb_client().await.ok()??;
             let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
             let query = request_target.query();
-            let result = client.match_entry(&query, cache, now, true).await.ok()?;
-            if cache.revision() != revision {
-                // Keep saves in mutation order even if focus cancels this request.
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Some(cache) = shared_cache.as_ref()
-                        && let Ok(payload) = serde_json::to_string(cache)
-                    {
-                        android::save_catalog_matches(&payload);
-                    }
-                })
-                .await;
+            ensure_match_cache().await;
+            {
+                let cache = MATCH_CACHE.lock().await;
+                if let Some(cached) = cache
+                    .as_ref()
+                    .and_then(|cache| cache.lookup(&query, client.language(), now))
+                {
+                    return cached;
+                }
+            }
+            let result = client.fetch_match(&query).await.ok()?;
+            let payload = {
+                let mut guard = MATCH_CACHE.lock().await;
+                let cache = guard.as_mut()?;
+                cache.record(&query, client.language(), now, result.clone());
+                serde_json::to_string(cache).ok()
+            };
+            if let Some(payload) = payload {
+                // Run detached so focus changes cannot cancel a pending disk save
+                // after the in-memory cache was mutated.
+                tokio::task::spawn_blocking(move || {
+                    let _save_guard = MATCH_SAVE_LOCK
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    android::save_catalog_matches(&payload);
+                });
             }
             result
         }));
@@ -897,7 +950,9 @@ impl Home {
             let _ = home.update(cx, |home, cx| {
                 if home.catalog.match_target.as_ref() == Some(&target) {
                     if let Some(entry) = result {
-                        home.media_artwork.invalidate_listing_requests(&target.id);
+                        home.android
+                            .media_artwork
+                            .invalidate_listing_requests(&target.id);
                         home.catalog.artwork_matches.insert(target.id, entry);
                     }
                     home.catalog.match_task = None;

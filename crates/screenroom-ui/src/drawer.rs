@@ -10,12 +10,11 @@ use screenroom_core::{
     navigation::{Direction, Route},
 };
 
-use crate::{AppArtwork, Home, layout, settings, shelves::focus_ring};
+use crate::{AppArtwork, Home, PressTarget, layout, settings, shelves::focus_ring};
 
 #[derive(Default)]
 pub(crate) struct DrawerState {
     pub(crate) selection: Option<String>,
-    pub(crate) press: Option<(Instant, String)>,
     pub(crate) scroll: ScrollHandle,
 }
 
@@ -175,7 +174,8 @@ impl Home {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.drawer.press = None;
+        self.cancel_long_press();
+        self.press.cancel();
         self.drawer.scroll.scroll_to_item(0);
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
@@ -185,7 +185,7 @@ impl Home {
             .next()
             .map(|app| app.id.clone());
         self.navigation.open(route);
-        self.route_transition = Some(Instant::now());
+        self.motion.route_transition = Some(Instant::now());
         cx.notify();
     }
 
@@ -237,9 +237,7 @@ impl Home {
 
     pub(crate) fn toggle_all_apps(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_long_press();
-        self.suppress_enter_until_up = false;
-        self.select_press = None;
-        self.drawer.press = None;
+        self.press.reset();
         self.overlay = crate::modals::OverlayState::None;
         if self.navigation.route() == &Route::AppDrawer {
             self.navigation.home();
@@ -270,7 +268,7 @@ impl Home {
                     return false;
                 }
                 self.cancel_long_press();
-                self.drawer.press = None;
+                self.press.cancel();
                 let direction = match key {
                     "up" => Direction::Up,
                     "down" => Direction::Down,
@@ -284,21 +282,16 @@ impl Home {
                     return false;
                 }
                 if !event.is_held
-                    && self.drawer.press.is_none()
                     && let Some(id) = self.drawer.selection.clone()
+                    && self.press.begin(PressTarget::Drawer(id.clone()))
                 {
-                    self.drawer.press = Some((Instant::now(), id.clone()));
+                    let expected = PressTarget::Drawer(id.clone());
                     self.schedule_long_press(window, cx, move |home, _window, cx| {
-                        if home
-                            .drawer
-                            .press
-                            .take()
-                            .is_some_and(|(_, pressed)| pressed == id)
+                        if home.press.fire_long_press(&expected)
                             && home.drawer_open()
                             && home.drawer.selection.as_ref() == Some(&id)
                             && home.launcher.matches(&home.search.read(cx).value(), &id)
                         {
-                            home.suppress_enter_until_up = true;
                             home.open_app_actions(id, cx);
                         }
                     });
@@ -306,7 +299,7 @@ impl Home {
             }
             "escape" => {
                 self.cancel_long_press();
-                self.drawer.press = None;
+                self.press.cancel();
                 if self.search.read(cx).focus_handle(cx).is_focused(window) {
                     self.move_drawer_focus(Direction::Down, window, cx);
                     self.keyboard_focus.focus(window, cx);

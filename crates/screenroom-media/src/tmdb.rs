@@ -1,17 +1,18 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::Write as _,
     path::Path,
     sync::{
-        Mutex,
+        LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures_util::{StreamExt, stream};
 use reqwest::{Client, Url};
+use screenroom_core::library::WatchlistItem;
 pub use screenroom_core::rows::{TmdbMediaType, TmdbPreset, TmdbRowSpec, TmdbSortOrder};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
@@ -89,6 +90,55 @@ impl Entry {
     }
 }
 
+pub fn watchlist_tile_artwork(item: &WatchlistItem) -> Option<String> {
+    let WatchlistItem::Tmdb {
+        card_backdrop_path,
+        backdrop_path,
+        poster_path,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    card_backdrop_path
+        .as_deref()
+        .filter(|path| valid_image(path))
+        .map(|path| format!("https://image.tmdb.org/t/p/w780{path}"))
+        .or_else(|| {
+            backdrop_path
+                .as_deref()
+                .filter(|path| valid_image(path))
+                .map(|path| format!("https://image.tmdb.org/t/p/w780{path}"))
+        })
+        .or_else(|| {
+            poster_path
+                .as_deref()
+                .filter(|path| valid_image(path))
+                .map(|path| format!("https://image.tmdb.org/t/p/w342{path}"))
+        })
+}
+
+pub fn watchlist_hero_artwork(item: &WatchlistItem) -> Option<String> {
+    let WatchlistItem::Tmdb {
+        backdrop_path,
+        card_backdrop_path,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    backdrop_path
+        .as_deref()
+        .filter(|path| valid_image(path))
+        .map(|path| format!("https://image.tmdb.org/t/p/w1280{path}"))
+        .or_else(|| {
+            card_backdrop_path
+                .as_deref()
+                .filter(|path| valid_image(path))
+                .map(|path| format!("https://image.tmdb.org/t/p/w1280{path}"))
+        })
+}
+
 pub struct Query<'a> {
     pub title: &'a str,
     pub kind: Option<Kind>,
@@ -123,6 +173,7 @@ pub struct Details {
     pub trailer_key: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct Tmdb {
     http: Client,
     base: Url,
@@ -196,19 +247,13 @@ impl Tmdb {
         Ok(entries)
     }
 
-    pub async fn match_entry(
-        &self,
-        query: &Query<'_>,
-        cache: &mut MatchCache,
-        now: u64,
-        allow_network: bool,
-    ) -> Result<Option<Entry>, Error> {
+    pub fn language(&self) -> &str {
+        &self.language
+    }
+
+    pub async fn fetch_match(&self, query: &Query<'_>) -> Result<Option<Entry>, Error> {
         let normalized = normalize(query.title);
-        let key = query.cache_key(&normalized, &self.language);
-        if let Some(record) = cache.records.get(&key).filter(|record| now < record.until) {
-            return Ok(record.entry.clone());
-        }
-        if !allow_network || normalized.is_empty() {
+        if normalized.is_empty() {
             return Ok(None);
         }
         let candidates = if let (Some(kind), Some(id)) = (query.kind, query.tmdb_id) {
@@ -251,25 +296,24 @@ impl Tmdb {
         if let Some(matched) = entry.as_mut() {
             matched.card_backdrop_path = self.card_backdrop(matched).await;
         }
-        cache.revision += 1;
-        cache.records.retain(|_, record| record.until > now);
-        let ttl = if entry.is_some() { MATCH_TTL } else { MISS_TTL };
-        cache.records.insert(
-            key,
-            MatchRecord {
-                until: now.saturating_add(ttl),
-                entry: entry.clone(),
-            },
-        );
-        let mut keys: Vec<_> = cache
-            .records
-            .iter()
-            .map(|(key, value)| (key.clone(), value.until))
-            .collect();
-        keys.sort_by_key(|(_, until)| std::cmp::Reverse(*until));
-        for (key, _) in keys.into_iter().skip(256) {
-            cache.records.remove(&key);
+        Ok(entry)
+    }
+
+    pub async fn match_entry(
+        &self,
+        query: &Query<'_>,
+        cache: &mut MatchCache,
+        now: u64,
+        allow_network: bool,
+    ) -> Result<Option<Entry>, Error> {
+        if let Some(cached) = cache.lookup(query, &self.language, now) {
+            return Ok(cached);
         }
+        if !allow_network || normalize(query.title).is_empty() {
+            return Ok(None);
+        }
+        let entry = self.fetch_match(query).await?;
+        cache.record(query, &self.language, now, entry.clone());
         Ok(entry)
     }
 
@@ -351,10 +395,28 @@ impl Tmdb {
 
     async fn filter_digital_movies(&self, entries: Vec<Entry>) -> Vec<Entry> {
         let checks = stream::iter(entries.into_iter().map(|entry| async move {
-            let available = self
-                .get::<Offers>(&["movie", &entry.id.to_string(), "watch", "providers"], &[])
-                .await
-                .is_ok_and(|offers| offers.has_digital_offer());
+            let now = Instant::now();
+            let cached = DIGITAL_OFFER_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_at(entry.id, now);
+            let available = match cached {
+                Some(available) => available,
+                None => match self
+                    .get::<Offers>(&["movie", &entry.id.to_string(), "watch", "providers"], &[])
+                    .await
+                {
+                    Ok(offers) => {
+                        let available = offers.has_digital_offer();
+                        DIGITAL_OFFER_CACHE
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert_at(entry.id, available, Instant::now(), DIGITAL_OFFER_CAP);
+                        available
+                    }
+                    Err(_) => false,
+                },
+            };
             available.then_some(entry)
         }))
         .buffered(5)
@@ -363,6 +425,46 @@ impl Tmdb {
         checks.into_iter().flatten().collect()
     }
 }
+
+const DIGITAL_OFFER_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const DIGITAL_OFFER_CAP: usize = 1024;
+
+#[derive(Default)]
+struct DigitalOfferCache {
+    entries: HashMap<u64, (Instant, bool)>,
+}
+
+impl DigitalOfferCache {
+    fn get_at(&mut self, movie_id: u64, now: Instant) -> Option<bool> {
+        let &(recorded_at, available) = self.entries.get(&movie_id)?;
+        if now.saturating_duration_since(recorded_at) < DIGITAL_OFFER_TTL {
+            Some(available)
+        } else {
+            self.entries.remove(&movie_id);
+            None
+        }
+    }
+
+    fn insert_at(&mut self, movie_id: u64, available: bool, now: Instant, cap: usize) {
+        self.entries.retain(|_, (recorded_at, _)| {
+            now.saturating_duration_since(*recorded_at) < DIGITAL_OFFER_TTL
+        });
+        if self.entries.len() >= cap
+            && !self.entries.contains_key(&movie_id)
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (recorded_at, _))| *recorded_at)
+                .map(|(id, _)| *id)
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(movie_id, (now, available));
+    }
+}
+
+static DIGITAL_OFFER_CACHE: LazyLock<Mutex<DigitalOfferCache>> =
+    LazyLock::new(|| Mutex::new(DigitalOfferCache::default()));
 
 fn multi_search_entries(results: Titles, limit: usize) -> Vec<Entry> {
     let mut seen = HashSet::new();
@@ -673,6 +775,37 @@ impl MatchCache {
             .filter(|record| now < record.until)?
             .entry
             .as_ref()
+    }
+
+    pub fn lookup(&self, query: &Query<'_>, language: &str, now: u64) -> Option<Option<Entry>> {
+        let key = query.cache_key(&normalize(query.title), language);
+        self.records
+            .get(&key)
+            .filter(|record| now < record.until)
+            .map(|record| record.entry.clone())
+    }
+
+    pub fn record(&mut self, query: &Query<'_>, language: &str, now: u64, entry: Option<Entry>) {
+        let key = query.cache_key(&normalize(query.title), language);
+        self.revision += 1;
+        self.records.retain(|_, record| record.until > now);
+        let ttl = if entry.is_some() { MATCH_TTL } else { MISS_TTL };
+        self.records.insert(
+            key,
+            MatchRecord {
+                until: now.saturating_add(ttl),
+                entry,
+            },
+        );
+        let mut keys: Vec<_> = self
+            .records
+            .iter()
+            .map(|(key, value)| (key.clone(), value.until))
+            .collect();
+        keys.sort_by_key(|(_, until)| std::cmp::Reverse(*until));
+        for (key, _) in keys.into_iter().skip(256) {
+            self.records.remove(&key);
+        }
     }
 }
 
@@ -1480,5 +1613,27 @@ mod tests {
             watch_providers: vec![8],
             ..TmdbRowSpec::default()
         }));
+    }
+
+    #[test]
+    fn digital_offer_cache_serves_hits_expires_and_evicts() {
+        let mut cache = DigitalOfferCache::default();
+        let t0 = Instant::now();
+        cache.insert_at(10, true, t0, 2);
+        cache.insert_at(20, false, t0 + Duration::from_secs(10), 2);
+
+        assert_eq!(cache.get_at(10, t0 + Duration::from_secs(60)), Some(true));
+        assert_eq!(cache.get_at(20, t0 + Duration::from_secs(60)), Some(false));
+
+        // Adding a 3rd entry at cap=2 evicts oldest (10).
+        cache.insert_at(30, true, t0 + Duration::from_secs(20), 2);
+        assert_eq!(cache.get_at(10, t0 + Duration::from_secs(60)), None);
+        assert_eq!(cache.get_at(30, t0 + Duration::from_secs(60)), Some(true));
+
+        // Expires after 6h TTL.
+        assert_eq!(
+            cache.get_at(30, t0 + DIGITAL_OFFER_TTL + Duration::from_secs(21)),
+            None
+        );
     }
 }

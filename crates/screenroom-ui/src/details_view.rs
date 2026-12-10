@@ -115,7 +115,6 @@ pub(crate) fn render(
         3.625
     };
     let t = model.entrance.clamp(0.0, 1.0);
-    let slide_y = 10.0 * (1.0 - t);
     let accent = AmbientPalette::to_rgb_u32(model.palette.accent);
     let glow_rgb = model.palette.glow_tint;
     let shadow_hsla: Hsla = rgba(AmbientPalette::to_rgba_u32(model.palette.shadow, 0.72)).into();
@@ -174,7 +173,6 @@ pub(crate) fn render(
             .relative()
             .size_full()
             .opacity(0.18 + 0.82 * t)
-            .pt(px(slide_y))
             .px(rems(3.0))
             .py(rems(2.25))
             .flex()

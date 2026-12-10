@@ -181,7 +181,6 @@ pub enum SettingsTarget {
     RefreshCatalog,
     ListingsPermission,
     SyncNow,
-    SourcesRestoreHiddenMedia,
     // System
     DefaultHome,
     OverlayPermission,

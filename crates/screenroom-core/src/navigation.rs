@@ -37,10 +37,87 @@ pub enum Route {
     Search,
     AppDrawer,
     AppActions(String),
-    MoveFavorite(String),
     Settings,
     Details(String),
     ContextActions(Focus),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LongPressTracker<T> {
+    active: Option<T>,
+    suppress_until_up: bool,
+}
+
+impl<T> LongPressTracker<T> {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            active: None,
+            suppress_until_up: false,
+        }
+    }
+
+    #[must_use]
+    pub fn is_suppressed(&self) -> bool {
+        self.suppress_until_up
+    }
+
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Starts tracking a key-down press when not already active or suppressed.
+    pub fn begin(&mut self, target: T) -> bool {
+        if self.suppress_until_up || self.active.is_some() {
+            return false;
+        }
+        self.active = Some(target);
+        true
+    }
+
+    /// Records a press target if none is active yet (used by non-timer key-down
+    /// and synthetic click activation).
+    pub fn ensure(&mut self, target: T) {
+        self.active.get_or_insert(target);
+    }
+
+    /// Fires a long-press if `expected` matches the active press, suppressing
+    /// repeats and the matching key-up until release.
+    pub fn fire_long_press(&mut self, expected: &T) -> bool
+    where
+        T: PartialEq,
+    {
+        if self.active.as_ref() == Some(expected) {
+            self.active = None;
+            self.suppress_until_up = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Completes a key-up; returns `None` if the press was cancelled or already
+    /// consumed by a long-press.
+    pub fn release(&mut self) -> Option<T> {
+        if self.suppress_until_up {
+            self.suppress_until_up = false;
+            self.active = None;
+            return None;
+        }
+        self.active.take()
+    }
+
+    /// Cancels any pending short-press without clearing `suppress_until_up`.
+    pub fn cancel(&mut self) {
+        self.active = None;
+    }
+
+    /// Clears both active press and suppression (e.g. window blur or Home key).
+    pub fn reset(&mut self) {
+        self.active = None;
+        self.suppress_until_up = false;
+    }
 }
 
 #[derive(Debug)]
@@ -699,5 +776,55 @@ mod tests {
         assert_eq!(home.focus(), &Focus::Toolbar);
         home.move_focus(Direction::Right);
         assert_eq!(home.focus(), &Focus::ToolbarSettings);
+    }
+
+    #[test]
+    fn long_press_tracker_short_press_and_repeat_guard() {
+        let mut tracker = LongPressTracker::new();
+        assert!(!tracker.is_active());
+        assert!(!tracker.is_suppressed());
+
+        assert!(tracker.begin("card-a"));
+        assert!(tracker.is_active());
+        assert!(!tracker.begin("card-b"));
+
+        assert_eq!(tracker.release(), Some("card-a"));
+        assert!(!tracker.is_active());
+        assert_eq!(tracker.release(), None);
+    }
+
+    #[test]
+    fn long_press_tracker_fires_and_suppresses_until_release() {
+        let mut tracker = LongPressTracker::new();
+        assert!(tracker.begin("card-a"));
+
+        assert!(!tracker.fire_long_press(&"card-b"));
+        assert!(tracker.is_active());
+
+        assert!(tracker.fire_long_press(&"card-a"));
+        assert!(!tracker.is_active());
+        assert!(tracker.is_suppressed());
+        assert!(!tracker.begin("card-a"));
+
+        assert_eq!(tracker.release(), None);
+        assert!(!tracker.is_suppressed());
+        assert!(tracker.begin("card-a"));
+    }
+
+    #[test]
+    fn long_press_tracker_cancel_vs_reset() {
+        let mut tracker = LongPressTracker::new();
+        tracker.begin("card-a");
+        tracker.cancel();
+        assert!(!tracker.is_active());
+        assert_eq!(tracker.release(), None);
+
+        tracker.begin("card-a");
+        assert!(tracker.fire_long_press(&"card-a"));
+        tracker.cancel();
+        assert!(tracker.is_suppressed());
+        tracker.reset();
+        assert!(!tracker.is_suppressed());
+        assert!(!tracker.is_active());
     }
 }

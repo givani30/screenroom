@@ -1,5 +1,3 @@
-#[cfg(target_os = "android")]
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use gpui::{
@@ -19,6 +17,17 @@ pub(crate) fn same_image(left: &Option<ImageSource>, right: &Option<ImageSource>
         (None, None) => true,
         _ => false,
     }
+}
+
+pub(crate) fn focus_elevation_for(
+    springs: &[FocusElevation],
+    row_id: &str,
+    item_id: &str,
+) -> Option<f32> {
+    springs
+        .iter()
+        .find(|entry| matches!(&entry.focus, Focus::Shelf { row, item: Some(item) } if row == row_id && item == item_id))
+        .map(|entry| entry.spring.position())
 }
 
 pub(crate) fn focus_elevation(springs: &[FocusElevation], target: &Focus) -> Option<f32> {
@@ -318,7 +327,6 @@ impl Home {
     #[allow(unused_variables)]
     pub(crate) fn render_shelves(
         &mut self,
-        #[cfg(target_os = "android")] tiles: &BTreeMap<String, Arc<gpui::RenderImage>>,
         live_shadow: [f32; 3],
         shelf_card_frame: u64,
         window: &Window,
@@ -329,11 +337,12 @@ impl Home {
         let focus = self.navigation.focus().clone();
         let trailing_space = self
             .shelves
+            .items
             .len()
             .checked_sub(1)
             .and_then(|last| {
-                let viewport_h = self.scroll.bounds().size.height;
-                let last_h = self.scroll.bounds_for_item(last)?.size.height;
+                let viewport_h = self.shelves.scroll.bounds().size.height;
+                let last_h = self.shelves.scroll.bounds_for_item(last)?.size.height;
                 (viewport_h > px(0.0) && last_h > px(0.0))
                     .then(|| (viewport_h - last_h).max(px(0.0)))
             })
@@ -356,203 +365,229 @@ impl Home {
             .pr_0()
             .pb(rems(1.5))
             .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .children(self.shelves.iter().enumerate().map(|(shelf_index, shelf)| {
-                let meta = self.row_metadata.get(&shelf.id);
-                let label = meta.map_or(shelf.id.as_str(), |m| m.title.as_str());
-                let provider = meta.and_then(|m| m.subtitle.clone());
-                let is_favorites = meta.is_some_and(|m| m.kind == ShelfRowKind::Favorites);
-                let is_watch_next = meta.is_some_and(|m| m.kind == ShelfRowKind::WatchNext);
-                let is_watchlist = meta.is_some_and(|m| m.kind == ShelfRowKind::Watchlist);
-                let empty_message = meta.and_then(|m| m.empty_message.clone());
-                let row_focus = match &focus {
-                    Focus::Shelf { row, item } if row == &shelf.id => Some(item.as_deref()),
-                    _ => None,
-                };
-                let row_active = row_focus.is_some();
-                // Smoothly dissolve shelves as they scroll above the top of
-                // the shelf viewport instead of hard-clipping under the hero.
-                let shelf_opacity = self
-                    .scroll
-                    .bounds_for_item(shelf_index)
-                    .map(|child| {
-                        let visual_top =
-                            child.top() + self.scroll.offset().y - self.scroll.bounds().top();
-                        if visual_top >= px(0.0) {
-                            1.0
-                        } else {
-                            let fade_span = (child.size.height * 0.55).max(px(48.0));
-                            let raw =
-                                (1.0 + visual_top.as_f32() / fade_span.as_f32()).clamp(0.0, 1.0);
-                            raw * raw * (3.0 - 2.0 * raw)
-                        }
-                    })
-                    .unwrap_or(1.0);
-                let (card_width, visible_cards) = Self::shelf_card_window(
-                    is_favorites,
-                    self.horizontal_scroll.get(&shelf.id),
-                    window,
-                );
-                let cached_cards = self.shelf_cards.entry(shelf.id.clone()).or_default();
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .pt(rems(layout::SHELF_ROW_TOP_PAD_REM))
-                    .when(shelf_opacity < 0.995, |row| row.opacity(shelf_opacity))
-                    .when(
-                        !shelf.items.is_empty() || empty_message.is_some(),
-                        |shelf| {
-                            shelf.child(
-                                div()
-                                    .px(rems(0.5))
-                                    .flex()
-                                    .items_center()
-                                    .gap(rems(0.5625))
-                                    .text_size(rems(0.9375))
-                                    .line_height(rems(layout::SHELF_HEADING_LINE_HEIGHT_REM))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(if row_active {
-                                        rgb(0xf4f2ee)
-                                    } else {
-                                        rgb(0xc6cdd8)
-                                    })
-                                    .child(label.to_owned())
-                                    .when_some(provider, |heading, provider| {
-                                        heading.child(
-                                            div()
-                                                .text_size(rems(0.6875))
-                                                .font_weight(gpui::FontWeight::NORMAL)
-                                                .text_color(rgb(0x9ca6b6))
-                                                .child(provider),
-                                        )
-                                    }),
-                            )
-                        },
-                    )
-                    .child(
-                        div()
-                            .id(shelf.id.clone())
-                            .flex()
-                            .gap(rems(layout::SHELF_CARD_GAP_REM))
-                            // Internal vertical & edge padding gives elevated cards
-                            // and soft drop shadows breathing room inside the scroll clip.
-                            .pt(rems(layout::SHELF_CARDS_TOP_PAD_REM))
-                            .pb(rems(layout::SHELF_CARDS_BOTTOM_PAD_REM))
-                            .pl(rems(0.5))
-                            .pr(rems(2.25))
-                            .overflow_x_scroll()
-                            .when_some(self.horizontal_scroll.get(&shelf.id), |row, scroll| {
-                                row.track_scroll(scroll)
-                            })
-                            .when(shelf.items.is_empty(), |row| {
-                                if is_favorites {
-                                    let empty_target = Focus::Shelf {
-                                        row: shelf.id.clone(),
-                                        item: None,
-                                    };
-                                    let elevation =
-                                        focus_elevation(&self.focus_springs, &empty_target)
-                                            .unwrap_or(0.0);
-                                    row.child(Self::home_button(
-                                        "Choose favorites",
-                                        empty_target,
-                                        row_focus == Some(None),
-                                        card(
-                                            "Choose favorites",
-                                            row_focus == Some(None),
-                                            CardKind::Action,
-                                            None,
-                                            None,
-                                            None,
-                                            elevation,
-                                            live_shadow,
-                                            rem_px,
-                                            scale_factor,
-                                        ),
-                                        cx,
-                                    ))
+            .track_scroll(&self.shelves.scroll)
+            .children(
+                self.shelves
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(|(shelf_index, shelf)| {
+                        let meta = self.shelves.row_metadata.get(&shelf.id);
+                        let label = meta.map_or(shelf.id.as_str(), |m| m.title.as_str());
+                        let provider = meta.and_then(|m| m.subtitle.clone());
+                        let is_favorites = meta.is_some_and(|m| m.kind == ShelfRowKind::Favorites);
+                        let is_watch_next = meta.is_some_and(|m| m.kind == ShelfRowKind::WatchNext);
+                        let is_watchlist = meta.is_some_and(|m| m.kind == ShelfRowKind::Watchlist);
+                        let empty_message = meta.and_then(|m| m.empty_message.clone());
+                        let row_focus = match &focus {
+                            Focus::Shelf { row, item } if row == &shelf.id => Some(item.as_deref()),
+                            _ => None,
+                        };
+                        let row_active = row_focus.is_some();
+                        // Smoothly dissolve shelves as they scroll above the top of
+                        // the shelf viewport instead of hard-clipping under the hero.
+                        let shelf_opacity = self
+                            .shelves
+                            .scroll
+                            .bounds_for_item(shelf_index)
+                            .map(|child| {
+                                let visual_top = child.top() + self.shelves.scroll.offset().y
+                                    - self.shelves.scroll.bounds().top();
+                                if visual_top >= px(0.0) {
+                                    1.0
                                 } else {
-                                    let label =
-                                        empty_message.as_deref().unwrap_or("No items available");
-                                    row.child(
-                                        div()
-                                            .rounded(rems(0.625))
-                                            .border_1()
-                                            .border_color(rgba(0xffffff14))
-                                            .bg(rgba(0x141a24b8))
-                                            .px(rems(1.1))
-                                            .py(rems(0.85))
-                                            .text_size(rems(0.875))
-                                            .text_color(rgb(0x9ca6b6))
-                                            .child(label.to_owned()),
-                                    )
+                                    let fade_span = (child.size.height * 0.55).max(px(48.0));
+                                    let raw = (1.0 + visual_top.as_f32() / fade_span.as_f32())
+                                        .clamp(0.0, 1.0);
+                                    raw * raw * (3.0 - 2.0 * raw)
                                 }
                             })
-                            .children(shelf.items.iter().enumerate().map(|(index, item)| {
-                                let focused = row_focus == Some(Some(item.as_str()));
-                                let item_target = Focus::Shelf {
-                                    row: shelf.id.clone(),
-                                    item: Some(item.clone()),
-                                };
-                                let elevation = focus_elevation(&self.focus_springs, &item_target);
-                                let animating_card = focused || elevation.is_some();
-                                if !animating_card && !visible_cards.contains(&index) {
-                                    // ScrollHandle addresses row children by index.
-                                    return div()
-                                        .flex_none()
-                                        .w(rems(card_width))
-                                        .h(rems(layout::card_height_rem(card_width)))
-                                        .into_any_element();
-                                }
-                                let label = self
-                                    .launcher
-                                    .app(item)
-                                    .map(|app| app.label.as_str())
-                                    .or_else(|| {
-                                        self.listings
-                                            .get(item)
-                                            .map(|listing| listing.title.as_str())
-                                    })
-                                    .or_else(|| {
-                                        crate::find_watchlist_item(
-                                            &self.preferences,
-                                            &self.launcher,
-                                            item,
-                                        )
-                                        .map(screenroom_core::library::WatchlistItem::title)
-                                    })
-                                    .unwrap_or(item);
-                                let label = self
-                                    .catalog
-                                    .entry(item)
-                                    .map_or(label, |entry| entry.title.as_str());
-                                let app_artwork = self.app_artwork.get(item);
-                                let icon = app_artwork
-                                    .map(|artwork| ImageSource::Image(artwork.image.clone()));
-                                #[cfg(target_os = "android")]
-                                let icon =
-                                    tiles.get(item).cloned().map(ImageSource::Render).or(icon);
-                                #[cfg(target_os = "linux")]
-                                let icon = crate::find_demo_tile(
-                                    &self.demo_tiles,
-                                    &self.listings,
-                                    &self.preferences,
-                                    &self.launcher,
-                                    item,
-                                )
-                                .or(icon);
-                                let listing_item = self.listings.get(item);
-                                let progress = listing_item.and_then(|listing| listing.progress);
-                                let source_badge = if is_watch_next {
-                                    listing_item.map(|listing| listing.publisher.as_str())
-                                } else if is_watchlist {
-                                    crate::find_watchlist_item(
-                                        &self.preferences,
-                                        &self.launcher,
-                                        item,
+                            .unwrap_or(1.0);
+                        let (card_width, visible_cards) = Self::shelf_card_window(
+                            is_favorites,
+                            self.shelves.horizontal_scroll.get(&shelf.id),
+                            window,
+                        );
+                        let cached_cards = self.shelves.cards.entry(shelf.id.clone()).or_default();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .pt(rems(layout::SHELF_ROW_TOP_PAD_REM))
+                            .when(shelf_opacity < 0.995, |row| row.opacity(shelf_opacity))
+                            .when(
+                                !shelf.items.is_empty() || empty_message.is_some(),
+                                |shelf| {
+                                    shelf.child(
+                                        div()
+                                            .px(rems(0.5))
+                                            .flex()
+                                            .items_center()
+                                            .gap(rems(0.5625))
+                                            .text_size(rems(0.9375))
+                                            .line_height(rems(
+                                                layout::SHELF_HEADING_LINE_HEIGHT_REM,
+                                            ))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(if row_active {
+                                                rgb(0xf4f2ee)
+                                            } else {
+                                                rgb(0xc6cdd8)
+                                            })
+                                            .child(label.to_owned())
+                                            .when_some(provider, |heading, provider| {
+                                                heading.child(
+                                                    div()
+                                                        .text_size(rems(0.6875))
+                                                        .font_weight(gpui::FontWeight::NORMAL)
+                                                        .text_color(rgb(0x9ca6b6))
+                                                        .child(provider),
+                                                )
+                                            }),
                                     )
-                                    .and_then(|wl| match wl {
+                                },
+                            )
+                            .child(
+                                div()
+                                    .id(shelf.id.clone())
+                                    .flex()
+                                    .gap(rems(layout::SHELF_CARD_GAP_REM))
+                                    // Internal vertical & edge padding gives elevated cards
+                                    // and soft drop shadows breathing room inside the scroll clip.
+                                    .pt(rems(layout::SHELF_CARDS_TOP_PAD_REM))
+                                    .pb(rems(layout::SHELF_CARDS_BOTTOM_PAD_REM))
+                                    .pl(rems(0.5))
+                                    .pr(rems(2.25))
+                                    .overflow_x_scroll()
+                                    .when_some(
+                                        self.shelves.horizontal_scroll.get(&shelf.id),
+                                        |row, scroll| row.track_scroll(scroll),
+                                    )
+                                    .when(shelf.items.is_empty(), |row| {
+                                        if is_favorites {
+                                            let empty_target = Focus::Shelf {
+                                                row: shelf.id.clone(),
+                                                item: None,
+                                            };
+                                            let elevation = focus_elevation(
+                                                &self.motion.focus_springs,
+                                                &empty_target,
+                                            )
+                                            .unwrap_or(0.0);
+                                            row.child(Self::home_button(
+                                                "Choose favorites",
+                                                empty_target,
+                                                row_focus == Some(None),
+                                                card(
+                                                    "Choose favorites",
+                                                    row_focus == Some(None),
+                                                    CardKind::Action,
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    elevation,
+                                                    live_shadow,
+                                                    rem_px,
+                                                    scale_factor,
+                                                ),
+                                                cx,
+                                            ))
+                                        } else {
+                                            let label = empty_message
+                                                .as_deref()
+                                                .unwrap_or("No items available");
+                                            row.child(
+                                                div()
+                                                    .rounded(rems(0.625))
+                                                    .border_1()
+                                                    .border_color(rgba(0xffffff14))
+                                                    .bg(rgba(0x141a24b8))
+                                                    .px(rems(1.1))
+                                                    .py(rems(0.85))
+                                                    .text_size(rems(0.875))
+                                                    .text_color(rgb(0x9ca6b6))
+                                                    .child(label.to_owned()),
+                                            )
+                                        }
+                                    })
+                                    .children(shelf.items.iter().enumerate().map(
+                                        |(index, item)| {
+                                            let focused = row_focus == Some(Some(item.as_str()));
+                                            let elevation = focus_elevation_for(
+                                                &self.motion.focus_springs,
+                                                &shelf.id,
+                                                item,
+                                            );
+                                            let animating_card = focused || elevation.is_some();
+                                            if !animating_card && !visible_cards.contains(&index) {
+                                                // ScrollHandle addresses row children by index.
+                                                return div()
+                                                    .flex_none()
+                                                    .w(rems(card_width))
+                                                    .h(rems(layout::card_height_rem(card_width)))
+                                                    .into_any_element();
+                                            }
+                                            let item_target = Focus::Shelf {
+                                                row: shelf.id.clone(),
+                                                item: Some(item.clone()),
+                                            };
+                                            let watchlist_item = self
+                                                .shelves
+                                                .watchlist_index
+                                                .get(item.as_str())
+                                                .and_then(|&idx| {
+                                                    self.preferences.library.watchlist.get(idx)
+                                                });
+                                            let label = self
+                                                .launcher
+                                                .app(item)
+                                                .map(|app| app.label.as_str())
+                                                .or_else(|| {
+                                                    self.listings
+                                                        .entries
+                                                        .get(item)
+                                                        .map(|listing| listing.title.as_str())
+                                                })
+                                                .or_else(|| {
+                                                    self.catalog
+                                                        .entry(item)
+                                                        .map(|entry| entry.title.as_str())
+                                                })
+                                                .or_else(|| {
+                                                    watchlist_item
+                                            .map(screenroom_core::library::WatchlistItem::title)
+                                                })
+                                                .unwrap_or(item);
+                                            let app_artwork = self.app_artwork.get(item);
+                                            let icon = app_artwork.map(|artwork| {
+                                                ImageSource::Image(artwork.image.clone())
+                                            });
+                                            #[cfg(target_os = "android")]
+                                            let icon = self
+                                                .android
+                                                .media_artwork
+                                                .visible_tiles
+                                                .get(item)
+                                                .cloned()
+                                                .map(ImageSource::Render)
+                                                .or(icon);
+                                            #[cfg(target_os = "linux")]
+                                            let icon = crate::find_demo_tile(
+                                                &self.backdrop.demo_tiles,
+                                                &self.listings.entries,
+                                                watchlist_item,
+                                                item,
+                                            )
+                                            .or(icon);
+                                            let listing_item = self.listings.entries.get(item);
+                                            let progress =
+                                                listing_item.and_then(|listing| listing.progress);
+                                            let source_badge = if is_watch_next {
+                                                listing_item
+                                                    .map(|listing| listing.publisher.as_str())
+                                            } else if is_watchlist {
+                                                watchlist_item.and_then(|wl| {
+                                                    match wl {
                                         screenroom_core::library::WatchlistItem::Channel {
                                             publisher,
                                             ..
@@ -560,90 +595,103 @@ impl Home {
                                         screenroom_core::library::WatchlistItem::Tmdb {
                                             ..
                                         } => None,
-                                    })
-                                } else {
-                                    None
-                                };
-                                let kind = if is_favorites {
-                                    if app_artwork.is_some_and(|artwork| artwork.banner) {
-                                        CardKind::AppBanner
-                                    } else {
-                                        CardKind::App
                                     }
-                                } else {
-                                    CardKind::Media
-                                };
-                                #[cfg(target_os = "android")]
-                                let icon = if matches!(kind, CardKind::AppBanner) {
-                                    let baked = if animating_card {
-                                        app_artwork
-                                            .and_then(|artwork| artwork.banner_focused.clone())
-                                    } else {
-                                        app_artwork
-                                            .and_then(|artwork| artwork.banner_unfocused.clone())
-                                    };
-                                    baked.map(ImageSource::Render).or(icon)
-                                } else {
-                                    icon
-                                };
-                                let contents = if animating_card {
-                                    if let Some(cached) = cached_cards.get_mut(item) {
-                                        cached.frame = shelf_card_frame;
-                                    }
-                                    card(
-                                        label,
-                                        focused,
-                                        kind,
-                                        icon,
-                                        progress,
-                                        source_badge,
-                                        elevation.unwrap_or(0.0),
-                                        live_shadow,
-                                        rem_px,
-                                        scale_factor,
-                                    )
-                                    .into_any_element()
-                                } else {
-                                    let new_card = || ShelfCard {
-                                        label: label.to_owned(),
-                                        kind,
-                                        artwork: icon.clone(),
-                                        progress,
-                                    };
-                                    let cached =
-                                        cached_cards.entry(item.clone()).or_insert_with(|| {
-                                            CachedShelfCard {
-                                                content: cx.new(|_| new_card()),
-                                                frame: shelf_card_frame,
-                                            }
-                                        });
-                                    let current = cached.content.read(cx);
-                                    if current.label != label
-                                        || current.kind != kind
-                                        || current.progress != progress
-                                        || !same_image(&current.artwork, &icon)
-                                    {
-                                        // A new view identity updates the cached paint
-                                        // in this frame, including newly loaded artwork.
-                                        cached.content = cx.new(|_| new_card());
-                                    }
-                                    cached.frame = shelf_card_frame;
-                                    cached
-                                        .content
-                                        .clone()
-                                        .cached(
-                                            gpui::StyleRefinement::default()
-                                                .flex_none()
-                                                .w(rems(card_width))
-                                                .h(rems(layout::card_height_rem(card_width))),
-                                        )
-                                        .into_any_element()
-                                };
-                                Self::home_button(label, item_target, focused, contents, cx)
-                                    .into_any_element()
-                            })),
-                    )
-            }))
+                                                })
+                                            } else {
+                                                None
+                                            };
+                                            let kind = if is_favorites {
+                                                if app_artwork.is_some_and(|artwork| artwork.banner)
+                                                {
+                                                    CardKind::AppBanner
+                                                } else {
+                                                    CardKind::App
+                                                }
+                                            } else {
+                                                CardKind::Media
+                                            };
+                                            #[cfg(target_os = "android")]
+                                            let icon = if matches!(kind, CardKind::AppBanner) {
+                                                let baked = if animating_card {
+                                                    app_artwork.and_then(|artwork| {
+                                                        artwork.banner_focused.clone()
+                                                    })
+                                                } else {
+                                                    app_artwork.and_then(|artwork| {
+                                                        artwork.banner_unfocused.clone()
+                                                    })
+                                                };
+                                                baked.map(ImageSource::Render).or(icon)
+                                            } else {
+                                                icon
+                                            };
+                                            let contents = if animating_card {
+                                                if let Some(cached) = cached_cards.get_mut(item) {
+                                                    cached.frame = shelf_card_frame;
+                                                }
+                                                card(
+                                                    label,
+                                                    focused,
+                                                    kind,
+                                                    icon,
+                                                    progress,
+                                                    source_badge,
+                                                    elevation.unwrap_or(0.0),
+                                                    live_shadow,
+                                                    rem_px,
+                                                    scale_factor,
+                                                )
+                                                .into_any_element()
+                                            } else {
+                                                let new_card = || ShelfCard {
+                                                    label: label.to_owned(),
+                                                    kind,
+                                                    artwork: icon.clone(),
+                                                    progress,
+                                                };
+                                                let cached = cached_cards
+                                                    .entry(item.clone())
+                                                    .or_insert_with(|| CachedShelfCard {
+                                                        content: cx.new(|_| new_card()),
+                                                        frame: shelf_card_frame,
+                                                    });
+                                                let current = cached.content.read(cx);
+                                                if current.label != label
+                                                    || current.kind != kind
+                                                    || current.progress != progress
+                                                    || !same_image(&current.artwork, &icon)
+                                                {
+                                                    // A new view identity updates the cached paint
+                                                    // in this frame, including newly loaded artwork.
+                                                    cached.content = cx.new(|_| new_card());
+                                                }
+                                                cached.frame = shelf_card_frame;
+                                                cached
+                                                    .content
+                                                    .clone()
+                                                    .cached(
+                                                        gpui::StyleRefinement::default()
+                                                            .flex_none()
+                                                            .w(rems(card_width))
+                                                            .h(rems(layout::card_height_rem(
+                                                                card_width,
+                                                            ))),
+                                                    )
+                                                    .into_any_element()
+                                            };
+                                            Self::home_button(
+                                                label,
+                                                item_target,
+                                                focused,
+                                                contents,
+                                                cx,
+                                            )
+                                            .into_any_element()
+                                        },
+                                    )),
+                            )
+                    }),
+            )
             .child(div().flex_none().h(trailing_space))
     }
 }

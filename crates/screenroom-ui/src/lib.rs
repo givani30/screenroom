@@ -1,4 +1,9 @@
-use std::{borrow::Cow, collections::BTreeMap, sync::Arc, time::Instant};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Instant,
+};
 
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, Image, ImageSource, KeyDownEvent, KeyUpEvent,
@@ -13,7 +18,9 @@ use screenroom_core::color::AmbientPalette;
 use screenroom_core::launcher::Launcher;
 use screenroom_core::library::{MediaKey, WatchlistItem};
 use screenroom_core::motion::{ColorLerp, MotionTokens, Spring1D, Spring2D, ease_out_cubic};
-use screenroom_core::navigation::{Direction, Focus, HomeNavigation, Route, Shelf};
+use screenroom_core::navigation::{
+    Direction, Focus, HomeNavigation, LongPressTracker, Route, Shelf,
+};
 use screenroom_core::rows::{DEFAULT_INITIAL_ROW, RowSource, SystemRow};
 use screenroom_core::tv_listings::{CatalogKind, Listing, ListingSource};
 
@@ -145,45 +152,96 @@ impl Render for Clock {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PressTarget {
+    Home(Focus),
+    Drawer(String),
+    Search,
+}
+
+pub(crate) struct HomeMotion {
+    pub(crate) scroll_springs: BTreeMap<String, ScrollSpring>,
+    pub(crate) focus_springs: Vec<FocusElevation>,
+    pub(crate) ambient_accent: ColorLerp,
+    pub(crate) ambient_shadow: ColorLerp,
+    pub(crate) ambient_glow: ColorLerp,
+    pub(crate) route_transition: Option<Instant>,
+}
+
+pub(crate) struct HomeBackdrop {
+    pub(crate) earth_palette: AmbientPalette,
+    pub(crate) artwork: ImageSource,
+    pub(crate) screenroom_logo: ImageSource,
+    pub(crate) active_wallpaper: String,
+    pub(crate) wallpaper_previews: BTreeMap<&'static str, ImageSource>,
+    pub(crate) _wallpaper_timer: gpui::Task<()>,
+    pub(crate) hero_backdrop: Entity<hero::HeroBackdrop>,
+    pub(crate) hero_stage: Entity<hero_stage::HeroStage>,
+    #[cfg(target_os = "linux")]
+    pub(crate) demo_heroes: BTreeMap<String, (ImageSource, AmbientPalette)>,
+    #[cfg(target_os = "linux")]
+    pub(crate) demo_tiles: BTreeMap<String, ImageSource>,
+}
+
+pub(crate) struct HomeShelves {
+    pub(crate) items: Vec<Shelf>,
+    pub(crate) scroll: ScrollHandle,
+    pub(crate) viewport: Option<gpui::Size<gpui::Pixels>>,
+    pub(crate) horizontal_scroll: BTreeMap<String, ScrollHandle>,
+    pub(crate) cards: BTreeMap<String, BTreeMap<String, shelves::CachedShelfCard>>,
+    pub(crate) card_frame: u64,
+    pub(crate) row_metadata: BTreeMap<String, ShelfMeta>,
+    pub(crate) watchlist_index: HashMap<String, usize>,
+}
+
+#[derive(Default)]
+pub(crate) struct ListingsState {
+    pub(crate) entries: BTreeMap<String, Listing>,
+    pub(crate) watch_next_ids: Vec<String>,
+    pub(crate) channel_listing_ids: Vec<String>,
+    pub(crate) discovered_channels: Vec<screenroom_core::tv_listings::ChannelMeta>,
+    #[cfg(target_os = "android")]
+    pub(crate) permission_denied: bool,
+}
+
+pub(crate) struct SettingsUi {
+    pub(crate) motion: settings::SettingsMotion,
+    pub(crate) scroll: ScrollHandle,
+    pub(crate) pinned_scroll: ScrollHandle,
+    pub(crate) right_targets: Vec<(screenroom_core::settings::SettingsTarget, usize)>,
+    pub(crate) toast: Option<String>,
+    pub(crate) toast_task: Option<gpui::Task<()>>,
+    pub(crate) cache_size_task: Option<gpui::Task<()>>,
+    pub(crate) clear_cache_task: Option<gpui::Task<()>>,
+    pub(crate) row_name_input: Entity<InputState>,
+    pub(crate) _row_name_events: Subscription,
+}
+
+#[cfg(target_os = "android")]
+pub(crate) struct AndroidHost {
+    pub(crate) media_artwork: artwork::MediaArtwork,
+    pub(crate) loaded_preferences: bool,
+    pub(crate) refresh: Option<gpui::Task<()>>,
+    pub(crate) listings_refresh: Option<gpui::Task<()>>,
+    pub(crate) home_status: Option<android::HomeStatus>,
+    pub(crate) home_status_task: Option<gpui::Task<()>>,
+    pub(crate) _host_events: gpui::Task<()>,
+}
+
 pub(crate) struct Home {
     keyboard_focus: FocusHandle,
     navigation: HomeNavigation,
-    shelves: Vec<Shelf>,
-    scroll: ScrollHandle,
-    scroll_springs: BTreeMap<String, ScrollSpring>,
-    shelf_viewport: Option<gpui::Size<gpui::Pixels>>,
-    focus_springs: Vec<FocusElevation>,
-    earth_palette: AmbientPalette,
-    ambient_accent: ColorLerp,
-    ambient_shadow: ColorLerp,
-    ambient_glow: ColorLerp,
-    artwork: ImageSource,
-    screenroom_logo: ImageSource,
-    active_wallpaper: String,
-    active_rem_size: f32,
-    wallpaper_previews: BTreeMap<&'static str, ImageSource>,
-    _wallpaper_timer: gpui::Task<()>,
-    hero_backdrop: Entity<hero::HeroBackdrop>,
-    hero_stage: Entity<hero_stage::HeroStage>,
-    #[cfg(target_os = "linux")]
-    demo_heroes: BTreeMap<String, (ImageSource, AmbientPalette)>,
-    #[cfg(target_os = "linux")]
-    demo_tiles: BTreeMap<String, ImageSource>,
+    shelves: HomeShelves,
+    motion: HomeMotion,
+    backdrop: HomeBackdrop,
     #[cfg(target_os = "android")]
-    media_artwork: artwork::MediaArtwork,
+    android: AndroidHost,
     preferences: settings::Preferences,
     settings: screenroom_core::settings::SettingsState,
-    settings_motion: settings::SettingsMotion,
-    settings_scroll: ScrollHandle,
-    settings_pinned_scroll: ScrollHandle,
-    settings_toast: Option<String>,
-    settings_toast_task: Option<gpui::Task<()>>,
-    row_name_input: Entity<InputState>,
-    _row_name_events: Subscription,
+    settings_ui: SettingsUi,
     clock: Entity<Clock>,
-    select_press: Option<(Instant, Focus)>,
+    press: LongPressTracker<PressTarget>,
     long_press_task: Option<gpui::Task<()>>,
-    suppress_enter_until_up: bool,
     search: Entity<InputState>,
     global_search_input: Entity<InputState>,
     global_search: search::SearchState,
@@ -191,30 +249,9 @@ pub(crate) struct Home {
     app_artwork: BTreeMap<String, AppArtwork>,
     drawer: drawer::DrawerState,
     overlay: modals::OverlayState,
-    route_transition: Option<Instant>,
-    horizontal_scroll: BTreeMap<String, ScrollHandle>,
-    shelf_cards: BTreeMap<String, BTreeMap<String, shelves::CachedShelfCard>>,
-    shelf_card_frame: u64,
-    listings: BTreeMap<String, Listing>,
-    watch_next_ids: Vec<String>,
-    channel_listing_ids: Vec<String>,
-    discovered_channels: Vec<screenroom_core::tv_listings::ChannelMeta>,
-    #[cfg(target_os = "android")]
-    listings_permission_denied: bool,
-    row_metadata: BTreeMap<String, ShelfMeta>,
+    listings: ListingsState,
     catalog: catalog::Catalog,
-    #[cfg(target_os = "android")]
-    loaded_preferences: bool,
-    #[cfg(target_os = "android")]
-    refresh: Option<gpui::Task<()>>,
-    #[cfg(target_os = "android")]
-    listings_refresh: Option<gpui::Task<()>>,
-    #[cfg(target_os = "android")]
-    home_status: Option<android::HomeStatus>,
-    #[cfg(target_os = "android")]
-    home_status_task: Option<gpui::Task<()>>,
-    #[cfg(target_os = "android")]
-    _host_events: gpui::Task<()>,
+    active_rem_size: f32,
     _search_events: Subscription,
     _global_search_events: Subscription,
     _activation: Subscription,
@@ -232,11 +269,13 @@ impl Home {
         let search_events = cx.subscribe_in(&search, window, |home, _, event, window, cx| {
             if matches!(event, InputEvent::Change) {
                 home.drawer.selection = None;
-                home.drawer.press = None;
+                home.cancel_long_press();
+                home.press.cancel();
             }
             if matches!(event, InputEvent::PressEnter { .. }) && home.drawer_open() {
                 home.drawer.selection = None;
-                home.drawer.press = None;
+                home.cancel_long_press();
+                home.press.cancel();
                 home.move_drawer_focus(Direction::Down, window, cx);
             }
             #[cfg(target_os = "android")]
@@ -262,8 +301,8 @@ impl Home {
                     && home.navigation.route() == &Route::Search
                 {
                     let lengths: Vec<usize> = home
-                        .search_groups(cx)
-                        .into_iter()
+                        .ensure_search_groups(cx)
+                        .iter()
                         .map(|g| g.items.len())
                         .collect();
                     let next = search::move_search_selection(None, &lengths, "down");
@@ -308,13 +347,11 @@ impl Home {
         let activation = cx.observe_window_activation(window, |home, window, _cx| {
             if !window.is_window_active() {
                 home.cancel_long_press();
-                home.suppress_enter_until_up = false;
-                home.select_press = None;
-                home.drawer.press = None;
+                home.press.reset();
             } else {
                 #[cfg(target_os = "android")]
                 {
-                    if !home.loaded_preferences && home.refresh.is_none() {
+                    if !home.android.loaded_preferences && home.android.refresh.is_none() {
                         home.refresh_apps(window, _cx);
                     }
                     home.refresh_listings(window, _cx);
@@ -335,9 +372,7 @@ impl Home {
                                 home.overlay = modals::OverlayState::None;
                                 home.navigation.home();
                                 home.cancel_long_press();
-                                home.suppress_enter_until_up = false;
-                                home.select_press = None;
-                                home.drawer.press = None;
+                                home.press.reset();
                                 home.keyboard_focus.focus(window, cx);
                                 home.scroll_to_focus();
                                 home.maybe_match_focused_media(window, cx);
@@ -388,56 +423,71 @@ impl Home {
                 shelves.clone(),
                 Some(DEFAULT_INITIAL_ROW.to_owned()),
             ),
-            shelves,
-            scroll: ScrollHandle::new(),
-            scroll_springs: BTreeMap::new(),
-            shelf_viewport: None,
-            focus_springs: Vec::new(),
-            earth_palette,
-            ambient_accent: ColorLerp::new(earth_palette.accent, MotionTokens::AMBIENT_COLOR),
-            ambient_shadow: ColorLerp::new(earth_palette.shadow, MotionTokens::HERO_FADE),
-            ambient_glow: ColorLerp::new(earth_palette.glow_tint, MotionTokens::AMBIENT_COLOR),
-            artwork: fallback_artwork,
-            screenroom_logo: ImageSource::Image(Arc::new(Image::from_bytes(
-                gpui::ImageFormat::Png,
-                include_bytes!("../assets/screenroom-logo.png").to_vec(),
-            ))),
-            active_wallpaper: default_wallpaper.id.to_owned(),
-            active_rem_size: 16.0,
-            wallpaper_previews: wallpapers::PRESETS
-                .iter()
-                .map(|image| {
-                    (
-                        image.id,
-                        ImageSource::Image(Arc::new(Image::from_bytes(
-                            image.format,
-                            image.bytes.to_vec(),
-                        ))),
-                    )
-                })
-                .collect(),
-            _wallpaper_timer: wallpaper_timer,
-            hero_backdrop,
-            hero_stage,
-            #[cfg(target_os = "linux")]
-            demo_heroes: BTreeMap::new(),
-            #[cfg(target_os = "linux")]
-            demo_tiles: BTreeMap::new(),
+            shelves: HomeShelves {
+                items: shelves,
+                scroll: ScrollHandle::new(),
+                viewport: None,
+                horizontal_scroll: BTreeMap::new(),
+                cards: BTreeMap::new(),
+                card_frame: 0,
+                row_metadata: BTreeMap::new(),
+                watchlist_index: HashMap::new(),
+            },
+            motion: HomeMotion {
+                scroll_springs: BTreeMap::new(),
+                focus_springs: Vec::new(),
+                ambient_accent: ColorLerp::new(earth_palette.accent, MotionTokens::AMBIENT_COLOR),
+                ambient_shadow: ColorLerp::new(
+                    earth_palette.shadow,
+                    std::time::Duration::from_millis(140),
+                ),
+                ambient_glow: ColorLerp::new(earth_palette.glow_tint, MotionTokens::AMBIENT_COLOR),
+                route_transition: None,
+            },
+            backdrop: HomeBackdrop {
+                earth_palette,
+                artwork: fallback_artwork,
+                screenroom_logo: ImageSource::Image(Arc::new(Image::from_bytes(
+                    gpui::ImageFormat::Png,
+                    include_bytes!("../assets/screenroom-logo.png").to_vec(),
+                ))),
+                active_wallpaper: default_wallpaper.id.to_owned(),
+                wallpaper_previews: BTreeMap::new(),
+                _wallpaper_timer: wallpaper_timer,
+                hero_backdrop,
+                hero_stage,
+                #[cfg(target_os = "linux")]
+                demo_heroes: BTreeMap::new(),
+                #[cfg(target_os = "linux")]
+                demo_tiles: BTreeMap::new(),
+            },
             #[cfg(target_os = "android")]
-            media_artwork: artwork::MediaArtwork::default(),
+            android: AndroidHost {
+                media_artwork: artwork::MediaArtwork::default(),
+                loaded_preferences: false,
+                refresh: None,
+                listings_refresh: None,
+                home_status: None,
+                home_status_task: None,
+                _host_events: host_events,
+            },
             preferences: settings::Preferences::default(),
             settings: screenroom_core::settings::SettingsState::default(),
-            settings_motion: settings::SettingsMotion::default(),
-            settings_scroll: ScrollHandle::new(),
-            settings_pinned_scroll: ScrollHandle::new(),
-            settings_toast: None,
-            settings_toast_task: None,
-            row_name_input,
-            _row_name_events: row_name_events,
+            settings_ui: SettingsUi {
+                motion: settings::SettingsMotion::default(),
+                scroll: ScrollHandle::new(),
+                pinned_scroll: ScrollHandle::new(),
+                right_targets: Vec::new(),
+                toast: None,
+                toast_task: None,
+                cache_size_task: None,
+                clear_cache_task: None,
+                row_name_input,
+                _row_name_events: row_name_events,
+            },
             clock: cx.new(Clock::new),
-            select_press: None,
+            press: LongPressTracker::new(),
             long_press_task: None,
-            suppress_enter_until_up: false,
             search,
             global_search_input,
             global_search: search::SearchState::default(),
@@ -445,30 +495,9 @@ impl Home {
             app_artwork: BTreeMap::new(),
             drawer: drawer::DrawerState::default(),
             overlay: modals::OverlayState::default(),
-            route_transition: None,
-            horizontal_scroll: BTreeMap::new(),
-            shelf_cards: BTreeMap::new(),
-            shelf_card_frame: 0,
-            listings: BTreeMap::new(),
-            watch_next_ids: Vec::new(),
-            channel_listing_ids: Vec::new(),
-            discovered_channels: Vec::new(),
-            #[cfg(target_os = "android")]
-            listings_permission_denied: false,
-            row_metadata: BTreeMap::new(),
+            listings: ListingsState::default(),
             catalog: catalog::Catalog::default(),
-            #[cfg(target_os = "android")]
-            loaded_preferences: false,
-            #[cfg(target_os = "android")]
-            refresh: None,
-            #[cfg(target_os = "android")]
-            listings_refresh: None,
-            #[cfg(target_os = "android")]
-            home_status: None,
-            #[cfg(target_os = "android")]
-            home_status_task: None,
-            #[cfg(target_os = "android")]
-            _host_events: host_events,
+            active_rem_size: 16.0,
             _search_events: search_events,
             _global_search_events: global_search_events,
             _activation: activation,
@@ -539,12 +568,13 @@ impl Home {
         let snapshot = cx
             .background_executor()
             .spawn(async { android::launcher_snapshot() });
-        self.refresh = Some(
-            cx.spawn_in(window, async move |home, cx| match snapshot.await {
+        self.android.refresh = Some(cx.spawn_in(
+            window,
+            async move |home, cx| match snapshot.await {
                 Ok(snapshot) => {
                     let _ = cx.update(|window, cx| {
                         let _ = home.update(cx, |home, cx| {
-                            home.refresh = None;
+                            home.android.refresh = None;
                             home.launcher.replace_apps(snapshot.apps);
                             let old_artwork =
                                 std::mem::replace(&mut home.app_artwork, snapshot.artwork);
@@ -556,7 +586,7 @@ impl Home {
                                     let _ = window.drop_image(image);
                                 }
                             }
-                            let initial_load = !home.loaded_preferences;
+                            let initial_load = !home.android.loaded_preferences;
                             if initial_load {
                                 let favorites =
                                     snapshot.favorites.unwrap_or_else(default_favorites);
@@ -564,7 +594,7 @@ impl Home {
                                 home.preferences = snapshot.settings;
                                 home.sync_clock(cx);
                                 home.sync_wallpaper(cx);
-                                home.loaded_preferences = true;
+                                home.android.loaded_preferences = true;
                             }
                             home.sync_shelves();
                             if initial_load && home.navigation.route() == &Route::Home {
@@ -577,11 +607,11 @@ impl Home {
                     });
                 }
                 Err(error) => {
-                    let _ = home.update(cx, |home, _| home.refresh = None);
+                    let _ = home.update(cx, |home, _| home.android.refresh = None);
                     log::error!("Could not refresh installed apps: {error}");
                 }
-            }),
-        );
+            },
+        ));
     }
 
     #[cfg(target_os = "android")]
@@ -589,32 +619,32 @@ impl Home {
         let query = cx
             .background_executor()
             .spawn(async { android::tv_listings() });
-        self.listings_refresh = Some(cx.spawn_in(
-            window,
-            async move |home, cx| match query.await {
-                Ok(result) => {
-                    let _ = cx.update(|window, cx| {
-                        let _ = home.update(cx, |home, cx| {
-                            let permission_denied =
-                                matches!(&result, android::ListingsResult::PermissionDenied);
-                            let parsed = match result {
-                                android::ListingsResult::Available(parsed) => parsed,
-                                android::ListingsResult::PermissionDenied => Default::default(),
-                            };
-                            let permission_changed =
-                                home.listings_permission_denied != permission_denied;
-                            home.listings_permission_denied = permission_denied;
-                            if home.replace_listings(parsed) || permission_changed {
-                                home.sync_shelves();
-                                home.maybe_match_focused_media(window, cx);
-                                cx.notify();
-                            }
+        self.android.listings_refresh =
+            Some(
+                cx.spawn_in(window, async move |home, cx| match query.await {
+                    Ok(result) => {
+                        let _ = cx.update(|window, cx| {
+                            let _ = home.update(cx, |home, cx| {
+                                let permission_denied =
+                                    matches!(&result, android::ListingsResult::PermissionDenied);
+                                let parsed = match result {
+                                    android::ListingsResult::Available(parsed) => parsed,
+                                    android::ListingsResult::PermissionDenied => Default::default(),
+                                };
+                                let permission_changed =
+                                    home.listings.permission_denied != permission_denied;
+                                home.listings.permission_denied = permission_denied;
+                                if home.replace_listings(parsed) || permission_changed {
+                                    home.sync_shelves();
+                                    home.maybe_match_focused_media(window, cx);
+                                    cx.notify();
+                                }
+                            });
                         });
-                    });
-                }
-                Err(error) => log::warn!("TV listings unavailable: {error}"),
-            },
-        ));
+                    }
+                    Err(error) => log::warn!("TV listings unavailable: {error}"),
+                }),
+            );
     }
 
     #[cfg(target_os = "android")]
@@ -631,30 +661,45 @@ impl Home {
             .chain(parsed.channel_listings)
             .map(|listing| (listing.id.clone(), listing))
             .collect();
-        if self.listings == listings
-            && self.watch_next_ids == watch_next_ids
-            && self.channel_listing_ids == channel_listing_ids
-            && self.discovered_channels == parsed.channels
+        if self.listings.entries == listings
+            && self.listings.watch_next_ids == watch_next_ids
+            && self.listings.channel_listing_ids == channel_listing_ids
+            && self.listings.discovered_channels == parsed.channels
         {
             return false;
         }
-        self.watch_next_ids = watch_next_ids;
-        self.channel_listing_ids = channel_listing_ids;
-        self.discovered_channels = parsed.channels;
-        self.listings = listings;
+        self.listings.watch_next_ids = watch_next_ids;
+        self.listings.channel_listing_ids = channel_listing_ids;
+        self.listings.discovered_channels = parsed.channels;
+        self.listings.entries = listings;
         self.catalog.invalidate_artwork_matches();
         true
     }
 
     pub(crate) fn is_favorites_row(&self, row_id: &str) -> bool {
-        self.row_metadata
+        self.shelves
+            .row_metadata
             .get(row_id)
             .is_some_and(|meta| meta.kind == ShelfRowKind::Favorites)
     }
 
     fn sync_shelves(&mut self) {
         #[cfg(target_os = "android")]
-        self.media_artwork.invalidate_requests();
+        self.android.media_artwork.invalidate_requests();
+        self.shelves.watchlist_index.clear();
+        for (idx, item) in self.preferences.library.watchlist.iter().enumerate() {
+            let visible = item.is_available(&|pkg: &str| self.launcher.app(pkg).is_some())
+                && !self.preferences.is_media_hidden(&item.media_key())
+                && item.tmdb_ref().is_none_or(|(kind, id)| {
+                    !self.preferences.is_media_hidden(&MediaKey::tmdb(kind, id))
+                });
+            if visible {
+                self.shelves
+                    .watchlist_index
+                    .entry(watchlist_item_id(item))
+                    .or_insert(idx);
+            }
+        }
 
         let mut next_shelves = Vec::new();
         let mut next_meta = BTreeMap::new();
@@ -712,10 +757,12 @@ impl Home {
                 }
                 RowSource::System(SystemRow::WatchNext) => {
                     let mut watched: Vec<(&String, Option<i64>)> = self
+                        .listings
                         .watch_next_ids
                         .iter()
                         .filter_map(|id| {
                             self.listings
+                                .entries
                                 .get(id)
                                 .filter(|item| {
                                     !self.preferences.is_listing_hidden(&item.id, item.played)
@@ -749,10 +796,11 @@ impl Home {
                         .is_some_and(|name| name.eq_ignore_ascii_case("Continue Watching"));
                     let mut subtitle: Option<String> = None;
                     let items: Vec<String> = self
+                        .listings
                         .channel_listing_ids
                         .iter()
                         .filter_map(|id| {
-                            let item = self.listings.get(id)?;
+                            let item = self.listings.entries.get(id)?;
                             let ListingSource::Channel(item_key) = &item.source else {
                                 return None;
                             };
@@ -851,16 +899,21 @@ impl Home {
             }
         }
 
-        self.row_metadata = next_meta;
-        self.shelves = next_shelves;
-        self.horizontal_scroll
-            .retain(|id, _| self.shelves.iter().any(|row| &row.id == id));
-        for shelf in &self.shelves {
-            self.horizontal_scroll.entry(shelf.id.clone()).or_default();
+        self.shelves.row_metadata = next_meta;
+        self.shelves.items = next_shelves;
+        self.shelves
+            .horizontal_scroll
+            .retain(|id, _| self.shelves.items.iter().any(|row| &row.id == id));
+        for shelf in &self.shelves.items {
+            self.shelves
+                .horizontal_scroll
+                .entry(shelf.id.clone())
+                .or_default();
         }
         self.navigation
             .set_preferred_initial_row(self.preferences.preferred_initial_row.clone());
-        self.navigation.replace_shelves(self.shelves.clone());
+        self.navigation.replace_shelves(self.shelves.items.clone());
+        self.invalidate_search_cache();
         self.scroll_to_focus();
     }
 
@@ -893,14 +946,14 @@ impl Home {
     pub(crate) fn sync_wallpaper(&mut self, cx: &mut Context<Self>) -> bool {
         let preset =
             wallpapers::image_for_set(&self.preferences.wallpaper, wallpapers::current_rotation());
-        if self.active_wallpaper == preset.id {
+        if self.backdrop.active_wallpaper == preset.id {
             return false;
         }
         let (artwork, palette) = Self::decode_wallpaper(preset);
-        self.artwork = artwork.clone();
-        self.earth_palette = palette;
-        self.active_wallpaper = preset.id.to_owned();
-        self.hero_backdrop.update(cx, |backdrop, cx| {
+        self.backdrop.artwork = artwork.clone();
+        self.backdrop.earth_palette = palette;
+        self.backdrop.active_wallpaper = preset.id.to_owned();
+        self.backdrop.hero_backdrop.update(cx, |backdrop, cx| {
             backdrop.set_fallback(artwork, palette, cx);
         });
         true
@@ -909,7 +962,7 @@ impl Home {
     pub(crate) fn save_favorites(&mut self, cx: &mut Context<Self>) {
         #[cfg(target_os = "android")]
         {
-            self.loaded_preferences = true;
+            self.android.loaded_preferences = true;
             android::save_favorites(self.launcher.favorite_ids());
         }
         self.sync_shelves();
@@ -925,12 +978,13 @@ impl Home {
             cx.stop_propagation();
             return;
         }
-        if key == "enter" && self.suppress_enter_until_up {
+        if key == "enter" && self.press.is_suppressed() {
             cx.stop_propagation();
             return;
         }
         if self.settings_open() {
             if self
+                .settings_ui
                 .row_name_input
                 .read(cx)
                 .focus_handle(cx)
@@ -944,12 +998,12 @@ impl Home {
             }
             // While a modal is open, Enter belongs to the modal's selection
             // (genre pills, Done, row actions); only field-level activation
-            // defers Enter to key-up via select_press.
+            // defers Enter to key-up via `press`.
             if self.settings.modal.is_some() || key != "enter" {
                 self.settings_key_down(key, window, cx);
             } else if !event.is_held {
-                self.select_press
-                    .get_or_insert_with(|| (Instant::now(), self.navigation.focus().clone()));
+                self.press
+                    .ensure(PressTarget::Home(self.navigation.focus().clone()));
             }
             cx.stop_propagation();
             return;
@@ -972,7 +1026,7 @@ impl Home {
         if matches!(self.navigation.route(), Route::Details(_))
             && matches!(key, "up" | "down" | "left" | "right")
         {
-            self.select_press = None;
+            self.press.cancel();
             let (in_watchlist, hidden) = self.details_library_flags();
             self.catalog
                 .move_details_focus(key, self.launcher.apps(), in_watchlist, hidden);
@@ -981,20 +1035,18 @@ impl Home {
             return;
         }
         if key == "enter" {
-            if !event.is_held && self.select_press.is_none() {
+            if !event.is_held {
                 let origin = self.navigation.focus().clone();
-                self.select_press = Some((Instant::now(), origin.clone()));
-                if self.navigation.route() == &Route::Home && matches!(origin, Focus::Shelf { .. })
+                let target = PressTarget::Home(origin.clone());
+                if self.press.begin(target.clone())
+                    && self.navigation.route() == &Route::Home
+                    && matches!(origin, Focus::Shelf { .. })
                 {
                     self.schedule_long_press(window, cx, move |home, window, cx| {
-                        if home
-                            .select_press
-                            .take()
-                            .is_some_and(|(_, pressed)| pressed == origin)
+                        if home.press.fire_long_press(&target)
                             && home.navigation.route() == &Route::Home
                             && home.navigation.focus() == &origin
                         {
-                            home.suppress_enter_until_up = true;
                             home.activate_home_target(origin, true, window, cx);
                         }
                     });
@@ -1007,7 +1059,7 @@ impl Home {
             self.scroll_to_focus();
             self.catalog.close();
             self.cancel_long_press();
-            self.select_press = None;
+            self.press.cancel();
             self.keyboard_focus.focus(window, cx);
             if self.navigation.route() == &Route::Home {
                 self.maybe_match_focused_media(window, cx);
@@ -1028,12 +1080,12 @@ impl Home {
             _ => return,
         };
         self.cancel_long_press();
-        self.select_press = None;
+        self.press.cancel();
         let previous = self.navigation.focus().clone();
         if matches!(direction, Direction::Up | Direction::Down) {
             let rem = window.rem_size().as_f32().max(1.0);
-            let row_metadata = &self.row_metadata;
-            let horizontal_scroll = &self.horizontal_scroll;
+            let row_metadata = &self.shelves.row_metadata;
+            let horizontal_scroll = &self.shelves.horizontal_scroll;
             self.navigation
                 .move_focus_vertical_spatial(direction, |row_id, index| {
                     let is_favorites = row_metadata
@@ -1066,20 +1118,23 @@ impl Home {
     pub(crate) fn scroll_to_focus(&mut self) {
         let index = match self.navigation.focus() {
             Focus::ToolbarSearch | Focus::Toolbar | Focus::ToolbarSettings => Some(0),
-            Focus::Shelf { row, .. } => self.shelves.iter().position(|shelf| shelf.id == *row),
+            Focus::Shelf { row, .. } => {
+                self.shelves.items.iter().position(|shelf| shelf.id == *row)
+            }
         };
         if let Some(index) = index {
             let target = self
+                .shelves
                 .scroll
                 .bounds_for_item(index)
-                .map(|child| point(px(0.0), self.scroll.bounds().top() - child.top()));
+                .map(|child| point(px(0.0), self.shelves.scroll.bounds().top() - child.top()));
             match target {
                 Some(to) => {
-                    self.retarget_scroll("vertical", self.scroll.clone(), to);
+                    self.retarget_scroll("vertical", self.shelves.scroll.clone(), to);
                 }
                 // The row has not been laid out yet; fall back to the handle's
                 // immediate prepaint scroll.
-                None => self.scroll.scroll_to_top_of_item(index),
+                None => self.shelves.scroll.scroll_to_top_of_item(index),
             }
         }
         let horizontal = match self.navigation.focus() {
@@ -1090,9 +1145,9 @@ impl Home {
             _ => None,
         };
         if let Some((row, item)) = horizontal
-            && let Some(shelf) = self.shelves.iter().find(|shelf| shelf.id == row)
+            && let Some(shelf) = self.shelves.items.iter().find(|shelf| shelf.id == row)
             && let Some(index) = shelf.items.iter().position(|id| *id == item)
-            && let Some(scroll) = self.horizontal_scroll.get(&row)
+            && let Some(scroll) = self.shelves.horizontal_scroll.get(&row)
         {
             let handle = scroll.clone();
             let bounds = handle.bounds();
@@ -1121,6 +1176,7 @@ impl Home {
         let now = Instant::now();
         let current = handle.offset();
         let entry = self
+            .motion
             .scroll_springs
             .entry(key.to_owned())
             .or_insert_with(|| ScrollSpring {
@@ -1146,7 +1202,7 @@ impl Home {
         let snap = |v: f32| (v * scale).round() / scale;
 
         // 1. Retargetable shelf & vertical scroll springs.
-        self.scroll_springs.retain(|_, scroll| {
+        self.motion.scroll_springs.retain(|_, scroll| {
             let (x, y) = scroll
                 .spring
                 .sample(now, MotionTokens::FRAME_LEAD, reduce_motion);
@@ -1158,18 +1214,23 @@ impl Home {
 
         // 2. Continuous focus elevation springs (focused -> 1.0, exiting -> 0.0).
         if let Some(focused) = home_focus {
-            if let Some(existing) = self.focus_springs.iter_mut().find(|e| &e.focus == focused) {
+            if let Some(existing) = self
+                .motion
+                .focus_springs
+                .iter_mut()
+                .find(|e| &e.focus == focused)
+            {
                 existing.spring.retarget(1.0, now);
             } else {
                 let mut spring = Spring1D::focus(0.0);
                 spring.retarget(1.0, now);
-                self.focus_springs.push(FocusElevation {
+                self.motion.focus_springs.push(FocusElevation {
                     focus: focused.clone(),
                     spring,
                 });
             }
         }
-        for entry in &mut self.focus_springs {
+        for entry in &mut self.motion.focus_springs {
             if home_focus != Some(&entry.focus) {
                 entry.spring.retarget(0.0, now);
             }
@@ -1180,7 +1241,7 @@ impl Home {
                 animating = true;
             }
         }
-        self.focus_springs.retain(|entry| {
+        self.motion.focus_springs.retain(|entry| {
             home_focus == Some(&entry.focus)
                 || !entry.spring.is_settled()
                 || entry.spring.position() > 0.002
@@ -1192,45 +1253,50 @@ impl Home {
         } else {
             AmbientPalette::neutral()
         };
-        self.ambient_accent.retarget(
+        self.motion.ambient_accent.retarget(
             effective.accent,
             now,
             MotionTokens::FRAME_LEAD,
             reduce_motion,
         );
-        self.ambient_shadow.retarget(
+        self.motion.ambient_shadow.retarget(
             effective.shadow,
             now,
             MotionTokens::FRAME_LEAD,
             reduce_motion,
         );
-        self.ambient_accent
+        self.motion
+            .ambient_accent
             .sample(now, MotionTokens::FRAME_LEAD, reduce_motion);
-        self.ambient_shadow
+        self.motion
+            .ambient_shadow
             .sample(now, MotionTokens::FRAME_LEAD, reduce_motion);
-        self.ambient_glow.retarget(
+        self.motion.ambient_glow.retarget(
             effective.glow_tint,
             now,
             MotionTokens::FRAME_LEAD,
             reduce_motion,
         );
-        self.ambient_glow
+        self.motion
+            .ambient_glow
             .sample(now, MotionTokens::FRAME_LEAD, reduce_motion);
         if (home_focus.is_none()
-            && (!self.ambient_accent.is_settled() || !self.ambient_glow.is_settled()))
-            || !self.ambient_shadow.is_settled()
+            && (!self.motion.ambient_accent.is_settled() || !self.motion.ambient_glow.is_settled()))
+            || !self.motion.ambient_shadow.is_settled()
         {
             animating = true;
         }
         if self.navigation.route() == &Route::Settings {
-            self.settings_motion
+            self.settings_ui
+                .motion
                 .rail_y
                 .sample(now, MotionTokens::FRAME_LEAD, reduce_motion);
-            self.settings_motion
+            self.settings_ui
+                .motion
                 .pane_enter
                 .sample(now, MotionTokens::FRAME_LEAD, reduce_motion);
-            if !self.settings_motion.rail_y.is_settled()
-                || !self.settings_motion.pane_enter.is_settled()
+            if !self.settings_ui.motion.rail_y.is_settled()
+                || !self.settings_ui.motion.pane_enter.is_settled()
             {
                 animating = true;
             }
@@ -1260,8 +1326,8 @@ impl Home {
                         title: self
                             .launcher
                             .app(id)
-                            .map(|app| app.label.clone())
-                            .unwrap_or_else(|| id.clone()),
+                            .map(|app| app.label.clone().into())
+                            .unwrap_or_else(|| id.clone().into()),
                     }
                 }
             }
@@ -1269,8 +1335,8 @@ impl Home {
                 row,
                 item: Some(id),
             } => {
-                if let Some(listing) = self.listings.get(id) {
-                    let meta = self.row_metadata.get(row);
+                if let Some(listing) = self.listings.entries.get(id) {
+                    let meta = self.shelves.row_metadata.get(row);
                     let eyebrow = match meta.map(|m| m.kind) {
                         Some(ShelfRowKind::WatchNext)
                         | Some(ShelfRowKind::AppChannel { is_continue: true }) => {
@@ -1330,10 +1396,10 @@ impl Home {
                     #[cfg(not(target_os = "android"))]
                     let synopsis = listing.description.clone();
                     return hero_stage::HeroContent::Media {
-                        eyebrow,
-                        title: listing.title.clone(),
-                        metadata: parts.join("   ·   "),
-                        synopsis,
+                        eyebrow: eyebrow.into(),
+                        title: listing.title.clone().into(),
+                        metadata: parts.join("   ·   ").into(),
+                        synopsis: synopsis.map(Into::into),
                         accent_rgb,
                     };
                 }
@@ -1362,9 +1428,9 @@ impl Home {
                     }
                     return hero_stage::HeroContent::Media {
                         eyebrow,
-                        title: entry.title.clone(),
-                        metadata: parts.join("   ·   "),
-                        synopsis: entry.overview.clone(),
+                        title: entry.title.clone().into(),
+                        metadata: parts.join("   ·   ").into(),
+                        synopsis: entry.overview.clone().map(Into::into),
                         accent_rgb,
                     };
                 }
@@ -1407,11 +1473,12 @@ impl Home {
                             }
                             return hero_stage::HeroContent::Media {
                                 eyebrow,
-                                title: title.clone(),
-                                metadata: parts.join("   ·   "),
+                                title: title.clone().into(),
+                                metadata: parts.join("   ·   ").into(),
                                 synopsis: overview
                                     .clone()
-                                    .or_else(|| cached.and_then(|e| e.overview.clone())),
+                                    .or_else(|| cached.and_then(|e| e.overview.clone()))
+                                    .map(Into::into),
                                 accent_rgb,
                             };
                         }
@@ -1422,10 +1489,10 @@ impl Home {
                             ..
                         } => {
                             return hero_stage::HeroContent::Media {
-                                eyebrow: format!("Watchlist  ·  {publisher}"),
-                                title: title.clone(),
-                                metadata: String::new(),
-                                synopsis: description.clone(),
+                                eyebrow: format!("Watchlist  ·  {publisher}").into(),
+                                title: title.clone().into(),
+                                metadata: gpui::SharedString::default(),
+                                synopsis: description.clone().map(Into::into),
                                 accent_rgb,
                             };
                         }
@@ -1443,6 +1510,7 @@ impl Home {
         };
         let row_index = self
             .shelves
+            .items
             .iter()
             .position(|shelf| shelf.id == *row)
             .unwrap_or(0);
@@ -1450,6 +1518,7 @@ impl Home {
             .as_deref()
             .and_then(|id| {
                 self.shelves
+                    .items
                     .get(row_index)
                     .and_then(|shelf| shelf.items.iter().position(|candidate| candidate == id))
             })
@@ -1486,13 +1555,9 @@ impl Home {
         if event.keystroke.key != "enter" {
             return;
         }
-        if self.suppress_enter_until_up {
-            self.suppress_enter_until_up = false;
-            cx.stop_propagation();
-            return;
-        }
         self.cancel_long_press();
-        if self.navigation.route() == &Route::Search && self.search_key_up(window, cx) {
+        if self.press.is_suppressed() {
+            let _ = self.press.release();
             cx.stop_propagation();
             return;
         }
@@ -1502,11 +1567,12 @@ impl Home {
     pub(crate) fn activate_pressed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_open() {
             if !self
+                .settings_ui
                 .row_name_input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
-                && self.select_press.take().is_some()
+                && matches!(self.press.release(), Some(PressTarget::Home(_)))
             {
                 self.settings_activate(window, cx);
             }
@@ -1517,7 +1583,7 @@ impl Home {
             return;
         }
         if self.drawer_open() {
-            if let Some((_, id)) = self.drawer.press.take()
+            if let Some(PressTarget::Drawer(id)) = self.press.release()
                 && self.drawer.selection.as_ref() == Some(&id)
                 && self.launcher.matches(&self.search.read(cx).value(), &id)
             {
@@ -1526,8 +1592,16 @@ impl Home {
             }
             return;
         }
+        if self.navigation.route() == &Route::Search {
+            if matches!(self.press.release(), Some(PressTarget::Search))
+                && self.search_key_up(window, cx)
+            {
+                cx.stop_propagation();
+            }
+            return;
+        }
         cx.stop_propagation();
-        let Some((_, origin)) = self.select_press.take() else {
+        let Some(PressTarget::Home(origin)) = self.press.release() else {
             return;
         };
         if &origin != self.navigation.focus() {
@@ -1571,7 +1645,7 @@ impl Home {
         self.catalog.selected_action = index;
         match action {
             details_view::DetailsAction::ResumeListing { id, .. } => {
-                if let Some(_listing) = self.listings.get(&id) {
+                if let Some(_listing) = self.listings.entries.get(&id) {
                     #[cfg(target_os = "android")]
                     android::launch_listing(_listing);
                     #[cfg(target_os = "linux")]
@@ -1600,7 +1674,7 @@ impl Home {
                         self.preferences
                             .add_to_watchlist(watchlist_item_from_entry(entry, now_unix_secs()));
                     }
-                    self.apply_settings(window, cx);
+                    self.apply_library(window, cx);
                 }
             }
             details_view::DetailsAction::ToggleHide { hidden } => {
@@ -1611,7 +1685,7 @@ impl Home {
                     } else {
                         self.preferences.hide_media(key);
                     }
-                    self.apply_settings(window, cx);
+                    self.apply_library(window, cx);
                 }
             }
         }
@@ -1686,7 +1760,7 @@ impl Home {
             self.open_catalog_details(id.clone(), entry.clone(), None, window, cx);
             return;
         }
-        if let Some(_listing) = item.as_ref().and_then(|id| self.listings.get(id)) {
+        if let Some(_listing) = item.as_ref().and_then(|id| self.listings.entries.get(id)) {
             #[cfg(target_os = "android")]
             android::launch_listing(_listing);
             return;
@@ -1742,7 +1816,8 @@ impl Home {
     }
 
     pub(crate) fn watchlist_item_by_id(&self, id: &str) -> Option<&WatchlistItem> {
-        find_watchlist_item(&self.preferences, &self.launcher, id)
+        let &idx = self.shelves.watchlist_index.get(id)?;
+        self.preferences.library.watchlist.get(idx)
     }
 
     pub(crate) fn resolve_watchlist_tmdb_entry(
@@ -1771,23 +1846,26 @@ impl Home {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn demo_hero_for(&self, id: &str) -> Option<(ImageSource, AmbientPalette)> {
-        if let Some((img, palette)) = self.demo_heroes.get(id) {
+        if let Some((img, palette)) = self.backdrop.demo_heroes.get(id) {
             return Some((img.clone(), *palette));
         }
         let wl = self.watchlist_item_by_id(id)?;
         match wl {
             WatchlistItem::Tmdb { kind, tmdb_id, .. } => {
                 let key = format!("tmdb:{}:{tmdb_id}", catalog_to_kind(*kind).path());
-                self.demo_heroes
+                self.backdrop
+                    .demo_heroes
                     .get(&key)
                     .map(|(img, palette)| (img.clone(), *palette))
             }
             WatchlistItem::Channel { key, .. } => {
                 let listing = self
                     .listings
+                    .entries
                     .values()
                     .find(|l| MediaKey::from_listing(l, None) == *key)?;
-                self.demo_heroes
+                self.backdrop
+                    .demo_heroes
                     .get(&listing.id)
                     .map(|(img, palette)| (img.clone(), *palette))
             }
@@ -1795,28 +1873,17 @@ impl Home {
     }
 }
 
-pub(crate) fn find_watchlist_item<'a>(
-    preferences: &'a settings::Preferences,
-    launcher: &'a Launcher,
-    id: &str,
-) -> Option<&'a WatchlistItem> {
-    preferences
-        .visible_watchlist(|pkg| launcher.app(pkg).is_some())
-        .find(|item| watchlist_item_id(item) == id)
-}
-
 #[cfg(target_os = "linux")]
 pub(crate) fn find_demo_tile(
     demo_tiles: &BTreeMap<String, ImageSource>,
     listings: &BTreeMap<String, Listing>,
-    preferences: &settings::Preferences,
-    launcher: &Launcher,
+    watchlist_item: Option<&WatchlistItem>,
     id: &str,
 ) -> Option<ImageSource> {
     if let Some(img) = demo_tiles.get(id) {
         return Some(img.clone());
     }
-    let wl = find_watchlist_item(preferences, launcher, id)?;
+    let wl = watchlist_item?;
     match wl {
         WatchlistItem::Tmdb { kind, tmdb_id, .. } => {
             let key = format!("tmdb:{}:{tmdb_id}", catalog_to_kind(*kind).path());
@@ -1983,10 +2050,10 @@ impl Render for Home {
             self.active_rem_size = rem_size;
         }
         #[cfg(target_os = "android")]
-        let (hero, tiles) = if self.navigation.route() == &Route::Home {
+        let hero = if self.navigation.route() == &Route::Home {
             self.prepare_artwork(window, cx)
         } else {
-            (None, BTreeMap::new())
+            None
         };
         #[cfg(target_os = "android")]
         let (hero, hero_palette) = {
@@ -1995,9 +2062,10 @@ impl Render for Home {
                 Route::Home | Route::Details(_)
             ));
             let palette = self
+                .android
                 .media_artwork
                 .displayed_hero_palette()
-                .unwrap_or(self.earth_palette);
+                .unwrap_or(self.backdrop.earth_palette);
             (hero.map(ImageSource::Render), palette)
         };
         #[cfg(target_os = "linux")]
@@ -2005,11 +2073,11 @@ impl Render for Home {
             (Route::Home, Focus::Shelf { item: Some(id), .. }) => self
                 .demo_hero_for(id)
                 .map(|(image, palette)| (Some(image), palette))
-                .unwrap_or((None, self.earth_palette)),
-            _ => (None, self.earth_palette),
+                .unwrap_or((None, self.backdrop.earth_palette)),
+            _ => (None, self.backdrop.earth_palette),
         };
         #[cfg(not(any(target_os = "android", target_os = "linux")))]
-        let (hero, hero_palette) = (None, self.earth_palette);
+        let (hero, hero_palette) = (None, self.backdrop.earth_palette);
         let details_artwork = matches!(self.navigation.route(), Route::Details(_))
             .then(|| self.details_artwork(window, cx));
 
@@ -2025,12 +2093,12 @@ impl Render for Home {
             reduce_motion,
             scale_factor,
         );
-        let route_entrance = match self.route_transition {
+        let route_entrance = match self.motion.route_transition {
             Some(started) if !reduce_motion => {
                 let elapsed = (now + MotionTokens::FRAME_LEAD).saturating_duration_since(started);
                 let raw = elapsed.as_secs_f32() / MotionTokens::MODAL.as_secs_f32();
                 if raw >= 1.0 {
-                    self.route_transition = None;
+                    self.motion.route_transition = None;
                     1.0
                 } else {
                     animating = true;
@@ -2038,7 +2106,7 @@ impl Render for Home {
                 }
             }
             _ => {
-                self.route_transition = None;
+                self.motion.route_transition = None;
                 1.0
             }
         };
@@ -2046,9 +2114,9 @@ impl Render for Home {
             window.request_animation_frame();
         }
 
-        let live_accent = self.ambient_accent.current();
-        let live_shadow = self.ambient_shadow.current();
-        let live_glow = self.ambient_glow.current();
+        let live_accent = self.motion.ambient_accent.current();
+        let live_shadow = self.motion.ambient_shadow.current();
+        let live_glow = self.motion.ambient_glow.current();
         let effective_accent = if self.preferences.glow {
             hero_palette.accent
         } else {
@@ -2065,7 +2133,7 @@ impl Render for Home {
             (viewport.height * layout::HERO_HEIGHT_FRACTION).max(px(layout::HERO_MIN_HEIGHT_PX));
         let hero_height_rem = hero_height.as_f32() / window.rem_size().as_f32();
         let shelf_viewport = gpui::size(viewport.width, viewport.height - hero_height);
-        if self.shelf_viewport.replace(shelf_viewport) != Some(shelf_viewport) {
+        if self.shelves.viewport.replace(shelf_viewport) != Some(shelf_viewport) {
             let home = cx.entity().downgrade();
             // The scroll handle gets the resized viewport during prepaint.
             window.on_next_frame(move |_, cx| {
@@ -2087,10 +2155,10 @@ impl Render for Home {
         let toolbar_search_focused = *focus == Focus::ToolbarSearch;
         let toolbar_apps_focused = *focus == Focus::Toolbar;
         let toolbar_settings_focused = *focus == Focus::ToolbarSettings;
-        self.hero_stage.update(cx, |view, cx| {
+        self.backdrop.hero_stage.update(cx, |view, cx| {
             view.set(hero_content, hero_height_rem, reduce_motion, cx);
         });
-        self.hero_backdrop.update(cx, |backdrop, cx| {
+        self.backdrop.hero_backdrop.update(cx, |backdrop, cx| {
             backdrop.set_state(
                 hero,
                 gpui::size(viewport.width, viewport.height * backdrop_height),
@@ -2105,12 +2173,12 @@ impl Render for Home {
         let show_backdrop = !matches!(self.navigation.route(), Route::Details(_));
         let show_home = matches!(
             self.navigation.route(),
-            Route::Home | Route::AppActions(_) | Route::ContextActions(_) | Route::MoveFavorite(_)
+            Route::Home | Route::AppActions(_) | Route::ContextActions(_)
         );
         if show_home {
-            self.shelf_card_frame += 1;
+            self.shelves.card_frame += 1;
         }
-        let shelf_card_frame = self.shelf_card_frame;
+        let shelf_card_frame = self.shelves.card_frame;
         let view = div()
             .id("screenroom-home")
             .role(gpui::Role::Group)
@@ -2124,16 +2192,11 @@ impl Render for Home {
             .flex()
             .flex_col()
             .relative()
-            .when(show_backdrop, |view| view.child(self.hero_backdrop.clone()))
+            .when(show_backdrop, |view| {
+                view.child(self.backdrop.hero_backdrop.clone())
+            })
             .when(show_home, |view| {
-                let shelves_el = self.render_shelves(
-                    #[cfg(target_os = "android")]
-                    &tiles,
-                    live_shadow,
-                    shelf_card_frame,
-                    window,
-                    cx,
-                );
+                let shelves_el = self.render_shelves(live_shadow, shelf_card_frame, window, cx);
                 view.child(
                     div()
                         .relative()
@@ -2212,7 +2275,7 @@ impl Render for Home {
                                 ),
                         )
                         .when(has_hero_stage, |header| {
-                            header.child(self.hero_stage.clone())
+                            header.child(self.backdrop.hero_stage.clone())
                         }),
                 )
                 .child(shelves_el)
@@ -2235,7 +2298,7 @@ impl Render for Home {
                     // In Reduced mode add a subtle top feather when scrolled;
                     // in Ambient mode per-shelf opacity dissolve handles the exit
                     // cleanly over the live backdrop without an opaque band.
-                    !self.preferences.glow && self.scroll.offset().y < px(-1.0),
+                    !self.preferences.glow && self.shelves.scroll.offset().y < px(-1.0),
                     |view| {
                         view.child(
                             div()
@@ -2260,11 +2323,11 @@ impl Render for Home {
                 view.child(self.render_search(live_accent, live_glow, route_entrance, cx))
             });
         let view = view.when_some(
-            self.render_overlay(live_accent, live_shadow, route_entrance, window, cx),
+            self.render_overlay(live_accent, route_entrance, cx),
             |view, overlay| view.child(overlay),
         );
         if show_home {
-            self.shelf_cards.retain(|_, cards| {
+            self.shelves.cards.retain(|_, cards| {
                 cards.retain(|_, card| card.frame == shelf_card_frame);
                 !cards.is_empty()
             });
@@ -2276,9 +2339,11 @@ impl Render for Home {
         };
         view.when_some(details_artwork, |view, (backdrop, poster, palette)| {
             let row_title = match self.navigation.focus() {
-                Focus::Shelf { row, .. } => {
-                    self.row_metadata.get(row).map(|meta| meta.title.as_str())
-                }
+                Focus::Shelf { row, .. } => self
+                    .shelves
+                    .row_metadata
+                    .get(row)
+                    .map(|meta| meta.title.as_str()),
                 _ => None,
             };
             let (in_watchlist, hidden) = self.details_library_flags();

@@ -6,7 +6,8 @@
 use std::time::Instant;
 
 use gpui::{
-    Context, FontWeight, IntoElement, Render, Window, div, prelude::*, px, rems, rgb, rgba,
+    Context, FontWeight, IntoElement, Render, SharedString, Window, div, prelude::*, rems, rgb,
+    rgba,
 };
 use screenroom_core::{
     color::AmbientPalette,
@@ -18,13 +19,13 @@ pub(crate) enum HeroContent {
     /// Clean Earth view (Toolbar focused, or Favorites app tile with a banner).
     Empty,
     /// Quiet Apps view (Favorites icon-only tile or "Choose favorites" target): understated app title over Earth.
-    App { title: String },
+    App { title: SharedString },
     /// Cinematic Media view (Continue Watching, Trending, Recommended).
     Media {
-        eyebrow: String,
-        title: String,
-        metadata: String,
-        synopsis: Option<String>,
+        eyebrow: SharedString,
+        title: SharedString,
+        metadata: SharedString,
+        synopsis: Option<SharedString>,
         accent_rgb: [f32; 3],
     },
 }
@@ -56,8 +57,8 @@ pub(crate) struct HeroStage {
     hero_height_rem: f32,
     started: Option<Instant>,
     accent: ColorLerp,
-    cached_eyebrow: String,
-    cached_synopsis: Option<String>,
+    cached_eyebrow: SharedString,
+    cached_synopsis: Option<SharedString>,
     reduce_motion: bool,
 }
 
@@ -67,11 +68,8 @@ impl HeroStage {
             content: HeroContent::Empty,
             hero_height_rem: 14.0,
             started: None,
-            accent: ColorLerp::new(
-                AmbientPalette::neutral().accent,
-                MotionTokens::AMBIENT_COLOR,
-            ),
-            cached_eyebrow: String::new(),
+            accent: ColorLerp::new(AmbientPalette::neutral().accent, MotionTokens::HERO_COPY),
+            cached_eyebrow: SharedString::default(),
             cached_synopsis: None,
             reduce_motion: false,
         }
@@ -112,13 +110,13 @@ impl HeroStage {
                 } => {
                     let long_title = title.chars().count() > 24;
                     let synopsis_chars = if long_title { 64 } else { 118 };
-                    self.cached_eyebrow = eyebrow.to_uppercase();
+                    self.cached_eyebrow = eyebrow.to_uppercase().into();
                     self.cached_synopsis = synopsis
                         .as_deref()
-                        .map(|text| truncate_words(text, synopsis_chars));
+                        .map(|text| truncate_words(text, synopsis_chars).into());
                 }
                 _ => {
-                    self.cached_eyebrow.clear();
+                    self.cached_eyebrow = SharedString::default();
                     self.cached_synopsis = None;
                 }
             }
@@ -161,7 +159,6 @@ impl Render for HeroStage {
         }
 
         let opacity = 0.14 + 0.86 * progress;
-        let slide_y = 6.0 * (1.0 - progress);
         let compact = self.hero_height_rem < 11.5;
         let show_synopsis = self.hero_height_rem >= 12.2;
 
@@ -247,10 +244,7 @@ impl Render for HeroStage {
             }
         };
 
-        body.opacity(opacity)
-            .pt(px(slide_y))
-            .mb(px(-slide_y))
-            .into_any_element()
+        body.opacity(opacity).into_any_element()
     }
 }
 

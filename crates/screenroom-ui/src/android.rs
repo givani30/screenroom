@@ -337,17 +337,22 @@ pub fn launch_trailer(youtube_key: &str) {
     }
 }
 
-pub fn save_settings(settings: &crate::settings::Preferences) {
+static LIBRARY_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn save_preferences(settings: &crate::settings::Preferences) {
     match serde_json::to_string(&crate::settings::StoredPreferences::from_preferences(
         settings,
     )) {
         Ok(payload) => send_string(jni_str!("saveLauncherSettings"), &payload),
         Err(error) => log::error!("Could not encode launcher settings: {error}"),
     }
-    match serde_json::to_string(&settings.library) {
-        Ok(payload) => send_string(jni_str!("saveLibrarySnapshot"), &payload),
-        Err(error) => log::error!("Could not encode Watchlist data: {error}"),
-    }
+}
+
+pub fn save_library_payload(payload: &str) {
+    let _guard = LIBRARY_SAVE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    send_string(jni_str!("saveLibrarySnapshot"), payload);
 }
 
 pub fn clear_media_cache() -> bool {

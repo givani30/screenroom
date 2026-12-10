@@ -437,50 +437,6 @@ impl WatchlistItem {
             Self::Channel { package, .. } => is_package_installed(package),
         }
     }
-
-    pub fn tmdb_tile_artwork(&self) -> Option<String> {
-        let Self::Tmdb {
-            card_backdrop_path,
-            backdrop_path,
-            poster_path,
-            ..
-        } = self
-        else {
-            return None;
-        };
-        card_backdrop_path
-            .as_deref()
-            .map(|path| format!("https://image.tmdb.org/t/p/w780{path}"))
-            .or_else(|| {
-                backdrop_path
-                    .as_deref()
-                    .map(|path| format!("https://image.tmdb.org/t/p/w780{path}"))
-            })
-            .or_else(|| {
-                poster_path
-                    .as_deref()
-                    .map(|path| format!("https://image.tmdb.org/t/p/w342{path}"))
-            })
-    }
-
-    pub fn tmdb_hero_artwork(&self) -> Option<String> {
-        let Self::Tmdb {
-            backdrop_path,
-            card_backdrop_path,
-            ..
-        } = self
-        else {
-            return None;
-        };
-        backdrop_path
-            .as_deref()
-            .map(|path| format!("https://image.tmdb.org/t/p/w1280{path}"))
-            .or_else(|| {
-                card_backdrop_path
-                    .as_deref()
-                    .map(|path| format!("https://image.tmdb.org/t/p/w1280{path}"))
-            })
-    }
 }
 
 /// Persistent local Watchlist and hidden-media state.

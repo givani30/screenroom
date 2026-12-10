@@ -55,17 +55,22 @@ pub struct MediaArtwork {
     selected_hero: Option<Request>,
     displayed_hero: Option<Arc<RenderImage>>,
     displayed_hero_palette: Option<AmbientPalette>,
+    cache_generation: u64,
+    visible_tiles_key: Option<(u64, usize, Vec<(usize, std::ops::Range<usize>)>)>,
+    pub(crate) visible_tiles: BTreeMap<String, Arc<RenderImage>>,
 }
 
 impl MediaArtwork {
     pub fn invalidate_requests(&mut self) {
         self.tile_requests.clear();
         self.hero_requests.clear();
+        self.cache_generation = self.cache_generation.wrapping_add(1);
     }
 
     pub fn invalidate_listing_requests(&mut self, id: &str) {
         self.tile_requests.remove(id);
         self.hero_requests.remove(id);
+        self.cache_generation = self.cache_generation.wrapping_add(1);
     }
 
     pub fn image(&mut self, request: &Request) -> Option<Arc<RenderImage>> {
@@ -105,20 +110,23 @@ impl Home {
         cx: &mut Context<Self>,
     ) {
         let hero_pending = self
+            .android
             .media_artwork
             .pending
             .iter()
             .filter(|(key, _)| key.hero)
             .count();
-        let tile_pending = self.media_artwork.pending.len() - hero_pending;
+        let tile_pending = self.android.media_artwork.pending.len() - hero_pending;
         if (request.hero && hero_pending >= 1)
             || (!request.hero && tile_pending >= 3)
             || self
+                .android
                 .media_artwork
                 .pending
                 .iter()
                 .any(|(key, _)| *key == request)
             || self
+                .android
                 .media_artwork
                 .cached
                 .get(&request)
@@ -149,7 +157,7 @@ impl Home {
             };
             let _ = cx.update(|window, cx| {
                 let _ = home.update(cx, |home, cx| {
-                    let artwork = &mut home.media_artwork;
+                    let artwork = &mut home.android.media_artwork;
                     artwork.pending.retain(|(key, _)| *key != request);
                     let limit = if request.hero { 4 } else { 40 };
                     let entries = artwork
@@ -174,13 +182,14 @@ impl Home {
                             updated: Instant::now(),
                         },
                     );
+                    artwork.cache_generation = artwork.cache_generation.wrapping_add(1);
                     if visible {
                         cx.notify();
                     }
                 });
             });
         });
-        self.media_artwork.pending.push((request_key, task));
+        self.android.media_artwork.pending.push((request_key, task));
     }
 }
 
@@ -240,10 +249,17 @@ struct DiskCacheUsage {
     entries: HashMap<PathBuf, u64>,
 }
 
+static CACHE_USAGE: Mutex<Option<DiskCacheUsage>> = Mutex::new(None);
+
+pub(crate) fn reset_disk_cache_usage() {
+    *CACHE_USAGE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
 fn store_artwork(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     const BYTE_LIMIT: u64 = 48 * 1024 * 1024;
     const FILE_LIMIT: usize = 80;
-    static CACHE_USAGE: Mutex<Option<DiskCacheUsage>> = Mutex::new(None);
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let Some(directory) = path.parent() else {
         return Ok(());
@@ -412,9 +428,9 @@ impl Home {
             return match item {
                 screenroom_core::library::WatchlistItem::Tmdb { .. } => Request::new(
                     if hero {
-                        item.tmdb_hero_artwork()
+                        screenroom_media::tmdb::watchlist_hero_artwork(item)
                     } else {
-                        item.tmdb_tile_artwork()
+                        screenroom_media::tmdb::watchlist_tile_artwork(item)
                     },
                     hero,
                 ),
@@ -437,7 +453,7 @@ impl Home {
                 }
             };
         }
-        let listing = self.listings.get(id)?;
+        let listing = self.listings.entries.get(id)?;
         let matched = self.catalog.matched_artwork(id);
         if hero {
             let hero_url = matched.and_then(|entry| entry.hero_artwork());
@@ -461,18 +477,18 @@ impl Home {
 
     fn artwork_request(&mut self, id: &str, hero: bool) -> Option<Request> {
         let cached = if hero {
-            &self.media_artwork.hero_requests
+            &self.android.media_artwork.hero_requests
         } else {
-            &self.media_artwork.tile_requests
+            &self.android.media_artwork.tile_requests
         };
         if let Some(request) = cached.get(id) {
             return request.clone();
         }
         let request = self.resolve_artwork_request(id, hero);
         let cached = if hero {
-            &mut self.media_artwork.hero_requests
+            &mut self.android.media_artwork.hero_requests
         } else {
-            &mut self.media_artwork.tile_requests
+            &mut self.android.media_artwork.tile_requests
         };
         cached.insert(id.to_owned(), request.clone());
         request
@@ -482,57 +498,54 @@ impl Home {
         &mut self,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> (Option<Arc<RenderImage>>, BTreeMap<String, Arc<RenderImage>>) {
+    ) -> Option<Arc<RenderImage>> {
         use screenroom_core::navigation::Focus;
         let (focused_row, selected) = match self.navigation.focus() {
             Focus::Shelf { row, item } => (Some(row.as_str()), item.as_deref()),
             Focus::ToolbarSearch | Focus::Toolbar | Focus::ToolbarSettings => (None, None),
         };
         let selected = selected.map(str::to_owned);
-        let mut tile_ids = Vec::new();
         let row_index = self
             .shelves
+            .items
             .iter()
             .position(|row| Some(row.id.as_str()) == focused_row)
             .unwrap_or(0);
-        for (index, row) in self.shelves.iter().enumerate() {
+        let mut window_ranges = Vec::new();
+        for (index, row) in self.shelves.items.iter().enumerate() {
             if index.abs_diff(row_index) > 2 {
                 continue;
             }
             let (_, visible) = Self::shelf_card_window(
                 self.is_favorites_row(&row.id),
-                self.horizontal_scroll.get(&row.id),
+                self.shelves.horizontal_scroll.get(&row.id),
                 window,
             );
             let start = visible.start.min(row.items.len());
             let end = visible.end.min(row.items.len());
-            tile_ids.extend(row.items[start..end].iter().map(|id| {
-                let distance = index.abs_diff(row_index);
-                let focused = distance == 0 && Some(id.as_str()) == selected.as_deref();
-                ((!focused, distance), id.clone())
-            }));
+            window_ranges.push((index, start..end));
         }
-        tile_ids.sort_by_key(|(distance, _)| *distance);
         let awaiting_match = selected
             .as_deref()
-            .and_then(|id| self.listings.get(id))
+            .and_then(|id| self.listings.entries.get(id))
             .is_some_and(|listing| self.catalog.awaiting_hero_match(listing));
         let hero = selected
             .as_deref()
             .filter(|_| !awaiting_match)
             .and_then(|id| self.artwork_request(id, true));
-        self.media_artwork.selected_hero = hero.clone();
+        self.android.media_artwork.selected_hero = hero.clone();
         let next_hero = hero
             .as_ref()
             .filter(|request| {
-                self.media_artwork
+                self.android
+                    .media_artwork
                     .cached
                     .get(*request)
                     .is_some_and(|entry| entry.image.is_some())
             })
             .and_then(|_| {
                 let selected = selected.as_deref()?;
-                let row = self.shelves.get(row_index)?;
+                let row = self.shelves.items.get(row_index)?;
                 let index = row.items.iter().position(|id| id == selected)?;
                 let next = row
                     .items
@@ -541,45 +554,75 @@ impl Home {
                 Some(next.clone())
             })
             .and_then(|id| self.artwork_request(&id, true));
-        self.media_artwork.pending.retain(|(request, _)| {
+        self.android.media_artwork.pending.retain(|(request, _)| {
             !request.hero || Some(request) == hero.as_ref() || Some(request) == next_hero.as_ref()
         });
         if let Some(request) = hero {
-            if let Some((image, palette)) = self.media_artwork.image_with_palette(&request) {
-                self.media_artwork.displayed_hero = Some(image);
-                self.media_artwork.displayed_hero_palette = palette;
+            if let Some((image, palette)) = self.android.media_artwork.image_with_palette(&request)
+            {
+                self.android.media_artwork.displayed_hero = Some(image);
+                self.android.media_artwork.displayed_hero_palette = palette;
             } else {
-                if self.media_artwork.cached.contains_key(&request) {
-                    self.media_artwork.displayed_hero = None;
-                    self.media_artwork.displayed_hero_palette = None;
+                if self.android.media_artwork.cached.contains_key(&request) {
+                    self.android.media_artwork.displayed_hero = None;
+                    self.android.media_artwork.displayed_hero_palette = None;
                 }
                 self.request_artwork(request, window, cx);
             }
         } else if !awaiting_match {
-            self.media_artwork.displayed_hero = None;
-            self.media_artwork.displayed_hero_palette = None;
+            self.android.media_artwork.displayed_hero = None;
+            self.android.media_artwork.displayed_hero_palette = None;
         }
-        let hero_image = self.media_artwork.displayed_hero.clone();
-        let tile_images = tile_ids
-            .into_iter()
-            .filter_map(|(_, id)| {
-                let request = self.artwork_request(&id, false)?;
-                let image = self.media_artwork.image(&request);
-                if image.is_none() {
-                    self.request_artwork(request, window, cx);
-                }
-                let image = image.or_else(|| {
-                    self.catalog.matched_artwork(&id)?;
-                    let listing = self.listings.get(&id)?;
-                    let fallback = Request::new(Self::publisher_artwork(listing, false), false)?;
-                    self.media_artwork.image(&fallback)
-                });
-                image.map(|image| (id, image))
-            })
-            .collect();
+        let hero_image = self.android.media_artwork.displayed_hero.clone();
+
+        let generation = self.android.media_artwork.cache_generation;
+        let cache_hit = self
+            .android
+            .media_artwork
+            .visible_tiles_key
+            .as_ref()
+            .is_some_and(|(cached_gen, cached_row, ranges)| {
+                *cached_gen == generation && *cached_row == row_index && *ranges == window_ranges
+            });
+        if !cache_hit {
+            let mut tile_ids = Vec::new();
+            for &(index, ref range) in &window_ranges {
+                let Some(row) = self.shelves.items.get(index) else {
+                    continue;
+                };
+                let distance = index.abs_diff(row_index);
+                tile_ids.extend(row.items[range.clone()].iter().map(|id| {
+                    let focused = distance == 0 && Some(id.as_str()) == selected.as_deref();
+                    ((!focused, distance), id.clone())
+                }));
+            }
+            tile_ids.sort_by_key(|(distance, _)| *distance);
+            let tile_images = tile_ids
+                .into_iter()
+                .filter_map(|(_, id)| {
+                    let request = self.artwork_request(&id, false)?;
+                    let image = self.android.media_artwork.image(&request);
+                    if image.is_none() {
+                        self.request_artwork(request, window, cx);
+                    }
+                    let image = image.or_else(|| {
+                        self.catalog.matched_artwork(&id)?;
+                        let listing = self.listings.entries.get(&id)?;
+                        let fallback =
+                            Request::new(Self::publisher_artwork(listing, false), false)?;
+                        self.android.media_artwork.image(&fallback)
+                    });
+                    image.map(|image| (id, image))
+                })
+                .collect();
+            self.android.media_artwork.visible_tiles = tile_images;
+            self.android.media_artwork.visible_tiles_key =
+                Some((generation, row_index, window_ranges));
+        }
+
         if let Some(request) = next_hero {
             self.load_artwork_request(request, true, window, cx);
         }
-        (hero_image, tile_images)
+        hero_image
     }
 }

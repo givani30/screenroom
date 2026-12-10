@@ -248,6 +248,34 @@ impl Preferences {
     }
 }
 
+pub(crate) struct PaneBuilder<E = gpui::AnyElement> {
+    children: Vec<E>,
+    targets: Vec<(SettingsTarget, usize)>,
+}
+
+impl<E> PaneBuilder<E> {
+    pub(crate) fn new() -> Self {
+        Self {
+            children: Vec::new(),
+            targets: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, child: E) {
+        self.children.push(child);
+    }
+
+    pub(crate) fn push_target(&mut self, target: SettingsTarget, child: E) {
+        let index = self.children.len();
+        self.children.push(child);
+        self.targets.push((target, index));
+    }
+
+    pub(crate) fn finish(self) -> (Vec<E>, Vec<(SettingsTarget, usize)>) {
+        (self.children, self.targets)
+    }
+}
+
 pub(crate) struct SettingsMotion {
     pub rail_y: Spring1D,
     pub pane_enter: Spring1D,
@@ -485,13 +513,7 @@ fn dir_size_bytes(path: &std::path::Path) -> u64 {
 }
 
 impl Home {
-    pub(crate) fn apply_settings(
-        &mut self,
-        window: &mut gpui::Window,
-        cx: &mut gpui::Context<Self>,
-    ) {
-        #[cfg(target_os = "android")]
-        crate::android::save_settings(&self.preferences);
+    fn finish_settings_change(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
         self.sync_clock(cx);
         self.sync_wallpaper(cx);
         self.sync_shelves();
@@ -502,23 +524,49 @@ impl Home {
         cx.notify();
     }
 
+    pub(crate) fn apply_preferences(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        #[cfg(target_os = "android")]
+        crate::android::save_preferences(&self.preferences);
+        self.finish_settings_change(window, cx);
+    }
+
+    pub(crate) fn apply_library(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        #[cfg(target_os = "android")]
+        if let Ok(payload) = serde_json::to_string(&self.preferences.library) {
+            cx.background_executor()
+                .spawn(async move {
+                    crate::android::save_library_payload(&payload);
+                })
+                .detach();
+        }
+        self.finish_settings_change(window, cx);
+    }
+
     pub(crate) fn settings_open(&self) -> bool {
         self.navigation.route() == &Route::Settings
     }
 
     #[cfg(target_os = "android")]
     pub(crate) fn refresh_home_status(&mut self, cx: &mut Context<Self>) {
-        if self.home_status_task.is_some() {
+        if self.android.home_status_task.is_some() {
             return;
         }
         let request = cx
             .background_executor()
             .spawn(async { crate::android::home_status() });
-        self.home_status_task = Some(cx.spawn(async move |home, cx| {
+        self.android.home_status_task = Some(cx.spawn(async move |home, cx| {
             let status = request.await;
             let _ = home.update(cx, |home, cx| {
-                home.home_status = status;
-                home.home_status_task = None;
+                home.android.home_status = status;
+                home.android.home_status_task = None;
                 cx.notify();
             });
         }));
@@ -526,13 +574,14 @@ impl Home {
 
     pub(crate) fn trigger_settings_pane_enter(&mut self, cx: &Context<Self>) {
         let reduce = self.preferences.reduce_motion || cx.reduce_motion();
-        self.settings_motion
+        self.settings_ui
+            .motion
             .trigger_pane_enter(Instant::now(), reduce);
     }
 
     pub(crate) fn settings_scroll_reset(&mut self) {
-        self.scroll_springs.remove("settings-right");
-        self.settings_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.motion.scroll_springs.remove("settings-right");
+        self.settings_ui.scroll.set_offset(point(px(0.0), px(0.0)));
     }
 
     pub(crate) fn show_settings_toast(
@@ -540,53 +589,120 @@ impl Home {
         message: impl Into<String>,
         cx: &mut Context<Self>,
     ) {
-        self.settings_toast = Some(message.into());
-        self.settings_toast_task = Some(cx.spawn(async move |home, cx| {
+        self.settings_ui.toast = Some(message.into());
+        self.settings_ui.toast_task = Some(cx.spawn(async move |home, cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             let _ = home.update(cx, |home, cx| {
-                home.settings_toast = None;
-                home.settings_toast_task = None;
+                home.settings_ui.toast = None;
+                home.settings_ui.toast_task = None;
                 cx.notify();
             });
         }));
         cx.notify();
     }
 
-    pub(crate) fn refresh_media_cache_size(&mut self) {
-        #[cfg(target_os = "android")]
-        {
-            self.preferences.media_cache_bytes = crate::android::media_cache_size();
+    pub(crate) fn refresh_media_cache_size(&mut self, cx: &mut Context<Self>) {
+        if self.settings_ui.cache_size_task.is_some() {
+            return;
         }
-        #[cfg(target_os = "linux")]
-        {
-            self.preferences.media_cache_bytes = linux_cache_dirs()
-                .iter()
-                .map(|dir| dir_size_bytes(dir))
-                .sum();
-        }
+        let measure = cx.background_executor().spawn(async move {
+            #[cfg(target_os = "android")]
+            {
+                crate::android::media_cache_size()
+            }
+            #[cfg(target_os = "linux")]
+            {
+                linux_cache_dirs()
+                    .iter()
+                    .map(|dir| dir_size_bytes(dir))
+                    .sum()
+            }
+            #[cfg(not(any(target_os = "android", target_os = "linux")))]
+            {
+                0u64
+            }
+        });
+        self.settings_ui.cache_size_task = Some(cx.spawn(async move |home, cx| {
+            let bytes = measure.await;
+            let _ = home.update(cx, |home, cx| {
+                home.preferences.media_cache_bytes = bytes;
+                home.settings_ui.cache_size_task = None;
+                cx.notify();
+            });
+        }));
     }
 
     pub(crate) fn clear_media_cache_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(target_os = "android")]
-        let cleared = crate::android::clear_media_cache();
-        #[cfg(target_os = "linux")]
-        let cleared = {
-            for dir in linux_cache_dirs() {
-                if dir.exists() {
-                    let _ = std::fs::remove_dir_all(&dir);
-                }
-            }
-            true
-        };
-        #[cfg(not(any(target_os = "android", target_os = "linux")))]
-        let cleared = true;
-
-        if cleared {
-            self.preferences.media_cache_bytes = 0;
+        if self.settings_ui.clear_cache_task.is_some() {
+            return;
+        }
+        let clear = cx.background_executor().spawn(async move {
             #[cfg(target_os = "android")]
-            self.catalog.invalidate_rows();
-            self.apply_settings(window, cx);
-            self.show_settings_toast("Cleared artwork & TMDB cache", cx);
+            {
+                crate::android::clear_media_cache()
+            }
+            #[cfg(target_os = "linux")]
+            {
+                for dir in linux_cache_dirs() {
+                    if dir.exists() {
+                        let _ = std::fs::remove_dir_all(&dir);
+                    }
+                }
+                true
+            }
+            #[cfg(not(any(target_os = "android", target_os = "linux")))]
+            {
+                true
+            }
+        });
+        self.settings_ui.clear_cache_task = Some(cx.spawn_in(window, async move |home, cx| {
+            let cleared = clear.await;
+            let _ = cx.update(|window, cx| {
+                let _ = home.update(cx, |home, cx| {
+                    home.settings_ui.clear_cache_task = None;
+                    if cleared {
+                        #[cfg(target_os = "android")]
+                        {
+                            crate::artwork::reset_disk_cache_usage();
+                            crate::catalog::reset_match_cache();
+                            home.catalog.invalidate_rows();
+                        }
+                        home.preferences.media_cache_bytes = 0;
+                        home.finish_settings_change(window, cx);
+                        home.show_settings_toast("Cleared artwork & TMDB cache", cx);
+                    }
+                });
+            });
+        }));
+    }
+
+    pub(crate) fn ensure_wallpaper_previews(&mut self) {
+        if !self.backdrop.wallpaper_previews.is_empty() {
+            return;
+        }
+        self.backdrop.wallpaper_previews = crate::wallpapers::PRESETS
+            .iter()
+            .map(|image| {
+                (
+                    image.id,
+                    ImageSource::Image(std::sync::Arc::new(gpui::Image::from_bytes(
+                        image.format,
+                        image.bytes.to_vec(),
+                    ))),
+                )
+            })
+            .collect();
+    }
+
+    fn on_enter_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        match section {
+            SettingsSection::Appearance => self.ensure_wallpaper_previews(),
+            SettingsSection::System => {
+                #[cfg(target_os = "android")]
+                self.refresh_home_status(cx);
+                self.refresh_media_cache_size(cx);
+            }
+            _ => {}
         }
     }
 
@@ -599,7 +715,7 @@ impl Home {
         if self.navigation.route() != &Route::Settings {
             self.navigation.open(Route::Settings);
         }
-        self.route_transition = Some(Instant::now());
+        self.motion.route_transition = Some(Instant::now());
         self.settings = SettingsState::default();
 
         let wp_id = crate::wallpapers::set(&self.preferences.wallpaper).0;
@@ -618,80 +734,27 @@ impl Home {
         self.settings_scroll_reset();
 
         let reduce = self.preferences.reduce_motion || cx.reduce_motion();
-        self.settings_motion.rail_y.snap(
+        self.settings_ui.motion.rail_y.snap(
             section.index() as f32 * crate::theme::rail_item_pitch(self.preferences.compact_ui),
         );
-        self.settings_motion
+        self.settings_ui
+            .motion
             .trigger_pane_enter(Instant::now(), reduce);
 
-        #[cfg(target_os = "android")]
-        if section == SettingsSection::System {
-            self.refresh_home_status(cx);
-        }
-        if section == SettingsSection::System {
-            self.refresh_media_cache_size();
-        }
+        self.on_enter_settings_section(section, cx);
         cx.notify();
     }
 
-    fn settings_right_targets(&self) -> Vec<(SettingsTarget, usize)> {
-        if let Some(sub_view) = &self.settings.sub_view {
-            return match sub_view {
-                SettingsSubView::ProviderChannels { package_name, .. } => {
-                    self.provider_channels_targets(package_name)
-                }
-                SettingsSubView::TmdbEditor { .. } => self.tmdb_editor_targets(),
-            };
-        }
-
-        match self.settings.section {
-            SettingsSection::Appearance => vec![
-                // 0: header
-                (SettingsTarget::WallpaperStrip, 1),
-                (SettingsTarget::AmbientGlow, 2),
-                (SettingsTarget::CompactUi, 3),
-                (SettingsTarget::Clock24, 4),
-                (SettingsTarget::ReduceMotion, 5),
-            ],
-            SettingsSection::HomeRows => self.home_rows_targets(),
-            SettingsSection::Favorites => {
-                // 0: header, 1: pinned strip, 2: INSTALLED APPS heading, 3..: apps
-                let mut targets = vec![(SettingsTarget::PinnedStrip, 1)];
-                for (i, app) in self.launcher.apps().iter().enumerate() {
-                    targets.push((SettingsTarget::InstalledApp(app.id.clone()), i + 3));
-                }
-                targets
-            }
-            SettingsSection::Sources => vec![
-                // 0: header, 1: TMDB heading, 2: refresh, 3: LISTINGS heading, 4: perm, 5: sync, 6: restore
-                (SettingsTarget::RefreshCatalog, 2),
-                (SettingsTarget::ListingsPermission, 4),
-                (SettingsTarget::SyncNow, 5),
-                (SettingsTarget::SourcesRestoreHiddenMedia, 6),
-            ],
-            SettingsSection::System => vec![
-                // 0: header, 1: LAUNCHER heading, 2: default home, 3: overlay, 4: a11y,
-                // 5: DEVICE heading, 6: android settings, 7: ADVANCED heading, 8: backend, 9: clear cache
-                (SettingsTarget::DefaultHome, 2),
-                (SettingsTarget::OverlayPermission, 3),
-                (SettingsTarget::AccessibilityOverride, 4),
-                (SettingsTarget::AndroidSettings, 6),
-                (SettingsTarget::GraphicsBackend, 8),
-                (SettingsTarget::ClearCache, 9),
-            ],
-            SettingsSection::Credits => vec![(SettingsTarget::CreditsTop, 1)],
-        }
-    }
-
     fn sync_settings_right_scroll(&mut self) {
-        let targets = self.settings_right_targets();
-        let Some((_, child_idx)) = targets
+        let Some((_, child_idx)) = self
+            .settings_ui
+            .right_targets
             .iter()
             .find(|(target, _)| *target == self.settings.focus_target)
         else {
             return;
         };
-        let handle = self.settings_scroll.clone();
+        let handle = self.settings_ui.scroll.clone();
         let bounds = handle.bounds();
         let offset = handle.offset();
         let margin = px(36.0);
@@ -717,8 +780,12 @@ impl Home {
     fn retarget_settings_rail(&mut self, cx: &Context<Self>) {
         let reduce = self.preferences.reduce_motion || cx.reduce_motion();
         let pitch_px = crate::theme::rail_item_pitch(self.preferences.compact_ui);
-        self.settings_motion
-            .retarget_rail(self.settings.section, pitch_px, Instant::now(), reduce);
+        self.settings_ui.motion.retarget_rail(
+            self.settings.section,
+            pitch_px,
+            Instant::now(),
+            reduce,
+        );
     }
 
     fn switch_settings_section(
@@ -732,13 +799,7 @@ impl Home {
             self.trigger_settings_pane_enter(cx);
         }
         self.retarget_settings_rail(cx);
-        #[cfg(target_os = "android")]
-        if section == SettingsSection::System {
-            self.refresh_home_status(cx);
-        }
-        if section == SettingsSection::System {
-            self.refresh_media_cache_size();
-        }
+        self.on_enter_settings_section(section, cx);
         if enter_right {
             self.sync_settings_right_scroll();
         }
@@ -801,7 +862,7 @@ impl Home {
                         .settings
                         .shift_reordering_row(&mut self.preferences.rows, -1)
                     {
-                        self.apply_settings(window, cx);
+                        self.apply_preferences(window, cx);
                         self.sync_settings_right_scroll();
                     }
                 }
@@ -810,7 +871,7 @@ impl Home {
                         .settings
                         .shift_reordering_row(&mut self.preferences.rows, 1)
                     {
-                        self.apply_settings(window, cx);
+                        self.apply_preferences(window, cx);
                         self.sync_settings_right_scroll();
                     }
                 }
@@ -823,7 +884,7 @@ impl Home {
                             .find(|r| r.id == row_id)
                             .map(|r| r.title.clone())
                             .unwrap_or_else(|| "row".into());
-                        self.apply_settings(window, cx);
+                        self.apply_preferences(window, cx);
                         self.show_settings_toast(format!("Saved position for \"{title}\""), cx);
                     }
                 }
@@ -884,13 +945,7 @@ impl Home {
                         self.settings_scroll_reset();
                         self.trigger_settings_pane_enter(cx);
                         self.retarget_settings_rail(cx);
-                        #[cfg(target_os = "android")]
-                        if self.settings.section == SettingsSection::System {
-                            self.refresh_home_status(cx);
-                        }
-                        if self.settings.section == SettingsSection::System {
-                            self.refresh_media_cache_size();
-                        }
+                        self.on_enter_settings_section(self.settings.section, cx);
                     }
                 }
                 "down" => {
@@ -898,13 +953,7 @@ impl Home {
                         self.settings_scroll_reset();
                         self.trigger_settings_pane_enter(cx);
                         self.retarget_settings_rail(cx);
-                        #[cfg(target_os = "android")]
-                        if self.settings.section == SettingsSection::System {
-                            self.refresh_home_status(cx);
-                        }
-                        if self.settings.section == SettingsSection::System {
-                            self.refresh_media_cache_size();
-                        }
+                        self.on_enter_settings_section(self.settings.section, cx);
                     }
                 }
                 "right" | "enter" => {
@@ -913,7 +962,7 @@ impl Home {
                 }
                 "escape" => {
                     self.navigation.back();
-                    self.route_transition = Some(Instant::now());
+                    self.motion.route_transition = Some(Instant::now());
                     if self.navigation.route() == &Route::Home {
                         self.maybe_match_focused_media(window, cx);
                     }
@@ -942,7 +991,7 @@ impl Home {
                             self.settings.wallpaper_index = index;
                             let (id, name) = crate::wallpapers::SETS[index];
                             self.preferences.wallpaper = id.to_owned();
-                            self.apply_settings(window, cx);
+                            self.apply_preferences(window, cx);
                             self.show_settings_toast(format!("Wallpaper: {name}"), cx);
                         }
                     }
@@ -953,7 +1002,7 @@ impl Home {
                             forward,
                         ) {
                             self.settings.pinned_strip_index = index;
-                            self.settings_pinned_scroll.scroll_to_item(index);
+                            self.settings_ui.pinned_scroll.scroll_to_item(index);
                             if let Some(app) = self.launcher.visible_favorites().nth(index) {
                                 self.settings.focused_app_id = Some(app.id.clone());
                             }
@@ -978,7 +1027,7 @@ impl Home {
                     SettingsTarget::GraphicsBackend => {
                         self.preferences.graphics_backend =
                             self.preferences.graphics_backend.cycle(delta);
-                        self.apply_settings(window, cx);
+                        self.apply_preferences(window, cx);
                         self.show_settings_toast(
                             format!("Backend: {}", self.preferences.graphics_backend.label()),
                             cx,
@@ -994,18 +1043,20 @@ impl Home {
                 if self.settings.section == SettingsSection::Credits
                     && self.settings.sub_view.is_none()
                 {
-                    let mut offset = self.settings_scroll.offset();
+                    let mut offset = self.settings_ui.scroll.offset();
                     if key == "up" {
                         offset.y = (offset.y + px(64.0)).min(px(0.0));
                     } else {
-                        offset.y = (offset.y - px(64.0)).max(-self.settings_scroll.max_offset().y);
+                        offset.y =
+                            (offset.y - px(64.0)).max(-self.settings_ui.scroll.max_offset().y);
                     }
-                    self.settings_scroll.set_offset(offset);
+                    self.settings_ui.scroll.set_offset(offset);
                 } else {
                     let targets: Vec<SettingsTarget> = self
-                        .settings_right_targets()
-                        .into_iter()
-                        .map(|(t, _)| t)
+                        .settings_ui
+                        .right_targets
+                        .iter()
+                        .map(|(t, _)| t.clone())
                         .collect();
                     let delta = if key == "down" { 1 } else { -1 };
                     self.settings.move_vertical(&targets, delta);
@@ -1030,7 +1081,7 @@ impl Home {
     fn settings_back_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.settings.back_step(&mut self.preferences.rows) {
             Some(SettingsBackAction::RowReorderReverted) => {
-                self.apply_settings(window, cx);
+                self.apply_preferences(window, cx);
                 self.sync_settings_right_scroll();
                 self.show_settings_toast("Row order reverted", cx);
             }
@@ -1062,12 +1113,12 @@ impl Home {
             SettingsTarget::WallpaperStrip => {
                 let (id, name) = crate::wallpapers::SETS[self.settings.wallpaper_index];
                 self.preferences.wallpaper = id.to_owned();
-                self.apply_settings(window, cx);
+                self.apply_preferences(window, cx);
                 self.show_settings_toast(format!("Wallpaper: {name}"), cx);
             }
             SettingsTarget::AmbientGlow => {
                 self.preferences.glow = !self.preferences.glow;
-                self.apply_settings(window, cx);
+                self.apply_preferences(window, cx);
                 self.show_settings_toast(
                     format!(
                         "Ambient Glow: {}",
@@ -1078,7 +1129,7 @@ impl Home {
             }
             SettingsTarget::CompactUi => {
                 self.preferences.compact_ui = !self.preferences.compact_ui;
-                self.apply_settings(window, cx);
+                self.apply_preferences(window, cx);
                 self.show_settings_toast(
                     format!(
                         "UI Scale: {}",
@@ -1093,7 +1144,7 @@ impl Home {
             }
             SettingsTarget::Clock24 => {
                 self.preferences.clock24 = !self.preferences.clock24;
-                self.apply_settings(window, cx);
+                self.apply_preferences(window, cx);
                 self.show_settings_toast(
                     format!(
                         "Clock: {}",
@@ -1108,7 +1159,7 @@ impl Home {
             }
             SettingsTarget::ReduceMotion => {
                 self.preferences.reduce_motion = !self.preferences.reduce_motion;
-                self.apply_settings(window, cx);
+                self.apply_preferences(window, cx);
                 self.show_settings_toast(
                     format!(
                         "Reduce Motion: {}",
@@ -1167,15 +1218,6 @@ impl Home {
                 #[cfg(not(target_os = "android"))]
                 self.show_settings_toast("TV listings permission is managed on Android TV", cx);
             }
-            SettingsTarget::SourcesRestoreHiddenMedia => {
-                let count = self.preferences.restore_hidden_media();
-                if count > 0 {
-                    self.apply_settings(window, cx);
-                    self.show_settings_toast(format!("Restored {count} recommendations"), cx);
-                } else {
-                    self.show_settings_toast("No hidden recommendations", cx);
-                }
-            }
             SettingsTarget::DefaultHome => {
                 #[cfg(target_os = "android")]
                 crate::android::open_home_setting(HomeSettingAction::ChooseHome);
@@ -1202,7 +1244,7 @@ impl Home {
             }
             SettingsTarget::GraphicsBackend => {
                 self.preferences.graphics_backend = self.preferences.graphics_backend.cycle(1);
-                self.apply_settings(window, cx);
+                self.apply_preferences(window, cx);
                 self.show_settings_toast(
                     format!("Backend: {}", self.preferences.graphics_backend.label()),
                     cx,
@@ -1230,7 +1272,8 @@ impl Home {
                 .pinned_strip_index
                 .min(count.saturating_sub(1));
         }
-        self.settings_pinned_scroll
+        self.settings_ui
+            .pinned_scroll
             .scroll_to_item(self.settings.pinned_strip_index);
         self.settings.focused_app_id = Some(app_id.to_owned());
     }
@@ -1279,7 +1322,7 @@ impl Home {
     }
 
     pub(crate) fn render_settings(
-        &self,
+        &mut self,
         live_accent: [f32; 3],
         live_glow: [f32; 3],
         window: &Window,
@@ -1288,15 +1331,22 @@ impl Home {
         let accent = AmbientPalette::to_rgb_u32(live_accent);
         let wash_alpha = if self.preferences.glow { 0.48 } else { 0.10 };
         let wash_top = rgba(AmbientPalette::to_rgba_u32(live_glow, wash_alpha));
-        let pane_t = self.settings_motion.pane_enter.position().clamp(0.0, 1.0);
-        let rail_y_px = self.settings_motion.rail_y.position();
+        let pane_t = self
+            .settings_ui
+            .motion
+            .pane_enter
+            .position()
+            .clamp(0.0, 1.0);
+        let rail_y_px = self.settings_ui.motion.rail_y.position();
         let rail_focused =
             self.settings.focus_zone == SettingsFocusZone::Rail && self.settings.modal.is_none();
         let wp_set = crate::wallpapers::set(&self.preferences.wallpaper);
         let wp_preset =
             crate::wallpapers::image_for_set(wp_set.0, crate::wallpapers::current_rotation());
 
-        let right_children = self.render_settings_right_children(live_accent, wp_preset, cx);
+        let (right_children, right_targets) =
+            self.render_settings_right_children(live_accent, wp_preset, cx);
+        self.settings_ui.right_targets = right_targets;
         let shadow: Hsla = rgba(0x00000080).into();
 
         div()
@@ -1338,7 +1388,7 @@ impl Home {
                                     .items_center()
                                     .gap(rems(0.85))
                                     .child(
-                                        img(self.screenroom_logo.clone())
+                                        img(self.backdrop.screenroom_logo.clone())
                                             .flex_none()
                                             .w(px(36.0))
                                             .h(px(36.0))
@@ -1446,7 +1496,7 @@ impl Home {
                                     .relative()
                                     .size_full()
                                     .overflow_y_scroll()
-                                    .track_scroll(&self.settings_scroll)
+                                    .track_scroll(&self.settings_ui.scroll)
                                     .px(rems(3.25))
                                     .pt(rems(2.25 + 0.45 * (1.0 - pane_t)))
                                     .pb(rems(3.0))
@@ -1462,7 +1512,7 @@ impl Home {
                             ),
                     ),
             )
-            .when_some(self.settings_toast.as_deref(), |root, message| {
+            .when_some(self.settings_ui.toast.as_deref(), |root, message| {
                 root.child(
                     div()
                         .absolute()
@@ -1495,7 +1545,7 @@ impl Home {
         // Only rendered for the Appearance section (see the call site); the
         // per-section arms that used to live here were unreachable.
         debug_assert_eq!(self.settings.section, SettingsSection::Appearance);
-        let art = if let Some(src) = self.wallpaper_previews.get(wp_preset.id) {
+        let art = if let Some(src) = self.backdrop.wallpaper_previews.get(wp_preset.id) {
             img(src.clone())
                 .size_full()
                 .object_fit(gpui::ObjectFit::Cover)
@@ -1532,7 +1582,7 @@ impl Home {
         live_accent: [f32; 3],
         wp_preset: &'static crate::wallpapers::WallpaperPreset,
         cx: &Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> (Vec<AnyElement>, Vec<(SettingsTarget, usize)>) {
         if let Some(sub_view) = &self.settings.sub_view {
             return match sub_view {
                 SettingsSubView::ProviderChannels { package_name, .. } => {
@@ -1561,7 +1611,7 @@ impl Home {
         accent_rgb: [f32; 3],
         wp_preset: &'static crate::wallpapers::WallpaperPreset,
         cx: &Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> (Vec<AnyElement>, Vec<(SettingsTarget, usize)>) {
         let right_focused =
             self.settings.focus_zone == SettingsFocusZone::Right && self.settings.modal.is_none();
         let wp_set = crate::wallpapers::set(&self.preferences.wallpaper);
@@ -1575,10 +1625,10 @@ impl Home {
             format!("{wp_count} wallpapers · rotates every 5 min")
         };
 
-        let mut children: Vec<AnyElement> = Vec::new();
+        let mut pane = PaneBuilder::new();
 
-        // Child 0: Header
-        children.push(
+        // Header
+        pane.push(
             div()
                 .flex_none()
                 .pb(rems(0.5))
@@ -1657,13 +1707,16 @@ impl Home {
                                 } else {
                                     0xffffff26
                                 }))
-                                .when_some(self.wallpaper_previews.get(thumb.id), |t, src| {
-                                    t.child(
-                                        img(src.clone())
-                                            .size_full()
-                                            .object_fit(gpui::ObjectFit::Cover),
-                                    )
-                                })
+                                .when_some(
+                                    self.backdrop.wallpaper_previews.get(thumb.id),
+                                    |t, src| {
+                                        t.child(
+                                            img(src.clone())
+                                                .size_full()
+                                                .object_fit(gpui::ObjectFit::Cover),
+                                        )
+                                    },
+                                )
                                 .child(div().absolute().inset_0().bg(linear_gradient(
                                     180.0,
                                     linear_color_stop(rgba(0x0a0d1300), 0.35),
@@ -1708,7 +1761,7 @@ impl Home {
                                     home.settings.focus_target = SettingsTarget::WallpaperStrip;
                                     home.settings.remember_focus(SettingsTarget::WallpaperStrip);
                                     home.preferences.wallpaper = id_str.to_owned();
-                                    home.apply_settings(window, cx);
+                                    home.apply_preferences(window, cx);
                                     home.show_settings_toast(format!("Wallpaper: {name_str}"), cx);
                                 },
                             )
@@ -1717,7 +1770,8 @@ impl Home {
                 ),
             );
 
-        children.push(
+        pane.push_target(
+            SettingsTarget::WallpaperStrip,
             modal_button(
                 "sr-pref:wallpaper",
                 wp_focused,
@@ -1777,9 +1831,10 @@ impl Home {
                         ),
                 )
                 .child(tactile_switch(on, accent_rgb));
-            children.push(
+            pane.push_target(
+                target,
                 modal_button(
-                    format!("sr-app:{target:?}"),
+                    format!("sr-app:{t_clone:?}"),
                     focused,
                     row,
                     cx,
@@ -1794,14 +1849,14 @@ impl Home {
             );
         }
 
-        children
+        pane.finish()
     }
 
     fn render_favorites_right_pane(
         &self,
         accent_rgb: [f32; 3],
         cx: &Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> (Vec<AnyElement>, Vec<(SettingsTarget, usize)>) {
         let right_focused =
             self.settings.focus_zone == SettingsFocusZone::Right && self.settings.modal.is_none();
         let pinned: Vec<_> = self.launcher.visible_favorites().collect();
@@ -1814,10 +1869,10 @@ impl Home {
             right_focused && self.settings.focus_target == SettingsTarget::PinnedStrip;
         let accent = AmbientPalette::to_rgb_u32(accent_rgb);
 
-        let mut children: Vec<AnyElement> = Vec::new();
+        let mut pane = PaneBuilder::new();
 
-        // Child 0: Header
-        children.push(
+        // Header
+        pane.push(
             div()
                 .flex_none()
                 .pb(rems(0.5))
@@ -1885,7 +1940,7 @@ impl Home {
                     .id("settings-pinned-strip")
                     .w_full()
                     .overflow_x_scroll()
-                    .track_scroll(&self.settings_pinned_scroll)
+                    .track_scroll(&self.settings_ui.pinned_scroll)
                     .flex()
                     .flex_row()
                     .gap(rems(0.75))
@@ -1956,7 +2011,8 @@ impl Home {
                     .into_any_element()
             });
 
-        children.push(
+        pane.push_target(
+            SettingsTarget::PinnedStrip,
             modal_button(
                 "sr-fav:strip",
                 strip_focused,
@@ -1972,8 +2028,8 @@ impl Home {
             .into_any_element(),
         );
 
-        // Child 2: INSTALLED APPS heading
-        children.push(
+        // INSTALLED APPS heading
+        pane.push(
             div()
                 .flex_none()
                 .pt(rems(0.85))
@@ -2020,7 +2076,8 @@ impl Home {
                     accent_rgb,
                 ));
 
-            children.push(
+            pane.push_target(
+                target,
                 modal_button(
                     format!("sr-app-row:{}", app.id),
                     focused,
@@ -2038,14 +2095,14 @@ impl Home {
             );
         }
 
-        children
+        pane.finish()
     }
 
     fn render_sources_right_pane(
         &self,
         accent_rgb: [f32; 3],
         cx: &Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> (Vec<AnyElement>, Vec<(SettingsTarget, usize)>) {
         let right_focused =
             self.settings.focus_zone == SettingsFocusZone::Right && self.settings.modal.is_none();
         let tmdb_count = self
@@ -2055,16 +2112,15 @@ impl Home {
             .filter(|r| r.enabled && matches!(r.source, screenroom_core::rows::RowSource::Tmdb(_)))
             .count();
         #[cfg(target_os = "android")]
-        let listings_denied = self.listings_permission_denied;
+        let listings_denied = self.listings.permission_denied;
         #[cfg(not(target_os = "android"))]
         let listings_denied = false;
         let provider_count = self.provider_groups().len();
-        let hidden_media = self.preferences.hidden_media_count();
 
-        let mut children: Vec<AnyElement> = Vec::new();
+        let mut pane = PaneBuilder::new();
 
-        // 0: Header
-        children.push(
+        // Header
+        pane.push(
             div()
                 .flex_none()
                 .pb(rems(0.5))
@@ -2076,8 +2132,8 @@ impl Home {
                 .into_any_element(),
         );
 
-        // 1: TMDB heading
-        children.push(
+        // TMDB heading
+        pane.push(
             div()
                 .flex_none()
                 .pt(rems(0.4))
@@ -2116,7 +2172,8 @@ impl Home {
                         ),
                 )
                 .child(status_pill("Refresh", true, accent_rgb));
-            children.push(
+            pane.push_target(
+                SettingsTarget::RefreshCatalog,
                 modal_button("sr-src:refresh", focused, row, cx, |home, window, cx| {
                     home.settings.focus_zone = SettingsFocusZone::Right;
                     home.settings.focus_target = SettingsTarget::RefreshCatalog;
@@ -2127,8 +2184,8 @@ impl Home {
             );
         }
 
-        // 3: ANDROID TV LISTINGS heading
-        children.push(
+        // ANDROID TV LISTINGS heading
+        pane.push(
             div()
                 .flex_none()
                 .pt(rems(0.85))
@@ -2169,7 +2226,8 @@ impl Home {
                         ),
                 )
                 .child(tactile_switch(!listings_denied, accent_rgb));
-            children.push(
+            pane.push_target(
+                SettingsTarget::ListingsPermission,
                 modal_button("sr-src:listings", focused, row, cx, |home, window, cx| {
                     home.settings.focus_zone = SettingsFocusZone::Right;
                     home.settings.focus_target = SettingsTarget::ListingsPermission;
@@ -2213,7 +2271,8 @@ impl Home {
                         }),
                 )
                 .child(status_pill("Sync", false, accent_rgb));
-            children.push(
+            pane.push_target(
+                SettingsTarget::SyncNow,
                 modal_button("sr-src:sync", focused, row, cx, |home, window, cx| {
                     home.settings.focus_zone = SettingsFocusZone::Right;
                     home.settings.focus_target = SettingsTarget::SyncNow;
@@ -2224,64 +2283,19 @@ impl Home {
             );
         }
 
-        // 6: Restore hidden recommendations
-        {
-            let focused = right_focused
-                && self.settings.focus_target == SettingsTarget::SourcesRestoreHiddenMedia;
-            let row = hairline_row(focused, false, accent_rgb)
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(rems(0.1))
-                        .child(
-                            div()
-                                .text_size(rems(1.0625))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xf6f4f0))
-                                .child("Restore hidden recommendations"),
-                        )
-                        .when(hidden_media > 0, |col| {
-                            col.child(
-                                div()
-                                    .text_size(rems(0.875))
-                                    .text_color(rgb(0x9aa7ba))
-                                    .child(format!("{hidden_media} hidden items can be restored")),
-                            )
-                        }),
-                )
-                .child(status_pill(
-                    if hidden_media > 0 { "Restore" } else { "None" },
-                    hidden_media > 0,
-                    accent_rgb,
-                ));
-            children.push(
-                modal_button("sr-src:restore", focused, row, cx, |home, window, cx| {
-                    home.settings.focus_zone = SettingsFocusZone::Right;
-                    home.settings.focus_target = SettingsTarget::SourcesRestoreHiddenMedia;
-                    home.settings
-                        .remember_focus(SettingsTarget::SourcesRestoreHiddenMedia);
-                    home.settings_activate(window, cx);
-                })
-                .into_any_element(),
-            );
-        }
-
-        children
+        pane.finish()
     }
 
     fn render_system_right_pane(
         &self,
         accent_rgb: [f32; 3],
         cx: &Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> (Vec<AnyElement>, Vec<(SettingsTarget, usize)>) {
         let right_focused =
             self.settings.focus_zone == SettingsFocusZone::Right && self.settings.modal.is_none();
 
         #[cfg(target_os = "android")]
-        let (home_label, overlay_on, a11y_on) = match &self.home_status {
+        let (home_label, overlay_on, a11y_on) = match &self.android.home_status {
             Some(status) => (
                 status.home.clone().unwrap_or_else(|| "Select".to_owned()),
                 status.overlay,
@@ -2292,10 +2306,10 @@ impl Home {
         #[cfg(not(target_os = "android"))]
         let (home_label, overlay_on, a11y_on) = ("Android TV".to_owned(), false, false);
 
-        let mut children: Vec<AnyElement> = Vec::new();
+        let mut pane = PaneBuilder::new();
 
-        // 0: Header
-        children.push(
+        // Header
+        pane.push(
             div()
                 .flex_none()
                 .pb(rems(0.5))
@@ -2307,8 +2321,8 @@ impl Home {
                 .into_any_element(),
         );
 
-        // 1: LAUNCHER & HOME BUTTON heading
-        children.push(
+        // LAUNCHER & HOME BUTTON heading
+        pane.push(
             div()
                 .flex_none()
                 .pt(rems(0.4))
@@ -2343,7 +2357,8 @@ impl Home {
                     home_label.contains("Screenroom"),
                     accent_rgb,
                 ));
-            children.push(
+            pane.push_target(
+                SettingsTarget::DefaultHome,
                 modal_button("sr-sys:home", focused, row, cx, |home, window, cx| {
                     home.settings.focus_zone = SettingsFocusZone::Right;
                     home.settings.focus_target = SettingsTarget::DefaultHome;
@@ -2385,7 +2400,8 @@ impl Home {
                     overlay_on,
                     accent_rgb,
                 ));
-            children.push(
+            pane.push_target(
+                SettingsTarget::OverlayPermission,
                 modal_button("sr-sys:overlay", focused, row, cx, |home, window, cx| {
                     home.settings.focus_zone = SettingsFocusZone::Right;
                     home.settings.focus_target = SettingsTarget::OverlayPermission;
@@ -2428,7 +2444,8 @@ impl Home {
                     a11y_on,
                     accent_rgb,
                 ));
-            children.push(
+            pane.push_target(
+                SettingsTarget::AccessibilityOverride,
                 modal_button("sr-sys:a11y", focused, row, cx, |home, window, cx| {
                     home.settings.focus_zone = SettingsFocusZone::Right;
                     home.settings.focus_target = SettingsTarget::AccessibilityOverride;
@@ -2440,8 +2457,8 @@ impl Home {
             );
         }
 
-        // 5: DEVICE heading
-        children.push(
+        // DEVICE heading
+        pane.push(
             div()
                 .flex_none()
                 .pt(rems(0.85))
@@ -2477,7 +2494,8 @@ impl Home {
                         .text_color(rgb(0x9aa7ba))
                         .child("›"),
                 );
-            children.push(
+            pane.push_target(
+                SettingsTarget::AndroidSettings,
                 modal_button("sr-sys:android", focused, row, cx, |home, window, cx| {
                     home.settings.focus_zone = SettingsFocusZone::Right;
                     home.settings.focus_target = SettingsTarget::AndroidSettings;
@@ -2489,8 +2507,8 @@ impl Home {
             );
         }
 
-        // 7: ADVANCED heading
-        children.push(
+        // ADVANCED heading
+        pane.push(
             div()
                 .flex_none()
                 .pt(rems(1.0))
@@ -2532,7 +2550,8 @@ impl Home {
                     self.preferences.graphics_backend.label(),
                     focused,
                 ));
-            children.push(
+            pane.push_target(
+                SettingsTarget::GraphicsBackend,
                 modal_button("sr-sys:backend", focused, row, cx, |home, window, cx| {
                     home.settings.focus_zone = SettingsFocusZone::Right;
                     home.settings.focus_target = SettingsTarget::GraphicsBackend;
@@ -2587,7 +2606,8 @@ impl Home {
                     bytes > 0,
                     accent_rgb,
                 ));
-            children.push(
+            pane.push_target(
+                SettingsTarget::ClearCache,
                 modal_button("sr-sys:cache", focused, row, cx, |home, window, cx| {
                     home.settings.focus_zone = SettingsFocusZone::Right;
                     home.settings.focus_target = SettingsTarget::ClearCache;
@@ -2598,14 +2618,17 @@ impl Home {
             );
         }
 
-        children
+        pane.finish()
     }
 
-    fn render_credits_right_pane(&self, accent_rgb: [f32; 3]) -> Vec<AnyElement> {
-        let mut children: Vec<AnyElement> = Vec::new();
+    fn render_credits_right_pane(
+        &self,
+        accent_rgb: [f32; 3],
+    ) -> (Vec<AnyElement>, Vec<(SettingsTarget, usize)>) {
+        let mut pane = PaneBuilder::new();
 
-        // 0: Header
-        children.push(
+        // Header
+        pane.push(
             div()
                 .flex_none()
                 .pb(rems(0.5))
@@ -2638,7 +2661,9 @@ impl Home {
             .map(|preset| preset.credit)
             .collect();
 
-        children.push(
+        // Structured license & attribution blocks
+        pane.push_target(
+            SettingsTarget::CreditsTop,
             div()
                 .flex_none()
                 .flex()
@@ -2683,7 +2708,7 @@ impl Home {
                 .into_any_element(),
         );
 
-        children
+        pane.finish()
     }
 
     fn render_settings_modal(&self, accent_rgb: [f32; 3], cx: &Context<Self>) -> Option<gpui::Div> {
@@ -2882,5 +2907,36 @@ mod tests {
         prefs.hide_media(key.clone());
         assert_eq!(prefs.restore_hidden_media(), 1);
         assert_eq!(prefs.hidden_media_count(), 0);
+    }
+
+    #[test]
+    fn pane_builder_records_exact_child_indices_for_targets() {
+        use super::PaneBuilder;
+        use screenroom_core::settings::SettingsTarget;
+
+        let empty: PaneBuilder<&'static str> = PaneBuilder::new();
+        let (children, targets) = empty.finish();
+        assert!(children.is_empty());
+        assert!(targets.is_empty());
+
+        let mut pane = PaneBuilder::new();
+        pane.push("header");
+        pane.push_target(SettingsTarget::WallpaperStrip, "wallpaper");
+        pane.push("subheading");
+        pane.push_target(SettingsTarget::AmbientGlow, "glow");
+        pane.push_target(SettingsTarget::ReduceMotion, "motion");
+        let (children, targets) = pane.finish();
+        assert_eq!(
+            children,
+            vec!["header", "wallpaper", "subheading", "glow", "motion"]
+        );
+        assert_eq!(
+            targets,
+            vec![
+                (SettingsTarget::WallpaperStrip, 1),
+                (SettingsTarget::AmbientGlow, 3),
+                (SettingsTarget::ReduceMotion, 4),
+            ]
+        );
     }
 }

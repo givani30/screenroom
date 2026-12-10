@@ -97,91 +97,10 @@ const LIMIT_OPTIONS: &[u8] = &[10, 15, 20, 30, 40];
 impl Home {
     pub(crate) fn provider_groups(&self) -> Vec<ProviderChannelGroup> {
         group_discovered_channels(
-            &self.discovered_channels,
-            self.listings.values(),
+            &self.listings.discovered_channels,
+            self.listings.entries.values(),
             |package| self.launcher.app(package).map(|app| app.label.as_str()),
         )
-    }
-
-    /// Returns `(target, child_index)` pairs matching the exact flat children
-    /// rendered inside `#settings-right-pane` for Home Rows.
-    pub(crate) fn home_rows_targets(&self) -> Vec<(SettingsTarget, usize)> {
-        let groups = self.provider_groups();
-        let mut targets = Vec::new();
-        // 0: header, 1: ACTIVE HOME ROWS heading
-        let mut idx = 2usize;
-        if self.preferences.rows.is_empty() {
-            idx += 1;
-        } else {
-            for row in &self.preferences.rows {
-                targets.push((SettingsTarget::ActiveRow(row.id.clone()), idx));
-                idx += 1;
-            }
-        }
-        // ADD ROWS heading
-        idx += 1;
-        if !has_system_row(&self.preferences.rows, SystemRow::Watchlist) {
-            targets.push((SettingsTarget::AddWatchlist, idx));
-            idx += 1;
-        }
-        if !has_system_row(&self.preferences.rows, SystemRow::WatchNext) {
-            targets.push((SettingsTarget::AddWatchNext, idx));
-            idx += 1;
-        }
-        if !has_system_row(&self.preferences.rows, SystemRow::Favorites) {
-            targets.push((SettingsTarget::AddFavorites, idx));
-            idx += 1;
-        }
-        targets.push((SettingsTarget::AddTmdb, idx));
-        idx += 1;
-
-        // EXTERNAL APP PROVIDERS heading
-        idx += 1;
-        if groups.is_empty() {
-            idx += 1;
-        } else {
-            for group in &groups {
-                targets.push((SettingsTarget::Provider(group.package_name.clone()), idx));
-                idx += 1;
-            }
-        }
-
-        // MAINTENANCE heading
-        idx += 1;
-        targets.push((SettingsTarget::RestoreHiddenListings, idx));
-        idx += 1;
-        targets.push((SettingsTarget::RestoreHiddenMedia, idx));
-        idx += 1;
-        targets.push((SettingsTarget::ResetRows, idx));
-        targets
-    }
-
-    pub(crate) fn provider_channels_targets(
-        &self,
-        package_name: &str,
-    ) -> Vec<(SettingsTarget, usize)> {
-        let groups = self.provider_groups();
-        let channels_len = groups
-            .into_iter()
-            .find(|g| g.package_name == package_name)
-            .map_or(0, |g| g.channels.len());
-        // 0: header, then one child per channel
-        (0..channels_len)
-            .map(|i| (SettingsTarget::ProviderChannel(i), i + 1))
-            .collect()
-    }
-
-    pub(crate) fn tmdb_editor_targets(&self) -> Vec<(SettingsTarget, usize)> {
-        let Some(SettingsSubView::TmdbEditor { draft, .. }) = &self.settings.sub_view else {
-            return Vec::new();
-        };
-        let fields = Self::tmdb_fields_for(draft);
-        // 0: header, 1: live miniature shelf preview, then one child per field
-        fields
-            .into_iter()
-            .enumerate()
-            .map(|(i, field)| (SettingsTarget::TmdbField(field), i + 2))
-            .collect()
     }
 
     fn tmdb_fields_for(draft: &TmdbDraft) -> Vec<TmdbEditorField> {
@@ -240,7 +159,7 @@ impl Home {
             selected: 0,
             return_target: target,
         });
-        self.route_transition = Some(std::time::Instant::now());
+        self.motion.route_transition = Some(std::time::Instant::now());
         cx.notify();
     }
 
@@ -315,7 +234,7 @@ impl Home {
                             .find(|r| r.id == id)
                             .map(|r| r.title.clone())
                             .unwrap_or_else(|| "row".into());
-                        self.apply_settings(window, cx);
+                        self.apply_preferences(window, cx);
                         self.show_settings_toast(format!("Saved position for \"{title}\""), cx);
                     }
                 } else {
@@ -336,7 +255,7 @@ impl Home {
                         self.settings.focus_target = next.clone();
                         self.settings.remember_focus(next);
                     }
-                    self.apply_settings(window, cx);
+                    self.apply_preferences(window, cx);
                     self.show_settings_toast("Added Watchlist to Home", cx);
                 }
             }
@@ -352,7 +271,7 @@ impl Home {
                     let next = SettingsTarget::ActiveRow(id);
                     self.settings.focus_target = next.clone();
                     self.settings.remember_focus(next);
-                    self.apply_settings(window, cx);
+                    self.apply_preferences(window, cx);
                     self.show_settings_toast("Added Continue Watching", cx);
                 }
             }
@@ -370,7 +289,7 @@ impl Home {
                     let next = SettingsTarget::ActiveRow("favorites".into());
                     self.settings.focus_target = next.clone();
                     self.settings.remember_focus(next);
-                    self.apply_settings(window, cx);
+                    self.apply_preferences(window, cx);
                     self.show_settings_toast("Added Favorites", cx);
                 }
             }
@@ -384,7 +303,7 @@ impl Home {
                 let count = self.preferences.hidden_listings.len();
                 if count > 0 {
                     self.preferences.restore_hidden_listings();
-                    self.apply_settings(window, cx);
+                    self.apply_preferences(window, cx);
                     self.show_settings_toast(
                         format!("Restored {count} Continue Watching entries"),
                         cx,
@@ -394,8 +313,10 @@ impl Home {
             SettingsTarget::RestoreHiddenMedia => {
                 let count = self.preferences.restore_hidden_media();
                 if count > 0 {
-                    self.apply_settings(window, cx);
+                    self.apply_library(window, cx);
                     self.show_settings_toast(format!("Restored {count} recommendations"), cx);
+                } else {
+                    self.show_settings_toast("No hidden recommendations", cx);
                 }
             }
             SettingsTarget::ResetRows => {
@@ -403,7 +324,7 @@ impl Home {
                     selected: 0,
                     return_target: SettingsTarget::ResetRows,
                 });
-                self.route_transition = Some(std::time::Instant::now());
+                self.motion.route_transition = Some(std::time::Instant::now());
             }
             SettingsTarget::ProviderChannel(index) => {
                 if let Some(SettingsSubView::ProviderChannels { package_name, .. }) =
@@ -435,13 +356,15 @@ impl Home {
                         Some(SettingsSubView::TmdbEditor { draft, .. }) => draft.title(),
                         _ => String::new(),
                     };
-                    self.row_name_input
+                    self.settings_ui
+                        .row_name_input
                         .update(cx, |input, cx| input.set_value(&current, window, cx));
                     self.settings.modal = Some(SettingsModal::TmdbTitle {
                         focus: RenameModalFocus::Input,
                         return_target: SettingsTarget::TmdbField(TmdbEditorField::Title),
                     });
-                    self.row_name_input
+                    self.settings_ui
+                        .row_name_input
                         .read(cx)
                         .focus_handle(cx)
                         .focus(window, cx);
@@ -501,7 +424,7 @@ impl Home {
                     label = Some((row.title.clone(), row.enabled));
                 }
                 self.settings.close_modal();
-                self.apply_settings(window, cx);
+                self.apply_preferences(window, cx);
                 if let Some((title, visible)) = label {
                     self.show_settings_toast(
                         format!("{title}: {}", if visible { "Visible" } else { "Hidden" }),
@@ -517,14 +440,16 @@ impl Home {
                     .find(|r| r.id == row_id)
                     .map(|r| r.title.clone())
                     .unwrap_or_default();
-                self.row_name_input
+                self.settings_ui
+                    .row_name_input
                     .update(cx, |input, cx| input.set_value(&current_title, window, cx));
                 self.settings.modal = Some(SettingsModal::RenameRow {
                     row_id: row_id.to_owned(),
                     focus: RenameModalFocus::Input,
                     return_target: SettingsTarget::ActiveRow(row_id.to_owned()),
                 });
-                self.row_name_input
+                self.settings_ui
+                    .row_name_input
                     .read(cx)
                     .focus_handle(cx)
                     .focus(window, cx);
@@ -546,7 +471,7 @@ impl Home {
                     .unwrap_or_else(|| "row".into());
                 self.preferences.preferred_initial_row = Some(row_id.to_owned());
                 self.settings.close_modal();
-                self.apply_settings(window, cx);
+                self.apply_preferences(window, cx);
                 self.show_settings_toast(format!("Starting row: {title}"), cx);
             }
             RowAction::Remove => {
@@ -580,7 +505,7 @@ impl Home {
                     self.settings.focus_zone = SettingsFocusZone::Right;
                     self.settings.focus_target = next_target.clone();
                     self.settings.remember_focus(next_target);
-                    self.apply_settings(window, cx);
+                    self.apply_preferences(window, cx);
                     self.show_settings_toast(format!("Removed \"{removed_title}\""), cx);
                 }
             }
@@ -589,10 +514,10 @@ impl Home {
 
     pub(crate) fn commit_row_rename_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(SettingsModal::RenameRow { row_id, .. }) = self.settings.modal.clone() {
-            let value = self.row_name_input.read(cx).value();
+            let value = self.settings_ui.row_name_input.read(cx).value();
             let trimmed = value.trim().to_owned();
             if rename_row(&mut self.preferences.rows, &row_id, &trimmed) {
-                self.apply_settings(window, cx);
+                self.apply_preferences(window, cx);
                 self.show_settings_toast(format!("Renamed to \"{trimmed}\""), cx);
             }
             self.settings.close_modal();
@@ -603,7 +528,7 @@ impl Home {
 
     pub(crate) fn commit_tmdb_title_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(SettingsModal::TmdbTitle { .. }) = self.settings.modal {
-            let value = self.row_name_input.read(cx).value();
+            let value = self.settings_ui.row_name_input.read(cx).value();
             let trimmed = value.trim().to_owned();
             if let Some(SettingsSubView::TmdbEditor { draft, .. }) = self.settings.sub_view.as_mut()
             {
@@ -652,7 +577,7 @@ impl Home {
                 });
                 true
             };
-        self.apply_settings(window, cx);
+        self.apply_preferences(window, cx);
         added
     }
 
@@ -706,7 +631,7 @@ impl Home {
         self.settings.focus_zone = SettingsFocusZone::Right;
         self.settings.focus_target = target.clone();
         self.settings.remember_focus(target);
-        self.apply_settings(window, cx);
+        self.apply_preferences(window, cx);
         self.trigger_settings_pane_enter(cx);
         self.show_settings_toast(
             if is_edit {
@@ -835,7 +760,8 @@ impl Home {
                             {
                                 *modal = RenameModalFocus::Input;
                             }
-                            self.row_name_input
+                            self.settings_ui
+                                .row_name_input
                                 .read(cx)
                                 .focus_handle(cx)
                                 .focus(window, cx);
@@ -926,7 +852,7 @@ impl Home {
                             self.settings.focus_zone = SettingsFocusZone::Right;
                             self.settings.focus_target = next_target.clone();
                             self.settings.remember_focus(next_target);
-                            self.apply_settings(window, cx);
+                            self.apply_preferences(window, cx);
                             self.show_settings_toast("Rows reset to defaults", cx);
                         } else {
                             self.settings.close_modal();
@@ -1010,7 +936,7 @@ impl Home {
         &self,
         accent_rgb: [f32; 3],
         cx: &Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> (Vec<AnyElement>, Vec<(SettingsTarget, usize)>) {
         let groups = self.provider_groups();
         let reordering_id = self
             .settings
@@ -1019,10 +945,10 @@ impl Home {
             .map(|mode| mode.row_id.as_str());
         let modal_open = self.settings.modal.is_some();
         let right_focused = self.settings.focus_zone == SettingsFocusZone::Right && !modal_open;
-        let mut children: Vec<AnyElement> = Vec::new();
+        let mut pane = crate::settings::PaneBuilder::new();
 
-        // Child 0: Editorial header
-        children.push(
+        // Editorial header
+        pane.push(
             div()
                 .flex_none()
                 .pb(rems(0.5))
@@ -1034,8 +960,8 @@ impl Home {
                 .into_any_element(),
         );
 
-        // Child 1: ACTIVE HOME ROWS heading
-        children.push(
+        // ACTIVE HOME ROWS heading
+        pane.push(
             div()
                 .flex_none()
                 .pt(rems(0.4))
@@ -1046,7 +972,7 @@ impl Home {
         );
 
         if self.preferences.rows.is_empty() {
-            children.push(
+            pane.push(
                 div()
                     .flex_none()
                     .px(rems(1.0))
@@ -1072,6 +998,7 @@ impl Home {
                     .is_some_and(|id| id == row.id);
                 let live_count = self
                     .shelves
+                    .items
                     .iter()
                     .find(|s| s.id == row.id)
                     .map_or(0, |s| s.items.len());
@@ -1196,7 +1123,8 @@ impl Home {
                             .into_any_element()
                     });
 
-                children.push(
+                pane.push_target(
+                    SettingsTarget::ActiveRow(row.id.clone()),
                     modal_button(
                         format!("sr-row:{}", row.id),
                         focused,
@@ -1216,7 +1144,7 @@ impl Home {
         }
 
         // ADD ROWS heading
-        children.push(
+        pane.push(
             div()
                 .flex_none()
                 .pt(rems(0.85))
@@ -1252,7 +1180,8 @@ impl Home {
                         ),
                 )
                 .child(status_pill("+ Add", false, accent_rgb));
-            children.push(
+            pane.push_target(
+                SettingsTarget::AddWatchlist,
                 modal_button("sr-add:watchlist", focused, row, cx, |home, window, cx| {
                     home.home_rows_activate_target(&SettingsTarget::AddWatchlist, window, cx);
                 })
@@ -1286,7 +1215,8 @@ impl Home {
                         ),
                 )
                 .child(status_pill("+ Add", false, accent_rgb));
-            children.push(
+            pane.push_target(
+                SettingsTarget::AddWatchNext,
                 modal_button("sr-add:watch-next", focused, row, cx, |home, window, cx| {
                     home.home_rows_activate_target(&SettingsTarget::AddWatchNext, window, cx);
                 })
@@ -1320,7 +1250,8 @@ impl Home {
                         ),
                 )
                 .child(status_pill("+ Add", false, accent_rgb));
-            children.push(
+            pane.push_target(
+                SettingsTarget::AddFavorites,
                 modal_button("sr-add:favorites", focused, row, cx, |home, window, cx| {
                     home.home_rows_activate_target(&SettingsTarget::AddFavorites, window, cx);
                 })
@@ -1363,7 +1294,8 @@ impl Home {
                                 .child("›"),
                         ),
                 );
-            children.push(
+            pane.push_target(
+                SettingsTarget::AddTmdb,
                 modal_button("sr-add:tmdb", focused, row, cx, |home, window, cx| {
                     home.home_rows_activate_target(&SettingsTarget::AddTmdb, window, cx);
                 })
@@ -1372,7 +1304,7 @@ impl Home {
         }
 
         // EXTERNAL APP PROVIDERS heading
-        children.push(
+        pane.push(
             div()
                 .flex_none()
                 .pt(rems(0.85))
@@ -1384,7 +1316,7 @@ impl Home {
 
         if groups.is_empty() {
             #[cfg(target_os = "android")]
-            let denied = self.listings_permission_denied;
+            let denied = self.listings.permission_denied;
             #[cfg(not(target_os = "android"))]
             let denied = false;
             let notice = if denied {
@@ -1392,7 +1324,7 @@ impl Home {
             } else {
                 "No external app channels discovered yet. Check Sources → Android TV Listings."
             };
-            children.push(
+            pane.push(
                 div()
                     .flex_none()
                     .px(rems(1.0))
@@ -1488,7 +1420,8 @@ impl Home {
                                     .child("›"),
                             ),
                     );
-                children.push(
+                pane.push_target(
+                    SettingsTarget::Provider(group.package_name.clone()),
                     modal_button(
                         format!("sr-prov:{}", group.package_name),
                         focused,
@@ -1508,7 +1441,7 @@ impl Home {
         }
 
         // MAINTENANCE heading
-        children.push(
+        pane.push(
             div()
                 .flex_none()
                 .pt(rems(0.85))
@@ -1557,7 +1490,8 @@ impl Home {
                     hidden_listings > 0,
                     accent_rgb,
                 ));
-            children.push(
+            pane.push_target(
+                SettingsTarget::RestoreHiddenListings,
                 modal_button("sr-maint:listings", focused, row, cx, |home, window, cx| {
                     home.home_rows_activate_target(
                         &SettingsTarget::RestoreHiddenListings,
@@ -1602,7 +1536,8 @@ impl Home {
                     hidden_media > 0,
                     accent_rgb,
                 ));
-            children.push(
+            pane.push_target(
+                SettingsTarget::RestoreHiddenMedia,
                 modal_button("sr-maint:media", focused, row, cx, |home, window, cx| {
                     home.home_rows_activate_target(&SettingsTarget::RestoreHiddenMedia, window, cx);
                 })
@@ -1641,7 +1576,8 @@ impl Home {
                         .text_color(rgb(0x9aa7ba))
                         .child("Reset ›"),
                 );
-            children.push(
+            pane.push_target(
+                SettingsTarget::ResetRows,
                 modal_button("sr-maint:reset", focused, row, cx, |home, window, cx| {
                     home.home_rows_activate_target(&SettingsTarget::ResetRows, window, cx);
                 })
@@ -1649,7 +1585,7 @@ impl Home {
             );
         }
 
-        children
+        pane.finish()
     }
 
     pub(crate) fn render_provider_channels_right_pane(
@@ -1657,7 +1593,7 @@ impl Home {
         package_name: &str,
         accent_rgb: [f32; 3],
         cx: &Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> (Vec<AnyElement>, Vec<(SettingsTarget, usize)>) {
         let group = self
             .provider_groups()
             .into_iter()
@@ -1670,8 +1606,8 @@ impl Home {
         let right_focused =
             self.settings.focus_zone == SettingsFocusZone::Right && self.settings.modal.is_none();
 
-        let mut children: Vec<AnyElement> = Vec::new();
-        children.push(
+        let mut pane = crate::settings::PaneBuilder::new();
+        pane.push(
             div()
                 .flex_none()
                 .pb(rems(0.75))
@@ -1744,7 +1680,8 @@ impl Home {
                     added,
                     accent_rgb,
                 ));
-            children.push(
+            pane.push_target(
+                SettingsTarget::ProviderChannel(index),
                 modal_button(
                     format!("sr-ch:{package_name}:{index}"),
                     focused,
@@ -1762,16 +1699,16 @@ impl Home {
             );
         }
 
-        children
+        pane.finish()
     }
 
     pub(crate) fn render_tmdb_editor_right_pane(
         &self,
         accent_rgb: [f32; 3],
         cx: &Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> (Vec<AnyElement>, Vec<(SettingsTarget, usize)>) {
         let Some(SettingsSubView::TmdbEditor { draft, .. }) = &self.settings.sub_view else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let right_focused =
             self.settings.focus_zone == SettingsFocusZone::Right && self.settings.modal.is_none();
@@ -1781,10 +1718,10 @@ impl Home {
         let preview_items = tmdb_preview_samples(&draft.spec);
         let fields = Self::tmdb_fields_for(draft);
 
-        let mut children: Vec<AnyElement> = Vec::new();
+        let mut pane = crate::settings::PaneBuilder::new();
 
-        // Child 0: Header
-        children.push(
+        // Header
+        pane.push(
             div()
                 .flex_none()
                 .pb(rems(0.5))
@@ -1807,8 +1744,8 @@ impl Home {
                 .into_any_element(),
         );
 
-        // Child 1: Live miniature shelf preview
-        children.push(
+        // Live miniature shelf preview
+        pane.push(
             div()
                 .flex_none()
                 .p(rems(1.0))
@@ -1982,7 +1919,8 @@ impl Home {
                 )
                 .child(right_el);
 
-            children.push(
+            pane.push_target(
+                SettingsTarget::TmdbField(field),
                 modal_button(
                     format!("sr-tmdb:{field:?}"),
                     focused,
@@ -2000,7 +1938,7 @@ impl Home {
             );
         }
 
-        children
+        pane.finish()
     }
 
     pub(crate) fn render_home_rows_modal(
@@ -2117,7 +2055,7 @@ impl Home {
                             } else {
                                 0xffffff29
                             }))
-                            .child(Input::new(&self.row_name_input)),
+                            .child(Input::new(&self.settings_ui.row_name_input)),
                     )
                     .child(
                         div()
