@@ -942,7 +942,10 @@ impl Home {
                 }
                 return;
             }
-            if key != "enter" {
+            // While a modal is open, Enter belongs to the modal's selection
+            // (genre pills, Done, row actions); only field-level activation
+            // defers Enter to key-up via select_press.
+            if self.settings.modal.is_some() || key != "enter" {
                 self.settings_key_down(key, window, cx);
             } else if !event.is_held {
                 self.select_press

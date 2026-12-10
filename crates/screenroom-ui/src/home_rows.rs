@@ -2766,3 +2766,140 @@ fn tmdb_preview_samples(spec: &TmdbRowSpec) -> Vec<&'static PreviewSample> {
     }
     items
 }
+
+#[cfg(test)]
+mod tmdb_picker_tests {
+    use std::borrow::Cow;
+
+    use gpui::AppContext as _;
+    use gpui_kit;
+    use screenroom_core::settings::{
+        SettingsModal, SettingsSection, SettingsSubView, SettingsTarget, TmdbEditorField,
+    };
+
+    use super::tmdb_genres_for_media_type;
+    use crate::Home;
+
+    /// Boots a headless `Home` window the way `open_home` does, so modal state
+    /// and key dispatch behave like the real fixture. Returns the view plus a
+    /// visual test context bound to the caller's `TestAppContext`.
+    fn launch_home<'a>(
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (gpui::Entity<Home>, &'a mut gpui::VisualTestContext) {
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::Theme::change(crate::ThemeMode::Dark, None, app);
+            let manrope: &[&[u8]] = &[
+                include_bytes!("../assets/manrope-400.ttf"),
+                include_bytes!("../assets/manrope-500.ttf"),
+                include_bytes!("../assets/manrope-600.ttf"),
+                include_bytes!("../assets/manrope-700.ttf"),
+            ];
+            let _ = app
+                .text_system()
+                .add_fonts(manrope.iter().copied().map(Cow::Borrowed).collect());
+            let _ = app
+                .text_system()
+                .add_fonts(vec![Cow::Borrowed(include_bytes!(
+                    "../assets/instrument_serif.ttf"
+                ))]);
+        });
+        let (home, cx) = cx.add_window_view(|window, cx| Home::new(window, cx));
+        // open_home focuses the root focus handle after building the view;
+        // key dispatch needs it focused.
+        let focus = cx.update_entity(&home, |home, _| home.keyboard_focus.clone());
+        cx.update(|window, app| focus.focus(window, app));
+        (home, cx)
+    }
+
+    /// Opens Settings → Home Rows → the New TMDB Row editor, then the genre
+    /// picker modal — the same flow as the TV report.
+    fn open_genre_picker(cx: &mut gpui::VisualTestContext, home: &gpui::Entity<Home>) {
+        home.update_in(cx, |home, window, cx| {
+            home.open_settings(SettingsSection::HomeRows, true, cx);
+            home.home_rows_activate_target(&SettingsTarget::AddTmdb, window, cx);
+            assert!(
+                matches!(
+                    home.settings.sub_view,
+                    Some(SettingsSubView::TmdbEditor { .. })
+                ),
+                "TMDB editor should be open"
+            );
+            home.home_rows_activate_target(
+                &SettingsTarget::TmdbField(TmdbEditorField::Genres),
+                window,
+                cx,
+            );
+            assert!(
+                matches!(home.settings.modal, Some(SettingsModal::TmdbPicker { .. })),
+                "genre picker modal should be open"
+            );
+        });
+    }
+
+    /// TV report: with the genre picker open, OK on a genre pill toggles that
+    /// pill, OK on "Done" closes the picker, and Back dismisses only the
+    /// picker (the TMDB editor stays open).
+    #[gpui::test]
+    fn picker_responds_to_remote_ok_and_back(cx: &mut gpui::TestAppContext) {
+        let (home, cx) = launch_home(cx);
+        cx.update(|window, app| window.draw(app).clear(app));
+        open_genre_picker(cx, &home);
+        cx.update(|window, app| window.draw(app).clear(app));
+
+        // Move to the second pill and press OK.
+        cx.simulate_keystrokes("down enter");
+        let (selected, genres, media_type) = cx.update_entity(&home, |home, _| {
+            let selected = match home.settings.modal {
+                Some(SettingsModal::TmdbPicker { selected, .. }) => selected,
+                _ => panic!("genre picker should still be open"),
+            };
+            let genres = match &home.settings.sub_view {
+                Some(SettingsSubView::TmdbEditor { draft, .. }) => draft.spec.genres.clone(),
+                _ => panic!("TMDB editor should still be open"),
+            };
+            let media_type = match &home.settings.sub_view {
+                Some(SettingsSubView::TmdbEditor { draft, .. }) => draft.spec.media_type,
+                _ => unreachable!(),
+            };
+            (selected, genres, media_type)
+        });
+        let expected = tmdb_genres_for_media_type(media_type)[1].id;
+        assert_eq!(selected, 1, "OK must not reset the picker selection");
+        assert_eq!(genres, vec![expected], "OK must toggle the focused pill");
+
+        // OK on "Done" closes the picker and keeps the editor open.
+        cx.update_entity(&home, |home, _| {
+            let count = match &home.settings.sub_view {
+                Some(SettingsSubView::TmdbEditor { draft, .. }) => {
+                    tmdb_genres_for_media_type(draft.spec.media_type).len()
+                }
+                _ => panic!("TMDB editor should still be open"),
+            };
+            if let Some(SettingsModal::TmdbPicker { selected, .. }) = home.settings.modal.as_mut() {
+                *selected = count + 1; // index of the Done button
+            }
+        });
+        cx.simulate_keystrokes("enter");
+        let picker_state = cx.update_entity(&home, |home, _| {
+            (
+                home.settings.modal.is_some(),
+                home.settings.sub_view.is_some(),
+            )
+        });
+        assert!(!picker_state.0, "OK on Done must close the picker");
+        assert!(picker_state.1, "Done must keep the TMDB editor open");
+
+        // Back dismisses only the picker, not the whole editor.
+        open_genre_picker(cx, &home);
+        cx.simulate_keystrokes("escape");
+        let back_state = cx.update_entity(&home, |home, _| {
+            (
+                home.settings.modal.is_some(),
+                home.settings.sub_view.is_some(),
+            )
+        });
+        assert!(!back_state.0, "Back must dismiss the picker");
+        assert!(back_state.1, "Back must keep the TMDB editor open");
+    }
+}
