@@ -1,6 +1,4 @@
-#[cfg(target_os = "android")]
-use std::collections::HashSet;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(target_os = "android")]
 use std::sync::LazyLock;
 use std::time::Instant;
@@ -25,7 +23,7 @@ use screenroom_core::{
     rows::{RowSource, TmdbRowSpec},
     tv_listings::{CatalogKind, Listing},
 };
-use screenroom_media::tmdb::{Details, Entry, Kind};
+use screenroom_media::tmdb::{Details, Entry, Kind, RowPage};
 #[cfg(target_os = "android")]
 use screenroom_media::tmdb::{MatchCache, Query, RowCache, Tmdb, row_cache_key};
 #[cfg(target_os = "android")]
@@ -87,10 +85,22 @@ pub(crate) enum RowFetchState {
     Failed(Instant),
 }
 
+/// Per-row pagination state for infinite scrolling of TMDB shelves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RowPageState {
+    /// Number of TMDB pages fetched and merged into the row so far.
+    pub(crate) loaded_pages: u32,
+    /// Whether the last fetched page indicated more pages are available.
+    pub(crate) has_more: bool,
+}
+
 #[derive(Default)]
 pub struct Catalog {
     index: HashMap<String, (String, usize)>,
     pub(crate) rows: BTreeMap<String, Vec<Entry>>,
+    /// Pagination state per row id; present once a row has been loaded
+    /// through the paginated fetch path.
+    pub(crate) row_pages: HashMap<String, RowPageState>,
     #[cfg(target_os = "android")]
     pub(crate) row_states: HashMap<String, RowFetchState>,
     #[cfg(target_os = "android")]
@@ -146,6 +156,7 @@ impl Catalog {
 
     pub fn remove_row(&mut self, row_id: &str) {
         self.rows.remove(row_id);
+        self.row_pages.remove(row_id);
         self.rebuild_index();
         #[cfg(target_os = "android")]
         {
@@ -163,6 +174,7 @@ impl Catalog {
     #[cfg(target_os = "android")]
     pub fn invalidate_rows(&mut self) {
         self.row_states.clear();
+        self.row_pages.clear();
         self.in_flight_rows.clear();
         self.row_tasks.clear();
         self.pruned_cache = false;
@@ -170,6 +182,94 @@ impl Catalog {
 
     pub fn row_entries(&self, row_id: &str) -> &[Entry] {
         self.rows.get(row_id).map_or(&[], Vec::as_slice)
+    }
+
+    // The pagination methods below are only called from the Android-gated
+    // `ensure_nearby_tmdb_rows` and from unit tests, so Linux builds would
+    // otherwise flag them as dead code.
+    /// The next page a row should fetch, if a load may start: some page was
+    /// loaded, the last page reported more available, and none is in flight.
+    /// Concurrency is governed by `in_flight_rows`; this only gates duplicates.
+    #[allow(dead_code)]
+    pub(crate) fn next_pending_page(&self, row_id: &str) -> Option<u32> {
+        let state = self.row_pages.get(row_id)?;
+        if !state.has_more {
+            return None;
+        }
+        Some(state.loaded_pages.saturating_add(1))
+    }
+
+    /// Focus within this many cards of a shelf's end triggers a next-page fetch.
+    #[allow(dead_code)]
+    const TRAILING_PREFETCH_CARDS: usize = 5;
+
+    /// Returns the page to prefetch for a row whose focus sits within
+    /// `TRAILING_PREFETCH_CARDS` of the loaded entries' end, or `None` when
+    /// nothing needs fetching: focus is not near the trailing edge, the row
+    /// is exhausted, or a load is already in flight.
+    #[allow(dead_code)]
+    pub(crate) fn trailing_prefetch_page(
+        &self,
+        row_id: &str,
+        focus_item: Option<&str>,
+    ) -> Option<u32> {
+        let entries = self.rows.get(row_id)?;
+        let item = focus_item?;
+        let position = entries.iter().position(|entry| entry_id(entry) == item)?;
+        if entries.len() - position > Self::TRAILING_PREFETCH_CARDS {
+            return None;
+        }
+        self.next_pending_page(row_id)
+    }
+
+    /// Records pagination metadata for a page that was fetched outside the
+    /// append path (e.g. a cached initial load with unknown page count).
+    #[allow(dead_code)]
+    pub(crate) fn note_page_loaded(&mut self, row_id: &str, page: u32, total_pages: Option<u32>) {
+        let state = self.row_pages.entry(row_id.to_owned()).or_default();
+        state.loaded_pages = state.loaded_pages.max(page.max(1));
+        state.has_more = total_pages.is_none_or(|total| page.max(1) < total);
+    }
+
+    /// Merges a fetched row page into the catalog: page 1 replaces the row
+    /// (matching the initial fetch semantics); later pages append entries not
+    /// already present, deduplicating by `(kind, id)` without allocating.
+    /// Returns how many entries were newly added.
+    #[allow(dead_code)]
+    pub(crate) fn apply_row_page(&mut self, row_id: &str, page: RowPage) -> usize {
+        if page.page <= 1 {
+            let count = page.entries.len();
+            self.rows.insert(row_id.to_owned(), page.entries);
+            self.rebuild_index();
+            self.note_page_loaded(row_id, page.page, Some(page.total_pages));
+            return count;
+        }
+        let mut seen: HashSet<(Kind, u64)> = self
+            .rows
+            .get(row_id)
+            .map(|entries| entries.iter().map(|entry| (entry.kind, entry.id)).collect())
+            .unwrap_or_default();
+        let mut fresh = Vec::new();
+        for entry in page.entries {
+            if seen.insert((entry.kind, entry.id)) {
+                fresh.push(entry);
+            }
+        }
+        let added = fresh.len();
+        let start = self.rows.entry(row_id.to_owned()).or_default().len();
+        self.rows
+            .get_mut(row_id)
+            .expect("row seeded above")
+            .extend(fresh);
+        // Appends never reorder existing entries, so the index can be
+        // extended incrementally instead of rebuilding every row.
+        for (offset, entry) in self.rows[row_id][start..].iter().enumerate() {
+            self.index
+                .entry(entry_id(entry))
+                .or_insert_with(|| (row_id.to_owned(), start + offset));
+        }
+        self.note_page_loaded(row_id, page.page, Some(page.total_pages));
+        added
     }
 
     #[cfg(target_os = "android")]
@@ -526,6 +626,10 @@ impl Home {
         cx: &mut Context<Self>,
     ) {
         let Ok(runtime) = &*MEDIA_RUNTIME else { return };
+        let (focus_row, focus_item) = match self.navigation.focus() {
+            Focus::Shelf { row, item } => (Some(row.clone()), item.clone()),
+            _ => (None, None),
+        };
         let focused_index = match self.navigation.focus() {
             Focus::Shelf { row, .. } => self
                 .preferences
@@ -587,7 +691,18 @@ impl Home {
             if self.catalog.in_flight_rows.contains(&row_id) {
                 continue;
             }
+            // Trailing-edge prefetch: when focus approaches the end of this
+            // row's loaded entries, fetch its next page even if the row
+            // loaded recently. `None` (no prefetch due) keeps the freshness
+            // guard active for recently loaded rows.
+            let prefetch_page = if focus_row.as_deref() == Some(row_id.as_str()) {
+                self.catalog
+                    .trailing_prefetch_page(&row_id, focus_item.as_deref())
+            } else {
+                None
+            };
             if !force
+                && prefetch_page.is_none()
                 && let Some(state) = self.catalog.row_states.get(&row_id)
                 && match state {
                     RowFetchState::Loaded(at) => at.elapsed() < Duration::from_secs(900),
@@ -596,6 +711,9 @@ impl Home {
             {
                 continue;
             }
+            // Trailing-edge prefetch: which page this row should fetch next
+            // (`None` when a load is already running or the row is exhausted).
+            let prefetch_page = self.catalog.next_pending_page(&row_id);
 
             let row_id_req = row_id.clone();
             let row_id_log = row_id.clone();
@@ -608,7 +726,7 @@ impl Home {
 
             enum RowUpdate {
                 Cached(Vec<Entry>),
-                Live(Vec<Entry>),
+                Live(RowPage),
             }
 
             let (updates, receiver) = async_channel::unbounded();
@@ -649,7 +767,11 @@ impl Home {
                     }
                 }
 
-                if is_fresh && !force {
+                // A fresh disk cache only short-circuits initial (page 1)
+                // loads. Trailing prefetches always continue to the network:
+                // the cache stores page 1, which says nothing about later
+                // pages.
+                if is_fresh && !force && prefetch_page.unwrap_or(1) <= 1 {
                     return Ok(());
                 }
 
@@ -657,14 +779,20 @@ impl Home {
                     return Err("Set TMDB_ACCESS_TOKEN in the repository .env and rebuild");
                 };
 
-                let entries = client.fetch_row(&spec).await.map_err(|error| {
-                    log::error!("TMDB row {row_id_log} failed: {error}");
-                    "Could not refresh TMDB row"
-                })?;
-                let _ = updates.try_send(RowUpdate::Live(entries.clone()));
+                let page = client
+                    .fetch_row_page(&spec, prefetch_page.unwrap_or(1))
+                    .await
+                    .map_err(|error| {
+                        log::error!("TMDB row {row_id_log} failed: {error}");
+                        "Could not refresh TMDB row"
+                    })?;
+                let _ = updates.try_send(RowUpdate::Live(page.clone()));
 
-                if let Some(dir) = cache_dir {
+                // Only page-1 fetches refresh the disk cache: it stores the
+                // initial batch that seeds cold starts.
+                if let (Some(dir), 1) = (cache_dir, prefetch_page.unwrap_or(1)) {
                     let lang = language;
+                    let entries = page.entries;
                     let _ = tokio::task::spawn_blocking(move || {
                         let _ = RowCache::write(&dir, &key, &lang, &entries, now);
                     })
@@ -679,11 +807,18 @@ impl Home {
                 while let Ok(update) = receiver.recv().await {
                     let _ = cx.update(|window, cx| {
                         let _ = home.update(cx, |home, cx| {
-                            let entries = match update {
-                                RowUpdate::Cached(entries) | RowUpdate::Live(entries) => entries,
-                            };
-                            home.catalog.rows.insert(row_id_req.clone(), entries);
-                            home.catalog.rebuild_index();
+                            match update {
+                                RowUpdate::Cached(entries) => {
+                                    // The disk cache stores the initial page
+                                    // batch; its total page count is unknown.
+                                    home.catalog.rows.insert(row_id_req.clone(), entries);
+                                    home.catalog.rebuild_index();
+                                    home.catalog.note_page_loaded(&row_id_req, 1, None);
+                                }
+                                RowUpdate::Live(page) => {
+                                    home.catalog.apply_row_page(&row_id_req, page);
+                                }
+                            }
                             home.sync_shelves();
                             home.maybe_match_focused_media(window, cx);
                             cx.notify();
@@ -704,6 +839,7 @@ impl Home {
                             }
                         }
                         Err(message) => {
+                            home.catalog.in_flight_rows.remove(&row_id_req);
                             home.catalog
                                 .row_states
                                 .insert(row_id_req.clone(), RowFetchState::Failed(Instant::now()));
@@ -966,6 +1102,103 @@ impl Home {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_page(page: u32, total_pages: u32, ids: &[u64]) -> RowPage {
+        RowPage {
+            page,
+            total_pages,
+            entries: ids
+                .into_iter()
+                .map(|&id| Entry {
+                    kind: Kind::Movie,
+                    id,
+                    title: format!("Movie {id}"),
+                    overview: None,
+                    backdrop_path: None,
+                    card_backdrop_path: None,
+                    poster_path: None,
+                    rating: None,
+                    year: None,
+                    genres: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    fn entry_ids(catalog: &Catalog, row_id: &str) -> Vec<u64> {
+        catalog
+            .row_entries(row_id)
+            .iter()
+            .map(|entry| entry.id)
+            .collect()
+    }
+
+    #[test]
+    fn initial_page_replaces_and_later_pages_append_deduplicated() {
+        let mut catalog = Catalog::default();
+
+        // Page 1 replaces any prior contents of the row.
+        assert_eq!(
+            catalog.apply_row_page("row", sample_page(1, 3, &[1, 2, 3])),
+            3
+        );
+        assert_eq!(entry_ids(&catalog, "row"), vec![1, 2, 3]);
+        let state = catalog.row_pages["row"];
+        assert_eq!(state.loaded_pages, 1);
+        assert!(state.has_more);
+
+        // Page 2 appends only entries not already present.
+        assert_eq!(
+            catalog.apply_row_page("row", sample_page(2, 3, &[3, 4, 5])),
+            2
+        );
+        assert_eq!(entry_ids(&catalog, "row"), vec![1, 2, 3, 4, 5]);
+        let state = catalog.row_pages["row"];
+        assert_eq!(state.loaded_pages, 2);
+        assert!(state.has_more);
+
+        // The final page clears has_more.
+        assert_eq!(catalog.apply_row_page("row", sample_page(3, 3, &[6])), 1);
+        assert!(!catalog.row_pages["row"].has_more);
+        assert_eq!(entry_ids(&catalog, "row"), vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn remove_row_drops_pagination_state() {
+        let mut catalog = Catalog::default();
+        catalog.apply_row_page("row", sample_page(1, 3, &[1, 2]));
+        assert!(catalog.row_pages.contains_key("row"));
+
+        catalog.remove_row("row");
+        assert!(catalog.row_pages.is_empty());
+        assert!(catalog.row_entries("row").is_empty());
+    }
+
+    #[test]
+    fn next_pending_page_advances_with_loaded_pages() {
+        let mut catalog = Catalog::default();
+        assert_eq!(catalog.next_pending_page("row"), None);
+
+        catalog.apply_row_page("row", sample_page(1, 3, &[1]));
+        assert_eq!(catalog.next_pending_page("row"), Some(2));
+
+        catalog.apply_row_page("row", sample_page(2, 3, &[4, 5]));
+        assert_eq!(catalog.next_pending_page("row"), Some(3));
+
+        // The last page reports no more pages.
+        catalog.apply_row_page("row", sample_page(3, 3, &[6]));
+        assert_eq!(catalog.next_pending_page("row"), None);
+    }
+
+    #[test]
+    fn note_page_loaded_records_unknown_totals_optimistically() {
+        let mut catalog = Catalog::default();
+        catalog.note_page_loaded("row", 1, None);
+        let state = catalog.row_pages["row"];
+        assert_eq!(state.loaded_pages, 1);
+        // Unknown totals are optimistic: more pages may exist.
+        assert!(state.has_more);
+    }
 
     fn sample_details(trailer_key: Option<&str>) -> Details {
         Details {

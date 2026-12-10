@@ -131,6 +131,9 @@ pub struct TmdbRowSpec {
     pub region: Option<String>,
     pub watch_providers: Vec<u32>,
     pub sort_order: TmdbSortOrder,
+    /// Maximum entries per TMDB page fetch (TMDB serves 20 per page for
+    /// most endpoints). Doubles as the shelf's initial batch size; later
+    /// pages are appended by trailing-focus prefetch.
     pub limit: u8,
 }
 

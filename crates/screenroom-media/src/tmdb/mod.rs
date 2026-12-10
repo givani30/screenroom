@@ -175,11 +175,25 @@ impl Tmdb {
     }
 
     pub async fn fetch_row(&self, spec: &TmdbRowSpec) -> Result<Vec<Entry>, Error> {
+        Ok(self.fetch_row_page(spec, 1).await?.entries)
+    }
+
+    /// Fetches a single page of a TMDB row; `page` numbering starts at 1.
+    /// For mixed rows, movie and TV requests run concurrently on the same
+    /// page number and their entries are interleaved.
+    pub async fn fetch_row_page(&self, spec: &TmdbRowSpec, page: u32) -> Result<RowPage, Error> {
+        let page = page.max(1);
         let sanitized = spec.sanitized();
         let limit = usize::from(sanitized.limit);
         let filter_digital = should_filter_digital_movies(&sanitized);
-        let requests = resolve_row_requests(&sanitized, &self.language);
-        let mut entries = if requests.len() == 1 {
+        let requests: Vec<ResolvedRequest> = resolve_row_requests(&sanitized, &self.language)
+            .into_iter()
+            .map(|mut request| {
+                request.query.push(("page".to_owned(), page.to_string()));
+                request
+            })
+            .collect();
+        let (mut entries, total_pages) = if requests.len() == 1 {
             let req = &requests[0];
             let segs: Vec<&str> = req.segments.iter().map(String::as_str).collect();
             let params: Vec<(&str, &str)> = req
@@ -190,18 +204,12 @@ impl Tmdb {
             let titles: Titles = self
                 .get_with_language(&segs, &params, &self.language)
                 .await?;
-            let mut ids = HashSet::new();
-            let mut page_entries: Vec<Entry> = titles
-                .results
-                .into_iter()
-                .filter_map(|title| title.entry(req.kind))
-                .filter(|entry| ids.insert(entry.id))
-                .collect();
+            let (mut page_entries, total_pages) = entries_from_titles(titles, req.kind);
             if req.kind == Kind::Movie && filter_digital {
                 page_entries = self.filter_digital_movies(page_entries).await;
             }
             page_entries.truncate(limit);
-            page_entries
+            (page_entries, total_pages)
         } else {
             let (movie_req, tv_req) = (&requests[0], &requests[1]);
             let m_segs: Vec<&str> = movie_req.segments.iter().map(String::as_str).collect();
@@ -221,23 +229,20 @@ impl Tmdb {
                 self.get_with_language::<Titles>(&t_segs, &t_params, &self.language),
             )
             .await;
-            let mut movies: Vec<Entry> = movies_res?
-                .results
-                .into_iter()
-                .filter_map(|t| t.entry(Kind::Movie))
-                .collect();
+            let (mut movies, movie_pages) = entries_from_titles(movies_res?, Kind::Movie);
             if filter_digital {
                 movies = self.filter_digital_movies(movies).await;
             }
-            let tv = tv_res?
-                .results
-                .into_iter()
-                .filter_map(|t| t.entry(Kind::Tv))
-                .collect();
-            merge_mixed_entries(movies, tv, limit)
+            let (tv, tv_pages) = entries_from_titles(tv_res?, Kind::Tv);
+            let entries = merge_mixed_entries(movies, tv, limit);
+            (entries, movie_pages.max(tv_pages))
         };
         self.hydrate_card_backdrops(&mut entries).await;
-        Ok(entries)
+        Ok(RowPage {
+            page,
+            total_pages,
+            entries,
+        })
     }
 
     async fn filter_digital_movies(&self, entries: Vec<Entry>) -> Vec<Entry> {
@@ -292,11 +297,41 @@ pub fn should_filter_digital_movies(spec: &TmdbRowSpec) -> bool {
     spec.preset != TmdbPreset::Upcoming && spec.watch_providers.is_empty()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedRequest {
     pub kind: Kind,
     pub segments: Vec<String>,
     pub query: Vec<(String, String)>,
+}
+
+/// One fetched page of a TMDB shelf row: the entries plus the row's
+/// pagination metadata (the maximum across interleaved movie & TV requests).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowPage {
+    pub page: u32,
+    pub total_pages: u32,
+    pub entries: Vec<Entry>,
+}
+
+impl RowPage {
+    /// Whether another page can be fetched after this one.
+    pub fn has_more(&self) -> bool {
+        self.page < self.total_pages
+    }
+}
+
+/// Converts a titles response into deduplicated entries plus the response's
+/// total page count (clamped to at least 1).
+fn entries_from_titles(titles: Titles, kind: Kind) -> (Vec<Entry>, u32) {
+    let total_pages = titles.total_pages.max(1);
+    let mut seen = HashSet::new();
+    let entries = titles
+        .results
+        .into_iter()
+        .filter_map(|title| title.entry(kind))
+        .filter(|entry| seen.insert(entry.id))
+        .collect();
+    (entries, total_pages)
 }
 
 /// Resolves a `TmdbRowSpec` into one (Movie or Tv) or two (Mixed) validated TMDB requests.
@@ -498,6 +533,12 @@ struct Market {
 #[derive(Deserialize)]
 struct Titles {
     results: Vec<Title>,
+    #[serde(default = "default_total_pages")]
+    total_pages: u32,
+}
+
+fn default_total_pages() -> u32 {
+    1
 }
 
 #[derive(Deserialize)]
@@ -1192,6 +1233,101 @@ mod tests {
         t2.kind = Kind::Tv;
         let merged = merge_mixed_entries(vec![m1.clone(), m2.clone()], vec![t1.clone(), t2], 3);
         assert_eq!(merged, vec![m1, t1, m2]);
+    }
+
+    /// Builds a `Titles` JSON response with `count` unique entries whose ids
+    /// start at `start_id`. Emits both `title` (movies) and `name` (series)
+    /// so entries parse for either kind.
+    fn titles_payload(page: u32, total_pages: u32, start_id: u64, count: usize) -> String {
+        let results: Vec<String> = (start_id..start_id + count as u64)
+            .map(|id| {
+                format!(
+                    r#"{{"id":{id},"title":"Title {id}","name":"Title {id}","release_date":"2024-01-01"}}"#
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"page":{page},"total_pages":{total_pages},"results":[{}]}}"#,
+            results.join(",")
+        )
+    }
+
+    #[test]
+    fn entries_from_titles_deduplicates_and_reports_pagination() {
+        // Same movie id appears twice with different metadata: keep the first.
+        let payload = r#"{"page":2,"total_pages":7,"results":[
+            {"id":5,"media_type":"movie","title":"First","release_date":"2020-01-01"},
+            {"id":5,"media_type":"movie","title":"Second","release_date":"2021-01-01"},
+            {"id":6,"media_type":"movie","title":"Third","release_date":"2022-01-01"}
+        ]}"#;
+        let titles: Titles = serde_json::from_str(payload).unwrap();
+        let (entries, total_pages) = entries_from_titles(titles, Kind::Movie);
+        assert_eq!(total_pages, 7);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].title, "First");
+        assert_eq!(entries[1].title, "Third");
+    }
+
+    #[test]
+    fn mixed_media_pagination_dedups_across_pages_and_caps_total_pages() {
+        // Page 1: movies 1..=3 and tv 3..=5; page 3 of a 3-page row.
+        let movies: Titles = serde_json::from_str(&titles_payload(1, 3, 1, 3)).unwrap();
+        let tv: Titles = serde_json::from_str(&titles_payload(2, 2, 3, 3)).unwrap();
+
+        let (movie_entries, movie_total) = entries_from_titles(movies, Kind::Movie);
+        let (tv_entries, tv_total) = entries_from_titles(tv, Kind::Tv);
+        assert_eq!(movie_total, 3);
+        assert_eq!(tv_total, 2);
+
+        // Interleaved merge alternates one movie, one series, and dedups
+        // by (kind, id).
+        let merged = merge_mixed_entries(movie_entries, tv_entries, 6);
+        assert_eq!(
+            merged.iter().map(|e| (e.kind, e.id)).collect::<Vec<_>>(),
+            vec![
+                (Kind::Movie, 1),
+                (Kind::Tv, 3),
+                (Kind::Movie, 2),
+                (Kind::Tv, 4),
+                (Kind::Movie, 3),
+                (Kind::Tv, 5),
+            ]
+        );
+
+        // Row pagination metadata: 3 movie pages > 2 tv pages.
+        let row_page = RowPage {
+            page: 1,
+            total_pages: movie_total.max(tv_total),
+            entries: merged,
+        };
+        assert!(row_page.has_more());
+        assert!(
+            !RowPage {
+                page: 3,
+                total_pages: row_page.total_pages,
+                entries: Vec::new()
+            }
+            .has_more()
+        );
+    }
+
+    #[test]
+    fn row_page_pagination_counts_missing_metadata_default_to_one_page() {
+        // Legacy-shaped responses without page metadata parse with defaults.
+        let payload = r#"{"results":[{"id":9,"media_type":"movie","title":"Solo"}]}"#;
+        let titles: Titles = serde_json::from_str(payload).unwrap();
+        assert_eq!(titles.total_pages, 1);
+
+        let (entries, total) = entries_from_titles(titles, Kind::Movie);
+        assert_eq!(total, 1);
+        assert_eq!(entries.len(), 1);
+
+        let page = RowPage {
+            page: 1,
+            total_pages: total,
+            entries,
+        };
+        assert!(!page.has_more());
     }
 
     #[test]
