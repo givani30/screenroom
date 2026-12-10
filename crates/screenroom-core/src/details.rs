@@ -88,6 +88,68 @@ pub fn editorial_metadata_line(
     parts.join("   ·   ")
 }
 
+/// Returns individual editorial metadata parts in wrap-friendly order
+/// (`year`, `★ rating`, `seasons`, `runtime`, `genres`) so ratings never orphan.
+pub fn editorial_metadata_parts(
+    year: Option<u16>,
+    runtime: Option<(u16, bool)>,
+    seasons: Option<u16>,
+    series: bool,
+    genres: &[String],
+    rating: Option<f64>,
+) -> Vec<String> {
+    let mut parts = Vec::new();
+    if let Some(year) = year {
+        parts.push(year.to_string());
+    }
+    if let Some(rating) = rating {
+        parts.push(format!("★ {rating:.1}"));
+    }
+    if series && let Some(count) = seasons.filter(|&n| n > 0) {
+        parts.push(if count == 1 {
+            "1 Season".to_owned()
+        } else {
+            format!("{count} Seasons")
+        });
+    }
+    if let Some((minutes, last_episode)) = runtime {
+        parts.push(runtime_label(minutes, last_episode, series));
+    }
+    let genres = genres
+        .iter()
+        .take(3)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !genres.is_empty() {
+        parts.push(genres);
+    }
+    parts
+}
+
+/// Strips control/format characters and collapses Unicode whitespace into single
+/// ASCII spaces, returning `None` if nothing remains.
+pub fn sanitize_editorial_text(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else if c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{FEFF}' | '\u{2060}') {
+            continue;
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(c);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Matches TMDB streaming provider names against installed Android TV apps,
 /// returning deduplicated `(display_name, package_id)` pairs in priority order.
 pub fn match_installed_providers(
@@ -187,6 +249,35 @@ mod tests {
             ),
             "2024   ·   2 Seasons   ·   52 min per episode   ·   Sci-Fi, Drama   ·   ★ 8.4"
         );
+        assert_eq!(
+            editorial_metadata_parts(
+                Some(2024),
+                Some((52, false)),
+                Some(2),
+                true,
+                &genres,
+                Some(8.4)
+            ),
+            vec![
+                "2024",
+                "★ 8.4",
+                "2 Seasons",
+                "52 min per episode",
+                "Sci-Fi, Drama",
+            ]
+        );
+    }
+
+    #[test]
+    fn sanitize_editorial_text_strips_control_chars_and_normalizes_whitespace() {
+        assert_eq!(
+            sanitize_editorial_text(
+                "\u{3000}\t\u{200B}Detectives\u{00A0}from   the\npast.\u{FEFF}  "
+            ),
+            Some("Detectives from the past.".to_owned())
+        );
+        assert_eq!(sanitize_editorial_text(" \t\u{3000}\u{200B}\n "), None);
+        assert_eq!(sanitize_editorial_text(""), None);
     }
 
     #[test]

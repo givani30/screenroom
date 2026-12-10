@@ -13,8 +13,8 @@ use gpui::{Context, ImageSource, ScrollHandle, Window, px};
 use screenroom_core::{
     color::AmbientPalette,
     details::{
-        editorial_metadata_line, is_valid_youtube_key, match_installed_providers,
-        preferred_trailer_app,
+        editorial_metadata_parts, is_valid_youtube_key, match_installed_providers,
+        preferred_trailer_app, sanitize_editorial_text,
     },
     launcher::TvApp,
     navigation::Route,
@@ -255,7 +255,6 @@ impl Catalog {
             actions.push(DetailsAction::ToggleWatchlist { in_watchlist });
             actions.push(DetailsAction::ToggleHide { hidden });
         }
-        actions.push(DetailsAction::Back);
         actions
     }
 
@@ -342,7 +341,7 @@ impl Catalog {
     ) -> impl gpui::IntoElement {
         let actions = self.actions(installed_apps, in_watchlist, hidden);
         let selected_action = self.selected_action.min(actions.len().saturating_sub(1));
-        let (eyebrow, title, metadata, tagline, overview) =
+        let (eyebrow, title, metadata_parts, tagline, overview) =
             if let Some(entry) = self.details_entry.as_ref() {
                 let details = self.details.as_ref();
                 let eyebrow = if let Some((_, publisher, _)) = &self.details_listing {
@@ -359,7 +358,7 @@ impl Catalog {
                     .map(|details| details.genres.as_slice())
                     .filter(|genres| !genres.is_empty())
                     .unwrap_or(entry.genres.as_slice());
-                let metadata = editorial_metadata_line(
+                let metadata_parts = editorial_metadata_parts(
                     entry.year,
                     details.and_then(|details| {
                         details
@@ -374,12 +373,14 @@ impl Catalog {
                 (
                     eyebrow,
                     entry.title.clone(),
-                    metadata,
-                    details.and_then(|details| details.tagline.clone()),
-                    entry.overview.clone(),
+                    metadata_parts,
+                    details
+                        .and_then(|details| details.tagline.as_deref())
+                        .and_then(sanitize_editorial_text),
+                    entry.overview.as_deref().and_then(sanitize_editorial_text),
                 )
             } else {
-                (String::new(), String::new(), String::new(), None, None)
+                (String::new(), String::new(), Vec::new(), None, None)
             };
         #[cfg(target_os = "android")]
         let loading = self.details_task.is_some();
@@ -388,7 +389,7 @@ impl Catalog {
         let model = DetailsModel {
             eyebrow,
             title,
-            metadata,
+            metadata_parts,
             tagline,
             overview,
             loading,
@@ -983,7 +984,6 @@ mod tests {
                     in_watchlist: false,
                 },
                 DetailsAction::ToggleHide { hidden: false },
-                DetailsAction::Back,
             ]
         );
 
@@ -1005,7 +1005,6 @@ mod tests {
                 },
                 DetailsAction::ToggleWatchlist { in_watchlist: true },
                 DetailsAction::ToggleHide { hidden: false },
-                DetailsAction::Back,
             ]
         );
 
@@ -1029,7 +1028,6 @@ mod tests {
                     in_watchlist: false,
                 },
                 DetailsAction::ToggleHide { hidden: true },
-                DetailsAction::Back,
             ]
         );
         catalog.details_listing = None;
@@ -1047,7 +1045,6 @@ mod tests {
                     in_watchlist: false,
                 },
                 DetailsAction::ToggleHide { hidden: false },
-                DetailsAction::Back,
             ]
         );
     }

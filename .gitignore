@@ -23,3 +23,4 @@ tv-inventory.*.txt
 *.keystore
 
 /target/
+/docs/screenroom_editorial_split_v2.html

@@ -706,12 +706,22 @@ impl Home {
             "escape" => {
                 self.cancel_long_press();
                 self.global_search.press = None;
-                self.global_search.tmdb_task = None;
-                self.navigation.back();
-                self.scroll_to_focus();
-                self.keyboard_focus.focus(window, cx);
-                if self.navigation.route() == &Route::Home {
-                    self.maybe_match_focused_media(window, cx);
+                if input_focused {
+                    let lengths: Vec<usize> = self
+                        .search_groups(cx)
+                        .into_iter()
+                        .map(|g| g.items.len())
+                        .collect();
+                    self.global_search.selected = move_search_selection(None, &lengths, "down");
+                    self.keyboard_focus.focus(window, cx);
+                } else {
+                    self.global_search.tmdb_task = None;
+                    self.navigation.back();
+                    self.scroll_to_focus();
+                    self.keyboard_focus.focus(window, cx);
+                    if self.navigation.route() == &Route::Home {
+                        self.maybe_match_focused_media(window, cx);
+                    }
                 }
                 cx.notify();
                 true
@@ -764,6 +774,12 @@ impl Home {
         }
         if let Some(item) = self.selected_search_item(cx) {
             self.activate_search_item(item, false, window, cx);
+        } else {
+            self.global_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+            cx.notify();
         }
         true
     }

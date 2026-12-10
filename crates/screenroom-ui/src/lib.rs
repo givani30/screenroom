@@ -1600,13 +1600,6 @@ impl Home {
                     self.apply_settings(window, cx);
                 }
             }
-            details_view::DetailsAction::Back => {
-                self.navigation.back();
-                self.catalog.close();
-                self.scroll_to_focus();
-                self.maybe_match_focused_media(window, cx);
-                cx.notify();
-            }
         }
     }
 
