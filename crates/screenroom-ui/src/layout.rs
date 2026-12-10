@@ -26,6 +26,12 @@ pub const DRAWER_HORIZONTAL_CHROME_REM: f32 = 6.2;
 pub const DRAWER_COLUMN_GAP_REM: f32 = 0.95;
 pub const DRAWER_TILE_MAX_WIDTH_REM: f32 = 9.8;
 
+/// Search results grid: the page panel pads 2.75rem on each side, cards are
+/// media-card sized, and columns follow the viewport like the app drawer.
+pub const SEARCH_PANEL_HORIZONTAL_CHROME_REM: f32 = 5.5;
+pub const SEARCH_CARD_WIDTH_REM: f32 = MEDIA_CARD_WIDTH_REM;
+pub const SEARCH_COLUMN_GAP_REM: f32 = 0.75;
+
 pub const fn card_height_rem(width_rem: f32) -> f32 {
     width_rem * CARD_ASPECT_HEIGHT / CARD_ASPECT_WIDTH
 }
@@ -53,6 +59,16 @@ pub fn drawer_tile_max_width_px(viewport_width_px: f32, rem_px: f32, columns: us
     let gaps_rem =
         DRAWER_HORIZONTAL_CHROME_REM + DRAWER_COLUMN_GAP_REM * columns.saturating_sub(1) as f32;
     ((viewport_width_px - rem_px.max(1.0) * gaps_rem) / columns as f32).max(0.0)
+}
+
+/// Columns of wrapped search-result cards across the viewport width.
+pub fn search_columns(viewport_width_px: f32, rem_px: f32) -> usize {
+    let rem_px = rem_px.max(1.0);
+    let available = (viewport_width_px - rem_px * SEARCH_PANEL_HORIZONTAL_CHROME_REM).max(0.0);
+    ((available + rem_px * SEARCH_COLUMN_GAP_REM)
+        / (rem_px * (SEARCH_CARD_WIDTH_REM + SEARCH_COLUMN_GAP_REM)))
+        .floor()
+        .max(1.0) as usize
 }
 
 /// Offset along one scroll axis that brings a focused child into view with

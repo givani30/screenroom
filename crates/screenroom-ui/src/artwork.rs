@@ -81,6 +81,18 @@ impl MediaArtwork {
         entry.image.clone()
     }
 
+    /// Read-only cache lookup for render paths that hold other borrows and
+    /// cannot refresh the recency timestamp.
+    pub fn peek_image(&self, request: &Request) -> Option<Arc<RenderImage>> {
+        self.cached.get(request)?.image.clone()
+    }
+
+    /// Whether a request (successful or failed) is already cached, so
+    /// render-time prefetch passes don't re-queue it.
+    pub fn contains(&self, request: &Request) -> bool {
+        self.cached.contains_key(request)
+    }
+
     pub fn image_with_palette(
         &mut self,
         request: &Request,

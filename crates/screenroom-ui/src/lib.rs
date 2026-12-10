@@ -315,7 +315,8 @@ impl Home {
                         .iter()
                         .map(|g| g.items.len())
                         .collect();
-                    let next = search::move_search_selection(None, &lengths, "down");
+                    let columns = home.search_columns(window);
+                    let next = search::move_search_selection(None, &lengths, "down", columns);
                     home.global_search.selected = next;
                     if next.is_some() {
                         home.keyboard_focus.focus(window, cx);
@@ -2393,7 +2394,7 @@ impl Render for Home {
                 view.child(self.render_drawer(live_accent, live_glow, route_entrance, window, cx))
             })
             .when(self.navigation.route() == &Route::Search, |view| {
-                view.child(self.render_search(live_accent, live_glow, route_entrance, cx))
+                view.child(self.render_search(window, live_accent, live_glow, route_entrance, cx))
             });
         let view = view.when_some(
             self.render_overlay(live_accent, route_entrance, cx),
