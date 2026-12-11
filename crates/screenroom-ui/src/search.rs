@@ -399,10 +399,10 @@ impl Home {
     }
 
     pub(crate) fn on_global_search_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let query = self.global_search_input.read(cx).value().to_string();
-        if query == self.global_search.query {
+        if *self.global_search_input.read(cx).text() == *self.global_search.query {
             return;
         }
+        let query = self.global_search_input.read(cx).value().to_string();
         self.global_search.query = query.clone();
         self.global_search.selected = None;
         self.cancel_long_press();
@@ -1472,5 +1472,95 @@ mod tests {
         let up = move_search_selection(up, &lengths, "up", 1);
         assert_eq!(up, Some(SearchSelection { group: 0, item: 0 }));
         assert_eq!(move_search_selection(up, &lengths, "up", 1), None);
+    }
+
+    #[gpui::test]
+    fn ime_preedit_syncs_via_observe_in_and_ignores_blink_ticks(cx: &mut gpui::TestAppContext) {
+        use gpui::{Entity, EntityInputHandler, Render, Subscription};
+        use gpui_kit::component::input::InputState;
+
+        struct PreeditHarness {
+            input: Entity<InputState>,
+            synced_query: String,
+            sync_count: usize,
+            _observer: Subscription,
+        }
+
+        impl Render for PreeditHarness {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                gpui::div()
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let (harness, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| InputState::new(window, cx));
+            let observer =
+                cx.observe_in(&input, window, |this: &mut PreeditHarness, input, _, cx| {
+                    if *input.read(cx).text() == *this.synced_query {
+                        return;
+                    }
+                    this.synced_query = input.read(cx).value().to_string();
+                    this.sync_count += 1;
+                });
+            PreeditHarness {
+                input,
+                synced_query: String::new(),
+                sync_count: 0,
+                _observer: observer,
+            }
+        });
+
+        let input = cx.update_entity(&harness, |h, _| h.input.clone());
+
+        // Simulate Android Leanback IME composing text without InputEvent::Change.
+        harness.update_in(cx, |_, window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(None, "du", Some(2..2), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update_entity(&harness, |h, _| {
+            assert_eq!(h.synced_query, "du");
+            assert_eq!(h.sync_count, 1);
+        });
+
+        // Plain notify (e.g., cursor blink tick) must not re-sync or allocate.
+        harness.update_in(cx, |_, _, cx| {
+            input.update(cx, |_, cx| cx.notify());
+        });
+        cx.run_until_parked();
+        cx.update_entity(&harness, |h, _| {
+            assert_eq!(h.synced_query, "du");
+            assert_eq!(h.sync_count, 1);
+        });
+
+        // Continuing IME composition updates the synced query.
+        harness.update_in(cx, |_, window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(None, "dune", Some(4..4), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update_entity(&harness, |h, _| {
+            assert_eq!(h.synced_query, "dune");
+            assert_eq!(h.sync_count, 2);
+        });
+
+        // Clearing preedit syncs back to empty.
+        harness.update_in(cx, |_, window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(None, "", None, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update_entity(&harness, |h, _| {
+            assert_eq!(h.synced_query, "");
+            assert_eq!(h.sync_count, 3);
+        });
     }
 }

@@ -257,7 +257,9 @@ pub(crate) struct Home {
     catalog: catalog::Catalog,
     active_rem_size: f32,
     _search_events: Subscription,
+    _search_observer: Subscription,
     _global_search_events: Subscription,
+    _global_search_observer: Subscription,
     _activation: Subscription,
     onboarding: Option<Entity<onboarding::OnboardingView>>,
     _onboarding_sub: Option<Subscription>,
@@ -274,9 +276,7 @@ impl Home {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find installed apps"));
         let search_events = cx.subscribe_in(&search, window, |home, _, event, window, cx| {
             if matches!(event, InputEvent::Change) {
-                home.drawer.selection = None;
-                home.cancel_long_press();
-                home.press.cancel();
+                home.on_drawer_search_change(cx);
             }
             if matches!(event, InputEvent::PressEnter { .. }) && home.drawer_open() {
                 home.drawer.selection = None;
@@ -291,6 +291,9 @@ impl Home {
                 _ => {}
             }
             cx.notify();
+        });
+        let search_observer = cx.observe_in(&search, window, |home, _, _, cx| {
+            home.on_drawer_search_change(cx);
         });
         let global_search_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -331,6 +334,10 @@ impl Home {
                 }
             },
         );
+        let global_search_observer =
+            cx.observe_in(&global_search_input, window, |home, _, window, cx| {
+                home.on_global_search_change(window, cx);
+            });
         let row_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Row title"));
         let row_name_events =
             cx.subscribe_in(&row_name_input, window, |home, _, event, window, cx| {
@@ -517,7 +524,9 @@ impl Home {
             catalog: catalog::Catalog::default(),
             active_rem_size: 16.0,
             _search_events: search_events,
+            _search_observer: search_observer,
             _global_search_events: global_search_events,
+            _global_search_observer: global_search_observer,
             _activation: activation,
             onboarding: None,
             _onboarding_sub: None,

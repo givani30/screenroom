@@ -15,6 +15,7 @@ use crate::{AppArtwork, Home, PressTarget, layout, settings, shelves::focus_ring
 
 #[derive(Default)]
 pub(crate) struct DrawerState {
+    pub(crate) query: String,
     pub(crate) selection: Option<String>,
     pub(crate) scroll: ScrollHandle,
 }
@@ -245,6 +246,7 @@ impl Home {
         self.cancel_long_press();
         self.press.cancel();
         self.drawer.scroll.scroll_to_item(0);
+        self.drawer.query.clear();
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
         self.drawer.selection = self
@@ -254,6 +256,17 @@ impl Home {
             .map(|app| app.id.clone());
         self.navigation.open(route);
         self.motion.route_transition = Some(Instant::now());
+        cx.notify();
+    }
+
+    pub(crate) fn on_drawer_search_change(&mut self, cx: &mut Context<Self>) {
+        if *self.search.read(cx).text() == *self.drawer.query {
+            return;
+        }
+        self.drawer.query = self.search.read(cx).value().to_string();
+        self.drawer.selection = None;
+        self.cancel_long_press();
+        self.press.cancel();
         cx.notify();
     }
 
