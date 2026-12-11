@@ -89,8 +89,11 @@ impl Tmdb {
                 &[("include_adult", "false"), ("query", query)],
             )
             .await?;
-        let mut entries = multi_search_entries(results, limit);
-        self.hydrate_card_backdrops(&mut entries).await;
+        let entries = multi_search_entries(results, limit);
+        // No `hydrate_card_backdrops` here: search cards render tiles without
+        // a hero backdrop, so awaiting up to `limit` extra /images requests
+        // would only delay first results behind network round-trips that the
+        // UI never shows. Row shelves hydrate separately.
         Ok(entries)
     }
 
