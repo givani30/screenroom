@@ -78,6 +78,10 @@ pub(crate) struct SearchContextMenu {
     pub(crate) selected: usize,
 }
 
+/// Key of the animated scroll spring driving `#global-search-results`.
+/// Shared by `retarget_scroll` and every place that resets the list scroll.
+pub(crate) const SEARCH_SCROLL_SPRING: &str = "search-results";
+
 #[derive(Default)]
 pub(crate) struct SearchState {
     pub(crate) query: String,
@@ -122,6 +126,14 @@ impl SearchState {
             .items
             .get(sel.item)
             .cloned()
+    }
+
+    /// Drop the selection and return the list scroll to the top, for a fresh
+    /// query: the previous results' offset must not carry into (or leave an
+    /// in-flight spring offset for) the new result set.
+    pub(crate) fn reset_scroll_for_new_query(&mut self) {
+        self.selected = None;
+        self.scroll.set_offset(point(px(0.0), px(0.0)));
     }
 }
 
@@ -329,10 +341,15 @@ pub(crate) fn move_search_selection(
         (Some(sel), "down") => {
             let len = group_lengths.get(sel.group).copied().unwrap_or(1);
             let col = sel.item % columns;
-            if sel.item + columns < len {
+            let next_row = (sel.item / columns + 1) * columns;
+            if next_row < len {
+                // Matches `drawer_neighbor`: a short last row is reachable
+                // by clamping to its final item instead of skipping it, so
+                // every item of the group (and of the last group) can be
+                // reached by Down.
                 Some(SearchSelection {
                     group: sel.group,
-                    item: sel.item + columns,
+                    item: (sel.item + columns).min(len - 1),
                 })
             } else if sel.group + 1 < group_lengths.len() {
                 let next_len = group_lengths[sel.group + 1];
@@ -405,7 +422,7 @@ impl Home {
         self.cancel_long_press();
         self.press.cancel();
         self.global_search.context_menu = None;
-        self.global_search.scroll.scroll_to_item(0);
+        self.reset_search_scroll();
         self.global_search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.navigation.open(Route::Search);
@@ -423,7 +440,10 @@ impl Home {
         }
         let query = self.global_search_input.read(cx).value().to_string();
         self.global_search.query = query.clone();
-        self.global_search.selected = None;
+        // A new query replaces the whole result list: drop any in-flight
+        // scroll spring and return to the top, or a stale offset (or the
+        // spring animating towards it) leaves the new results scrolled off.
+        self.reset_search_scroll();
         self.cancel_long_press();
         self.press.cancel();
         self.global_search.context_menu = None;
@@ -774,14 +794,31 @@ impl Home {
         )
     }
 
+    /// Kill any in-flight results scroll spring and return the list to the
+    /// top, used when the query changes or focus returns to the search input.
+    fn reset_search_scroll(&mut self) {
+        self.motion.scroll_springs.remove(SEARCH_SCROLL_SPRING);
+        self.global_search.reset_scroll_for_new_query();
+    }
+
     /// Keep the selected card's row fully visible in the results list after
     /// D-pad movement, scrolling `#global-search-results` by the least amount
-    /// that shows the row. Follows the animated scroll spring the rest of the
+    /// that shows the row with a margin so the focus ring never clips at the
+    /// viewport edge. Follows the animated scroll spring the rest of the
     /// shell uses; `search_scroll_child_index` maps the selection to the row.
     fn scroll_search_selection_into_view(&mut self, columns: usize) {
+        let handle = self.global_search.scroll.clone();
         let Some(selected) = self.global_search.selected else {
+            // Back at the search input: show the top of the list.
+            self.reset_search_scroll();
             return;
         };
+        if selected.group == 0 && selected.item < columns {
+            // Row 0 of the first group: return to the very top so the first
+            // group header stays visible above the row.
+            self.retarget_scroll(SEARCH_SCROLL_SPRING, handle, point(px(0.0), px(0.0)));
+            return;
+        }
         let lengths: Vec<usize> = self
             .global_search
             .cached_groups
@@ -791,25 +828,27 @@ impl Home {
         let leading = self.global_search.tmdb_loading as usize
             + self.global_search.tmdb_error.is_some() as usize;
         let index = search_scroll_child_index(selected, &lengths, columns, leading);
-        let handle = self.global_search.scroll.clone();
         let bounds = handle.bounds();
         let offset = handle.offset();
+        let margin = px(36.0);
         let to = handle.bounds_for_item(index).map(|child| {
+            let y = crate::layout::focus_axis_offset(
+                bounds.top(),
+                bounds.bottom(),
+                child.top(),
+                child.bottom(),
+                child.size.height,
+                offset.y,
+                margin,
+            );
             // gpui scroll offset: content shifts by +offset, so scrolling
-            // down decreases y. Clamp so the row stays fully in view.
-            let top = bounds.top() - child.top();
-            let bottom = bounds.bottom() - child.bottom();
-            let y = if top > offset.y {
-                top
-            } else if bottom < offset.y {
-                bottom
-            } else {
-                offset.y
-            };
-            point(px(0.0), y)
+            // down decreases y. Clamp to the scrollable range so the row
+            // stays fully in view and the list never overshoots its ends.
+            let max_y = handle.max_offset().y.max(px(0.0));
+            point(px(0.0), y.clamp(-max_y, px(0.0)))
         });
         match to {
-            Some(to) => self.retarget_scroll("search-results", handle, to),
+            Some(to) => self.retarget_scroll(SEARCH_SCROLL_SPRING, handle, to),
             // The row has not been laid out yet; fall back to the handle's
             // immediate prepaint scroll.
             None => handle.scroll_to_item(index),
@@ -1468,10 +1507,14 @@ mod tests {
         let down = move_search_selection(right, &lengths, "down", columns);
         assert_eq!(down, Some(SearchSelection { group: 0, item: 4 }));
 
-        // Row 2 only holds item 6 (column 0), so there is no card below
-        // (0,4): down crosses into the next group at the same column.
+        // Row 2 only holds item 6 (column 0), so Down from (0,4) clamps
+        // into the short last row (drawer semantics) instead of skipping
+        // it, and Down from (0,6) crosses into the next group at the same
+        // column.
         let down = move_search_selection(down, &lengths, "down", columns);
-        assert_eq!(down, Some(SearchSelection { group: 1, item: 1 }));
+        assert_eq!(down, Some(SearchSelection { group: 0, item: 6 }));
+        let down = move_search_selection(down, &lengths, "down", columns);
+        assert_eq!(down, Some(SearchSelection { group: 1, item: 0 }));
 
         // Up walks back into the previous group's short last row, clamped to
         // its length, then up the full rows and finally to the input.
@@ -1483,19 +1526,91 @@ mod tests {
         assert_eq!(up, Some(SearchSelection { group: 0, item: 0 }));
         assert_eq!(move_search_selection(up, &lengths, "up", columns), None);
 
-        // Down at the last group stays put; left/right clamp at row edges.
+        // Down at the last group: (1,0) still has a short last row below,
+        // so Down clamps to its last item; from there Down stays put.
+        let down = move_search_selection(down, &lengths, "down", columns);
+        assert_eq!(down, Some(SearchSelection { group: 1, item: 3 }));
         assert_eq!(
             move_search_selection(down, &lengths, "down", columns),
-            Some(SearchSelection { group: 1, item: 1 })
+            Some(SearchSelection { group: 1, item: 3 })
         );
-        let left = move_search_selection(down, &lengths, "left", columns);
-        assert_eq!(left, Some(SearchSelection { group: 1, item: 0 }));
-        let right = move_search_selection(down, &lengths, "right", columns);
+        let right = move_search_selection(
+            Some(SearchSelection { group: 1, item: 0 }),
+            &lengths,
+            "right",
+            columns,
+        );
+        assert_eq!(right, Some(SearchSelection { group: 1, item: 1 }));
+        let right = move_search_selection(right, &lengths, "right", columns);
         assert_eq!(right, Some(SearchSelection { group: 1, item: 2 }));
         assert_eq!(
             move_search_selection(right, &lengths, "right", columns),
             Some(SearchSelection { group: 1, item: 3 })
         );
+    }
+
+    #[test]
+    fn search_dpad_down_reaches_short_last_row_of_last_group() {
+        // 4 results in a 3-column grid as the only (last) group: the last
+        // row holds one card. Down from columns 1 and 2 must reach it
+        // instead of skipping it, and the last item must be reachable by
+        // Down alone.
+        let lengths = [4];
+        let columns = 3;
+        let down = move_search_selection(
+            Some(SearchSelection { group: 0, item: 1 }),
+            &lengths,
+            "down",
+            columns,
+        );
+        assert_eq!(down, Some(SearchSelection { group: 0, item: 3 }));
+        let down = move_search_selection(
+            Some(SearchSelection { group: 0, item: 2 }),
+            &lengths,
+            "down",
+            columns,
+        );
+        assert_eq!(down, Some(SearchSelection { group: 0, item: 3 }));
+        // No group below: the last item stays put.
+        assert_eq!(
+            move_search_selection(down, &lengths, "down", columns),
+            Some(SearchSelection { group: 0, item: 3 })
+        );
+
+        // With a group below, Down clamps into the short last row first and
+        // only crosses groups once that row is exhausted.
+        let lengths = [4, 5];
+        let down = move_search_selection(
+            Some(SearchSelection { group: 0, item: 1 }),
+            &lengths,
+            "down",
+            columns,
+        );
+        assert_eq!(down, Some(SearchSelection { group: 0, item: 3 }));
+        let down = move_search_selection(down, &lengths, "down", columns);
+        assert_eq!(down, Some(SearchSelection { group: 1, item: 0 }));
+        let down = move_search_selection(down, &lengths, "down", columns);
+        assert_eq!(down, Some(SearchSelection { group: 1, item: 3 }));
+        // No group below: the short last row's end stays put, and its final
+        // card is one Right away.
+        assert_eq!(
+            move_search_selection(down, &lengths, "down", columns),
+            Some(SearchSelection { group: 1, item: 3 })
+        );
+        let right = move_search_selection(down, &lengths, "right", columns);
+        assert_eq!(right, Some(SearchSelection { group: 1, item: 4 }));
+    }
+
+    #[test]
+    fn search_state_resets_selection_and_scroll_for_new_query() {
+        let mut state = SearchState::default();
+        state.selected = Some(SearchSelection { group: 1, item: 4 });
+        state.scroll.set_offset(point(px(0.0), px(-240.0)));
+
+        state.reset_scroll_for_new_query();
+
+        assert_eq!(state.selected, None);
+        assert_eq!(state.scroll.offset(), point(px(0.0), px(0.0)));
     }
 
     #[test]
