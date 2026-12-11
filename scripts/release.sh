@@ -2,9 +2,10 @@
 # Automated release recipe: `just release <version>`.
 #
 # 1. Bumps versionCode (monotonic counter) and versionName in screenroom/app/build.gradle.kts.
-# 2. Runs `just fmt` as a gate.
-# 3. Builds the signed universal APK via `just android-release`.
-# 4. Verifies the signature and both ABIs with apksigner.
+# 2. Guards against a debug-signed APK (SCREENROOM_KEYSTORE_PATH must be set).
+# 3. Runs `just fmt` and `just test` as a gate.
+# 4. Builds the signed universal APK via `just android-release`.
+# 5. Verifies the signature (and that it is not the Android debug cert) and both ABIs with apksigner.
 # 5. Prints the APK SHA-256 and appends a README implementation-history stub.
 set -euo pipefail
 
@@ -26,6 +27,17 @@ if [[ ! -d "$ANDROID_HOME/build-tools" ]]; then
 fi
 
 step() { printf '\n=== %s ===\n' "$1"; }
+
+# Release-signing guard: build.gradle.kts silently falls back to the Android
+# debug keystore when SCREENROOM_KEYSTORE_PATH is unset, and `apksigner verify`
+# succeeds on debug-signed APKs — shipping such an APK would look released but
+# not be installable/publishable. Refuse to run without a release keystore.
+if [[ -z "${SCREENROOM_KEYSTORE_PATH:-}" ]]; then
+    echo "error: SCREENROOM_KEYSTORE_PATH is not set." >&2
+    echo "build.gradle.kts would fall back to the Android debug keystore, producing a debug-signed release APK." >&2
+    echo "Hint: export SCREENROOM_KEYSTORE_PATH (plus SCREENROOM_KEYSTORE_PASSWORD, SCREENROOM_KEY_ALIAS, SCREENROOM_KEY_PASSWORD) before running: just release $VERSION" >&2
+    exit 1
+fi
 
 # Safety: refuse to run on top of uncommitted gradle/README edits, so a rerun
 # after a failed release can never stack two version bumps unnoticed.
@@ -56,6 +68,9 @@ echo "versionCode: $CURRENT_CODE -> $NEW_CODE, versionName: $VERSION"
 step "Running fmt gate (just fmt)"
 ( cd "$REPO_ROOT" && just fmt )
 
+step "Running test gate (just test)"
+( cd "$REPO_ROOT" && just test )
+
 step "Building signed universal APK (just android-release)"
 ( cd "$REPO_ROOT" && ANDROID_HOME="$ANDROID_HOME" just android-release )
 
@@ -72,6 +87,14 @@ if [[ -z "$APKSIGNER" ]]; then
 fi
 "$APKSIGNER" verify "$APK"
 echo "signature verified: $APKSIGNER verify (v1/v2/v3 schemes checked by default)"
+# Second half of the debug-signing guard: a present-but-debug keystore (e.g. a
+# stale env var) would pass `apksigner verify` but must not ship.
+if "$APKSIGNER" verify --print-certs "$APK" | grep -q "CN=Android Debug"; then
+    echo "error: $APK is signed with the Android debug certificate (CN=Android Debug)." >&2
+    echo "Check that SCREENROOM_KEYSTORE_PATH points at the release keystore, not a debug one." >&2
+    exit 1
+fi
+echo "signing certificate is not the Android debug cert"
 APK_LISTING="$(unzip -l "$APK")"
 for abi in armeabi-v7a arm64-v8a; do
     if ! grep -q "lib/$abi/libscreenroom_ui.so" <<<"$APK_LISTING"; then
@@ -87,7 +110,7 @@ echo "$SHA  $APK"
 
 step "Appending README implementation-history stub"
 DATE="$(date +%F)"
-STUB="- **$DATE — Release $VERSION (versionCode $NEW_CODE) — TODO placeholder summary**: Released via \`just release $VERSION\` after the \`just fmt\` gate; signed universal APK (SHA-256 \`$SHA\`) verified with apksigner, both \`lib/armeabi-v7a\` and \`lib/arm64-v8a\` present. TODO: replace this placeholder with the implementation summary, device verification results, and remaining gaps before sharing the APK."
+STUB="- **$DATE — Release $VERSION (versionCode $NEW_CODE) — TODO placeholder summary**: Released via \`just release $VERSION\` after the \`just fmt\` + \`just test\` gates; signed universal APK (SHA-256 \`$SHA\`) verified with apksigner, both \`lib/armeabi-v7a\` and \`lib/arm64-v8a\` present. TODO: replace this placeholder with the implementation summary, device verification results, and remaining gaps before sharing the APK."
 if grep -qF "## Latest implementation record" "$README_FILE"; then
     # Insert directly under the "Latest implementation record" heading (newest first).
     awk -v stub="$STUB" '
