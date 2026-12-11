@@ -13,11 +13,10 @@ use std::{
 use gpui::{Context, RenderImage, Task, Window};
 use image::{Frame, ImageReader, Limits};
 use screenroom_core::cache_policy::{
-    CacheFileEntry, MEDIA_CACHE_MAX_FILES, enforce_dir_limit, plan_eviction,
+    CacheFileEntry, MEDIA_CACHE_MAX_FILES, disk_filename, enforce_dir_limit, plan_eviction,
 };
 use screenroom_core::color::{AmbientPalette, extract_ambient_bgra};
 use screenroom_media::artwork::MAX_IMAGE_BYTES;
-use sha2::{Digest, Sha256};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{Home, MEDIA_RUNTIME, android};
@@ -67,8 +66,9 @@ pub struct MediaArtwork {
     pub(crate) protected_tiles: BTreeSet<String>,
 }
 
-/// Disk file names backing what is on screen right now (hex SHA-256 of each
-/// candidate URI of the displayed hero and the visible tiles), published by
+/// Disk file names (see [`disk_filename`]) backing what is on screen right
+/// now — the candidates of the displayed hero and the visible tiles —
+/// published by
 /// `prepare_artwork` on every Home render and read at eviction time. A global
 /// because a fetch's store sweep runs on a background thread and must see the
 /// protection set as of *then*, not as of when the fetch was queued.
@@ -95,16 +95,12 @@ pub(crate) struct DiskCacheLimits {
     pub(crate) max_files: usize,
 }
 
-/// Hex SHA-256 of the source URI: the disk file name (without extension) and
-/// the eviction key.
-pub(crate) fn disk_key(uri: &str) -> String {
-    format!("{:x}", Sha256::digest(uri.as_bytes()))
-}
-
 impl Request {
     /// Every disk file name this request could have written, for protection.
+    /// Built with the shared [`disk_filename`] helper so protected names match
+    /// the `CacheFileEntry` names `plan_eviction` reads from the directory.
     fn disk_keys(&self) -> impl Iterator<Item = String> + '_ {
-        self.candidates.iter().map(|uri| disk_key(uri))
+        self.candidates.iter().map(|uri| disk_filename(uri))
     }
 }
 
@@ -265,7 +261,7 @@ async fn load_artwork(
     directory: Option<&Path>,
     limits: DiskCacheLimits,
 ) -> Option<(Arc<RenderImage>, Option<AmbientPalette>)> {
-    let path = directory.map(|directory| directory.join(format!("{}.image", disk_key(&uri))));
+    let path = directory.map(|directory| directory.join(disk_filename(&uri)));
     if let Some(path) = path.clone()
         && let Ok(Some(image)) = tokio::task::spawn_blocking(move || {
             let age = SystemTime::now()
@@ -655,13 +651,12 @@ impl Home {
             .and_then(|id| self.artwork_request(id, true));
         // Publish what is on screen before any fetch can store-and-sweep, so
         // eviction can never delete artwork backing the displayed hero or
-        // tiles. The hero's keys are refreshed here; the tiles' keys were
-        // rebuilt with the visible window (or are unchanged on a cache hit).
-        let mut protected = BTreeSet::new();
-        if let Some(request) = &hero {
-            protected.extend(request.disk_keys());
-        }
-        protected.extend(self.android.media_artwork.protected_tiles.iter().cloned());
+        // tiles. Assembled after the tile pass below, so the very first frame
+        // publishes the current visible tiles instead of a stale set.
+        let hero_keys: BTreeSet<String> = hero
+            .as_ref()
+            .map(|request| request.disk_keys().collect())
+            .unwrap_or_default();
         self.android.media_artwork.selected_hero = hero.clone();
         let next_hero = hero
             .as_ref()
@@ -759,7 +754,68 @@ impl Home {
         if let Some(request) = next_hero {
             self.load_artwork_request(request, true, window, cx);
         }
+        let mut protected = BTreeSet::new();
+        protected.extend(hero_keys);
+        protected.extend(self.android.media_artwork.protected_tiles.iter().cloned());
         publish_protected(protected);
         hero_image
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The write path stores under `disk_filename`, which carries a `.image`
+    /// suffix; `plan_eviction` matches protection against the names of
+    /// `CacheFileEntry` values read from `fs::read_dir`, i.e. with suffix.
+    /// Every protected key published from a `Request` must therefore format-
+    /// match a stored entry name, or eviction would be free to delete files
+    /// backing visible artwork.
+    #[test]
+    fn protected_disk_keys_format_match_cache_entry_names() {
+        let uris = [
+            "https://example.com/hero.jpg",
+            "content://media/external/images/42",
+        ];
+        let request =
+            Request::new(uris.iter().map(|uri| uri.to_string()), true).expect("non-empty");
+
+        // Names the store path writes, and the entries a sweep reads back
+        // from the directory via `entry.file_name()`.
+        let entries: Vec<CacheFileEntry> = uris
+            .iter()
+            .map(|uri| CacheFileEntry {
+                name: disk_filename(uri),
+                size: 1,
+                last_modified: 0,
+            })
+            .collect();
+        assert!(entries.iter().all(|entry| entry.name.ends_with(".image")));
+        assert!(entries.iter().all(|entry| {
+            entry
+                .name
+                .trim_end_matches(".image")
+                .chars()
+                .all(|c| c.is_ascii_hexdigit())
+        }));
+
+        let protected: BTreeSet<String> = request.disk_keys().collect();
+        assert_eq!(protected.len(), uris.len());
+        // Every protected key is exactly a stored entry name.
+        for key in &protected {
+            assert!(
+                entries.iter().any(|entry| &entry.name == key),
+                "protected key {key:?} matches no stored cache entry name"
+            );
+        }
+        // Conversely, every written file is protected by its request.
+        for entry in &entries {
+            assert!(
+                protected.contains(&entry.name),
+                "stored file {:?} is not protected",
+                entry.name
+            );
+        }
     }
 }

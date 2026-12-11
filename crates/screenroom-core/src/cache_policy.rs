@@ -10,6 +10,8 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use sha2::{Digest, Sha256};
+
 /// Default bound for the artwork disk cache (`rust-artwork-v1`), matching the
 /// historical hardcoded limit before it became configurable.
 pub const DEFAULT_MEDIA_CACHE_MAX_BYTES: u64 = 48 * 1024 * 1024;
@@ -51,6 +53,19 @@ pub fn step_media_cache_limit(current: u64, delta: i32) -> u64 {
 /// Clamps an arbitrary stored limit into the supported range.
 pub fn clamp_media_cache_limit(value: u64) -> u64 {
     value.clamp(MIN_MEDIA_CACHE_MAX_BYTES, MAX_MEDIA_CACHE_MAX_BYTES)
+}
+
+/// Hex SHA-256 of a source URI: the eviction key of the artwork cache.
+pub fn disk_key(uri: &str) -> String {
+    format!("{:x}", Sha256::digest(uri.as_bytes()))
+}
+
+/// The disk cache file name a source URI is stored under: [`disk_key`] plus
+/// the `.image` extension. Both the write path and the protection path must
+/// build names through this helper, so protected names match the
+/// [`CacheFileEntry`] names [`plan_eviction`] receives from `fs::read_dir`.
+pub fn disk_filename(uri: &str) -> String {
+    format!("{}.image", disk_key(uri))
 }
 
 /// One cache file as seen by an eviction decision. `last_modified` is any
@@ -178,10 +193,60 @@ pub fn enforce_dir_limit(
 mod tests {
     use super::{
         CacheFileEntry, DEFAULT_MEDIA_CACHE_MAX_BYTES, MAX_MEDIA_CACHE_MAX_BYTES,
-        MEDIA_CACHE_LIMITS, MIN_MEDIA_CACHE_MAX_BYTES, clamp_media_cache_limit, enforce_dir_limit,
-        plan_eviction, step_media_cache_limit,
+        MEDIA_CACHE_LIMITS, MIN_MEDIA_CACHE_MAX_BYTES, clamp_media_cache_limit, disk_filename,
+        disk_key, enforce_dir_limit, plan_eviction, step_media_cache_limit,
     };
     use std::collections::BTreeSet;
+
+    /// Protected keys must be exactly the names a sweep reads back from the
+    /// directory (`CacheFileEntry::name`, i.e. with the `.image` suffix);
+    /// otherwise the protected-contains check never matches and eviction can
+    /// delete files backing currently visible artwork.
+    #[test]
+    fn protected_artwork_names_format_match_cache_entry_names() {
+        let uris = [
+            "https://example.com/hero.jpg",
+            "content://media/external/images/42",
+        ];
+        let protected: BTreeSet<String> = uris.iter().map(|uri| disk_filename(uri)).collect();
+
+        // Names the write path stores, and the entries a sweep reads back
+        // via `entry.file_name()`.
+        let entries: Vec<CacheFileEntry> = protected
+            .iter()
+            .chain(std::iter::once(&"stale.file".to_owned()))
+            .map(|name| entry(name, 1024, 0))
+            .collect();
+        assert_eq!(entries.len(), uris.len() + 1);
+
+        // Format: 64 hex chars plus the `.image` extension.
+        for uri in uris {
+            let key = disk_filename(uri);
+            assert!(key.ends_with(".image"));
+            let stem = key.trim_end_matches(".image");
+            assert_eq!(stem.len(), 64);
+            assert!(stem.chars().all(|c| c.is_ascii_hexdigit()));
+            assert_eq!(stem, disk_key(uri));
+        }
+
+        // Every protected key is exactly a stored entry name, and every
+        // stored artwork file is protected.
+        for key in &protected {
+            assert!(
+                entries.iter().any(|e| &e.name == key),
+                "protected key {key:?} matches no stored cache entry name"
+            );
+        }
+        for uri in uris {
+            assert!(protected.contains(&disk_filename(uri)));
+        }
+
+        // And the consequence that matters: with a bound forcing eviction of
+        // everything it can, the protected files are never in the plan.
+        let (plan, _, _) = plan_eviction(&entries, 1, 1, &protected, 0, 0);
+        assert!(plan.iter().all(|name| !protected.contains(name)));
+        assert_eq!(plan, ["stale.file"]);
+    }
 
     fn entry(name: &str, size: u64, last_modified: u64) -> CacheFileEntry {
         CacheFileEntry {
