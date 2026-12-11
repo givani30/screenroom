@@ -20,10 +20,17 @@ pub enum HostEvent {
     ListingsChanged,
     /// The host finished writing the backup file (`true` = success).
     BackupExported(bool),
-    /// The host read the picked backup file, or `None` when the user
-    /// cancelled or the file could not be read.
-    BackupImported(Option<String>),
+    /// The host finished the backup import. Cancellation stays silent; a
+    /// missing picker and a read failure each get their own message.
+    BackupImported(crate::preferences::BackupImportOutcome),
 }
+
+/// Status codes the Kotlin host reports with `nativeBackupImportFinished`.
+/// Mirrored in `HomeActivity.kt`'s companion object.
+pub(crate) const BACKUP_STATUS_CANCELLED: i32 = 0;
+pub(crate) const BACKUP_STATUS_NO_PICKER: i32 = 1;
+pub(crate) const BACKUP_STATUS_READ_FAILED: i32 = 2;
+pub(crate) const BACKUP_STATUS_OK: i32 = 3;
 
 static HOST_EVENTS: LazyLock<(
     async_channel::Sender<HostEvent>,
@@ -84,9 +91,10 @@ extern "system" fn Java_local_screenroom_HomeActivity_nativeBackupExportFinished
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_local_screenroom_HomeActivity_nativeBackupImportPayload(
+extern "system" fn Java_local_screenroom_HomeActivity_nativeBackupImportFinished(
     _env: *mut std::ffi::c_void,
     _activity: *mut std::ffi::c_void,
+    status: jni::sys::jint,
     payload: jni::sys::jstring,
 ) {
     let payload = with_env(|env| {
@@ -100,9 +108,15 @@ extern "system" fn Java_local_screenroom_HomeActivity_nativeBackupImportPayload(
                 .map_err(|error| error.to_string())?,
         ))
     });
-    let _ = HOST_EVENTS
-        .0
-        .try_send(HostEvent::BackupImported(payload.ok().flatten()));
+    let outcome = match payload {
+        Ok(Some(payload)) => crate::preferences::BackupImportOutcome::Payload(payload),
+        _ => match status {
+            BACKUP_STATUS_NO_PICKER => crate::preferences::BackupImportOutcome::NoPicker,
+            BACKUP_STATUS_READ_FAILED => crate::preferences::BackupImportOutcome::ReadFailed,
+            _ => crate::preferences::BackupImportOutcome::Cancelled,
+        },
+    };
+    let _ = HOST_EVENTS.0.try_send(HostEvent::BackupImported(outcome));
 }
 
 #[derive(Deserialize)]

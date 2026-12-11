@@ -186,6 +186,22 @@ impl StoredPreferences {
     }
 }
 
+/// Result of the Android SAF import flow, reported by the Kotlin host through
+/// `nativeBackupImportFinished`. Distinguishing cancellation from failure keeps
+/// a dismissed picker silent instead of showing a spurious error toast.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BackupImportOutcome {
+    /// The user dismissed the picker; importing nothing is intended.
+    Cancelled,
+    /// No activity handles the document picker.
+    NoPicker,
+    /// The picked file could not be read.
+    ReadFailed,
+    /// The picked file's contents.
+    Payload(String),
+}
+
 impl Preferences {
     /// Serializes the full user state (preferences, Watchlist/hidden media,
     /// and pinned apps) into the backup JSON document. The preferences half
@@ -419,24 +435,39 @@ impl Home {
         }
     }
 
-    /// Applies a backup payload picked by the user: validates the schema
-    /// version, migrates through `StoredPreferences::into_preferences` like
-    /// startup, then persists everything (preferences, library, pins) to the
-    /// host and refreshes the live UI.
+    /// Applies the result of the Android SAF import flow. A user cancellation
+    /// stays silent; a missing picker and a read failure each get their own
+    /// message. A successful read is applied by `restore_backup_state`.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn backup_import_finished(
         &mut self,
-        payload: Option<String>,
+        outcome: crate::preferences::BackupImportOutcome,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        let Some(payload) = payload else {
-            self.show_settings_toast("Could not read the selected backup file", cx);
-            return;
+        let payload = match outcome {
+            BackupImportOutcome::Cancelled => return,
+            BackupImportOutcome::NoPicker => {
+                self.show_settings_toast(
+                    "No file picker is installed; install a documents app to import a backup",
+                    cx,
+                );
+                return;
+            }
+            BackupImportOutcome::ReadFailed => {
+                self.show_settings_toast("Could not read the selected backup file", cx);
+                return;
+            }
+            BackupImportOutcome::Payload(payload) => payload,
         };
+        // Capture the pre-restore cache bound before `restored_from_backup`
+        // overwrites the live preferences with the backup's values.
+        let previous_media_cache_max_bytes = self.preferences.media_cache_max_bytes;
         match self.preferences.restored_from_backup(&payload) {
             Err(error) => self.show_settings_toast(error, cx),
-            Ok(favorites) => self.restore_backup_state(favorites, window, cx),
+            Ok(favorites) => {
+                self.restore_backup_state(favorites, previous_media_cache_max_bytes, window, cx)
+            }
         }
     }
 
@@ -444,6 +475,9 @@ impl Home {
     fn restore_backup_state(
         &mut self,
         favorites: Vec<String>,
+        // Underscore-prefixed so non-Android builds (which never enforce the
+        // artwork cache) do not warn about the unused parameter.
+        _previous_media_cache_max_bytes: u64,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
@@ -459,6 +493,10 @@ impl Home {
                     .detach();
             }
             crate::android::save_favorites(self.launcher.favorite_ids());
+            // Restored rows may carry changed filters or row sets; drop the
+            // catalog's cached row state so it re-queries instead of showing
+            // pre-restore entries until its freshness window expires.
+            self.catalog.invalidate_rows();
         }
         self.finish_settings_change(window, cx);
         // Keep the settings surface consistent with the restored state.
@@ -467,6 +505,26 @@ impl Home {
             .iter()
             .position(|(id, _)| *id == wallpaper_id)
             .unwrap_or(0);
+        // If the restore shrank the media cache limit, enforce it right away
+        // (the same behavior as the Settings cache-limit cycler), so the
+        // restored bound is not just cosmetic until the next startup sweep.
+        #[cfg(target_os = "android")]
+        if self.preferences.media_cache_max_bytes < _previous_media_cache_max_bytes {
+            let directory = crate::android::artwork_cache_dir();
+            let max_bytes = self.preferences.media_cache_max_bytes;
+            let sweep = cx.background_executor().spawn(async move {
+                crate::artwork::enforce_artwork_cache(
+                    directory,
+                    max_bytes,
+                    screenroom_core::cache_policy::max_files_for_bytes(max_bytes),
+                )
+            });
+            cx.spawn(async move |home, cx| {
+                sweep.await;
+                let _ = home.update(cx, |home, cx| home.refresh_media_cache_size(cx));
+            })
+            .detach();
+        }
         self.show_settings_toast("Backup restored", cx);
         cx.notify();
     }
