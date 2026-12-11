@@ -22,12 +22,27 @@ internal class TvListings(private val resolver: ContentResolver) {
         return try {
             JSONObject()
                 .put("channels", channels)
-                .put("previews", read("preview_program", programColumns))
-                .put("watch_next", read("watch_next_program", programColumns))
+                .put("previews", readProgramTable("preview_program"))
+                .put("watch_next", readProgramTable("watch_next_program"))
                 .toString()
         } catch (_: SecurityException) {
             JSONObject().put("denied", true).toString()
         }
+    }
+
+    /**
+     * OEM builds expose the TV program tables inconsistently; a missing table
+     * throws a RuntimeException. Query each table in its own try block so one
+     * failing query returns empty rows instead of dropping both.
+     */
+    private fun readProgramTable(table: String): JSONArray = try {
+        read(table, programColumns)
+    } catch (denied: SecurityException) {
+        // Let permission failures reach the outer handler: if READ_TV_LISTINGS
+        // is missing, both tables are unavailable and the snapshot is "denied".
+        throw denied
+    } catch (_: RuntimeException) {
+        JSONArray()
     }
 
     private fun read(table: String, columns: Set<String>): JSONArray {

@@ -25,6 +25,9 @@ use screenroom_core::rows::{DEFAULT_INITIAL_ROW, RowSource, SystemRow};
 use screenroom_core::tv_listings::{CatalogKind, Listing, ListingSource};
 
 #[cfg(target_os = "android")]
+use tokio_util::task::AbortOnDropHandle;
+
+#[cfg(target_os = "android")]
 mod android;
 #[cfg(target_os = "android")]
 mod artwork;
@@ -171,6 +174,18 @@ pub(crate) struct HomeMotion {
     pub(crate) route_transition: Option<Instant>,
 }
 
+/// Wallpaper decode payload produced on a background thread. `ImageSource`
+/// itself is not `Send` (it has a window-bound loader variant), so it is
+/// materialized from this data on the UI thread via [`Home::wallpaper_source`].
+struct WallpaperPayload {
+    // Fully decoded render image + extracted palette (Android only).
+    #[cfg(target_os = "android")]
+    render: Option<(Arc<gpui::RenderImage>, AmbientPalette)>,
+    format: gpui::ImageFormat,
+    bytes: Vec<u8>,
+    palette: AmbientPalette,
+}
+
 pub(crate) struct HomeBackdrop {
     pub(crate) earth_palette: AmbientPalette,
     pub(crate) artwork: ImageSource,
@@ -178,6 +193,9 @@ pub(crate) struct HomeBackdrop {
     pub(crate) active_wallpaper: String,
     pub(crate) wallpaper_previews: BTreeMap<&'static str, ImageSource>,
     pub(crate) wallpaper_previews_task: Option<gpui::Task<()>>,
+    /// In-flight wallpaper load+decode; the decoded preset is applied on the
+    /// UI thread when it completes.
+    pub(crate) wallpaper_load_task: Option<gpui::Task<()>>,
     pub(crate) _wallpaper_timer: gpui::Task<()>,
     pub(crate) hero_backdrop: Entity<hero::HeroBackdrop>,
     pub(crate) hero_stage: Entity<hero_stage::HeroStage>,
@@ -374,6 +392,10 @@ impl Home {
                     }
                     home.refresh_listings(window, _cx);
                     home.ensure_nearby_tmdb_rows(false, window, _cx);
+                    // Returning from Android Overlay/Accessibility/Default
+                    // Home settings can change permission and role state;
+                    // re-check so the System status pills do not go stale.
+                    home.refresh_home_status(_cx);
                 }
             }
         });
@@ -460,7 +482,8 @@ impl Home {
             }
         });
         let default_wallpaper = wallpapers::default_preset();
-        let (fallback_artwork, earth_palette) = Self::decode_wallpaper(default_wallpaper);
+        let (fallback_artwork, earth_palette) =
+            Self::wallpaper_source(Self::load_wallpaper(default_wallpaper));
         let hero_backdrop =
             cx.new(|_| hero::HeroBackdrop::new(fallback_artwork.clone(), earth_palette));
         let hero_stage = cx.new(|_| hero_stage::HeroStage::new());
@@ -520,6 +543,7 @@ impl Home {
                 active_wallpaper: default_wallpaper.id.to_owned(),
                 wallpaper_previews: BTreeMap::new(),
                 wallpaper_previews_task: None,
+                wallpaper_load_task: None,
                 _wallpaper_timer: wallpaper_timer,
                 hero_backdrop,
                 hero_stage,
@@ -1015,34 +1039,109 @@ impl Home {
         self.scroll_to_focus();
     }
 
-    fn decode_wallpaper(preset: &wallpapers::WallpaperPreset) -> (ImageSource, AmbientPalette) {
+    /// Loads the asset bytes (JNI round-trip on Android) and decodes them.
+    /// Runs on a background thread only.
+    fn load_wallpaper(preset: &wallpapers::WallpaperPreset) -> WallpaperPayload {
         let bytes = wallpapers::load_bytes(preset).unwrap_or_default();
         #[cfg(target_os = "android")]
-        if let Some((image, palette)) = artwork::decode_earth(&bytes) {
+        let render = artwork::decode_earth(&bytes);
+        WallpaperPayload {
+            #[cfg(target_os = "android")]
+            render,
+            format: preset.format,
+            bytes,
+            palette: preset.palette,
+        }
+    }
+
+    fn wallpaper_source(payload: WallpaperPayload) -> (ImageSource, AmbientPalette) {
+        #[cfg(target_os = "android")]
+        if let Some((image, palette)) = payload.render {
             return (ImageSource::Render(image), palette);
         }
         (
-            ImageSource::Image(Arc::new(Image::from_bytes(preset.format, bytes))),
-            preset.palette,
+            ImageSource::Image(Arc::new(Image::from_bytes(payload.format, payload.bytes))),
+            payload.palette,
         )
     }
 
     /// Syncs the active wallpaper with the current rotation. Returns whether
     /// the preset actually changed, so periodic callers can skip notifying
     /// (and waking render) when nothing rotated.
+    ///
+    /// Loading the asset bytes (a JNI round-trip on Android) and decoding is
+    /// done on a background thread; the decoded result is applied back on the
+    /// UI thread so scrubbing the Wallpaper Set strip and 5-minute rotations
+    /// never block render.
     pub(crate) fn sync_wallpaper(&mut self, cx: &mut Context<Self>) -> bool {
         let preset =
             wallpapers::image_for_set(&self.preferences.wallpaper, wallpapers::current_rotation());
         if self.backdrop.active_wallpaper == preset.id {
             return false;
         }
-        let (artwork, palette) = Self::decode_wallpaper(preset);
-        self.backdrop.artwork = artwork.clone();
-        self.backdrop.earth_palette = palette;
+        // Record the target preset up front so repeat calls while a decode is
+        // in flight do not spawn duplicate work; a stale result is discarded
+        // at apply time if the user has already moved to another preset.
         self.backdrop.active_wallpaper = preset.id.to_owned();
-        self.backdrop.hero_backdrop.update(cx, |backdrop, cx| {
-            backdrop.set_fallback(artwork, palette, cx);
-        });
+        let preset = *preset;
+        #[cfg(target_os = "android")]
+        let work = {
+            // Same pattern as artwork/catalog loading: MEDIA_RUNTIME workers
+            // may attach to the JVM for the JNI asset read. AbortOnDropHandle
+            // cancels the tokio task if the outer task is dropped. A join
+            // error (cancelled or panicked decode) maps to None and keeps the
+            // current wallpaper on screen.
+            match &*MEDIA_RUNTIME {
+                Ok(runtime) => {
+                    let task = AbortOnDropHandle::new(
+                        runtime.spawn(async move { Self::load_wallpaper(&preset) }),
+                    );
+                    let work: std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Option<WallpaperPayload>> + Send>,
+                    > = Box::pin(async move { task.await.ok() });
+                    work
+                }
+                Err(_) => {
+                    let task = cx
+                        .background_executor()
+                        .spawn(async move { Self::load_wallpaper(&preset) });
+                    let work: std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Option<WallpaperPayload>> + Send>,
+                    > = Box::pin(async move { Some(task.await) });
+                    work
+                }
+            }
+        };
+        #[cfg(not(target_os = "android"))]
+        let work = {
+            let task = cx
+                .background_executor()
+                .spawn(async move { Self::load_wallpaper(&preset) });
+            let work: std::pin::Pin<
+                Box<dyn std::future::Future<Output = Option<WallpaperPayload>> + Send>,
+            > = Box::pin(async move { Some(task.await) });
+            work
+        };
+        self.backdrop.wallpaper_load_task = Some(cx.spawn(async move |home, cx| {
+            let Some(payload) = work.await else {
+                return;
+            };
+            let _ = home.update(cx, |home, cx| {
+                home.backdrop.wallpaper_load_task = None;
+                // Skip stale results: only apply if this preset is still the
+                // active one.
+                if home.backdrop.active_wallpaper != preset.id {
+                    return;
+                }
+                let (artwork, palette) = Self::wallpaper_source(payload);
+                home.backdrop.artwork = artwork.clone();
+                home.backdrop.earth_palette = palette;
+                home.backdrop.hero_backdrop.update(cx, |backdrop, cx| {
+                    backdrop.set_fallback(artwork, palette, cx);
+                });
+                cx.notify();
+            });
+        }));
         true
     }
 
@@ -1548,10 +1647,18 @@ impl Home {
                     };
                 }
                 if let Some(entry) = self.catalog.entry(id) {
-                    let eyebrow = match entry.kind {
-                        screenroom_media::tmdb::Kind::Movie => "Trending Movie".into(),
-                        screenroom_media::tmdb::Kind::Tv => "Trending Series".into(),
-                    };
+                    // Prefer the shelf's row metadata title (matches Details);
+                    // fall back to the generic kind labels when the row has
+                    // no metadata.
+                    let eyebrow = self
+                        .shelves
+                        .row_metadata
+                        .get(row)
+                        .map(|meta| meta.title.clone())
+                        .unwrap_or_else(|| match entry.kind {
+                            screenroom_media::tmdb::Kind::Movie => "Trending Movie".to_owned(),
+                            screenroom_media::tmdb::Kind::Tv => "Trending Series".to_owned(),
+                        });
                     let mut parts = Vec::new();
                     if let Some(year) = entry.year {
                         parts.push(year.to_string());
@@ -1571,7 +1678,7 @@ impl Home {
                         parts.push(format!("★ {rating:.1}"));
                     }
                     return hero_stage::HeroContent::Media {
-                        eyebrow,
+                        eyebrow: eyebrow.into(),
                         title: entry.title.clone().into(),
                         metadata: parts.join("   ·   ").into(),
                         synopsis: entry.overview.clone().map(Into::into),
