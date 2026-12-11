@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Automated release recipe: `just release <version>`.
 #
-# 1. Bumps versionCode (monotonic counter) and versionName in screenroom/app/build.gradle.kts.
-# 2. Guards against a debug-signed APK (SCREENROOM_KEYSTORE_PATH must be set).
-# 3. Runs `just fmt` and `just test` as a gate.
+# 1. Guards against a debug-signed APK (SCREENROOM_KEYSTORE_PATH must be set,
+#    in the environment or the repository-root .env).
+# 2. Runs `just fmt` and `just test` as a gate, before any tree edits.
+# 3. Bumps versionCode (monotonic counter) and versionName in screenroom/app/build.gradle.kts.
 # 4. Builds the signed universal APK via `just android-release`.
 # 5. Verifies the signature (and that it is not the Android debug cert) and both ABIs with apksigner.
-# 5. Prints the APK SHA-256 and appends a README implementation-history stub.
+# 6. Prints the APK SHA-256 and appends a README implementation-history stub.
 set -euo pipefail
 
 VERSION="${1:?usage: just release <version>  (e.g. just release 0.4)}"
@@ -32,8 +33,17 @@ step() { printf '\n=== %s ===\n' "$1"; }
 # debug keystore when SCREENROOM_KEYSTORE_PATH is unset, and `apksigner verify`
 # succeeds on debug-signed APKs — shipping such an APK would look released but
 # not be installable/publishable. Refuse to run without a release keystore.
+# The keystore may be configured in the environment or in the repository-root
+# .env (build.gradle.kts and the README support both), so source .env as a
+# fallback before refusing.
+if [[ -z "${SCREENROOM_KEYSTORE_PATH:-}" && -f "$REPO_ROOT/.env" ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    source "$REPO_ROOT/.env"
+    set +a
+fi
 if [[ -z "${SCREENROOM_KEYSTORE_PATH:-}" ]]; then
-    echo "error: SCREENROOM_KEYSTORE_PATH is not set." >&2
+    echo "error: SCREENROOM_KEYSTORE_PATH is not set (environment or repository-root .env)." >&2
     echo "build.gradle.kts would fall back to the Android debug keystore, producing a debug-signed release APK." >&2
     echo "Hint: export SCREENROOM_KEYSTORE_PATH (plus SCREENROOM_KEYSTORE_PASSWORD, SCREENROOM_KEY_ALIAS, SCREENROOM_KEY_PASSWORD) before running: just release $VERSION" >&2
     exit 1
@@ -46,6 +56,15 @@ if ! git -C "$REPO_ROOT" diff --quiet HEAD -- screenroom/app/build.gradle.kts sc
     echo "Commit or revert them before releasing (the recipe edits both files)." >&2
     exit 1
 fi
+
+# Gates run before the version bump: a failing fmt/test gate must leave the
+# working tree clean instead of dirtying build.gradle.kts with a bump that
+# would then have to be reverted by hand.
+step "Running fmt gate (just fmt)"
+( cd "$REPO_ROOT" && just fmt )
+
+step "Running test gate (just test)"
+( cd "$REPO_ROOT" && just test )
 
 step "Bumping versionCode and setting versionName to $VERSION in build.gradle.kts"
 CURRENT_CODE="$(grep -oP 'versionCode = versionOverride \?: \K[0-9]+' "$GRADLE_FILE" || true)"
@@ -64,12 +83,6 @@ if ! grep -q "versionCode = versionOverride ?: $NEW_CODE" "$GRADLE_FILE" \
     exit 1
 fi
 echo "versionCode: $CURRENT_CODE -> $NEW_CODE, versionName: $VERSION"
-
-step "Running fmt gate (just fmt)"
-( cd "$REPO_ROOT" && just fmt )
-
-step "Running test gate (just test)"
-( cd "$REPO_ROOT" && just test )
 
 step "Building signed universal APK (just android-release)"
 ( cd "$REPO_ROOT" && ANDROID_HOME="$ANDROID_HOME" just android-release )
