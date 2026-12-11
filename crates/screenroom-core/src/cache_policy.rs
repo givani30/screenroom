@@ -32,12 +32,28 @@ pub const MEDIA_CACHE_LIMITS: [u64; 5] = [
     384 * 1024 * 1024,
 ];
 
-/// Hard cap on the number of artwork files regardless of the byte limit, so a
-/// limit change never explodes the inode count on flash storage.
-pub const MEDIA_CACHE_MAX_FILES: usize = 80;
+/// Average bytes per artwork file assumed when deriving the file-count bound
+/// from the byte limit. Typical TMDB w780/w1280 artwork is 50-200 KB, so 64 KB
+/// per file slightly over-provisions the count while keeping the two bounds
+/// (bytes and files) consistent: one bound, not two unrelated ones.
+pub const BYTES_PER_CACHED_FILE: u64 = 64 * 1024;
+
+/// Ceiling on the derived file-count bound, so very large byte limits never
+/// explode the inode count on flash storage.
+pub const MAX_MEDIA_CACHE_MAX_FILES: usize = 4096;
+
+/// Derives the artwork file-count bound from the byte limit: at least one
+/// file, at most [`MAX_MEDIA_CACHE_MAX_FILES`]. The historical hardcoded
+/// `MEDIA_CACHE_MAX_FILES = 80` made every limit above ~15 MB a no-op at
+/// typical artwork sizes; scaling keeps the file bound proportional.
+pub fn max_files_for_bytes(max_bytes: u64) -> usize {
+    let files = (max_bytes / BYTES_PER_CACHED_FILE) as usize;
+    files.clamp(1, MAX_MEDIA_CACHE_MAX_FILES)
+}
 
 /// User-selectable cache limit: steps from `current` by `delta` positions
-/// through [`MEDIA_CACHE_LIMITS`], clamped at the edges. Unknown stored values
+/// through [`MEDIA_CACHE_LIMITS`], wrapping around at both ends so the
+/// cycler behaves like `GraphicsBackend::cycle`. Unknown stored values
 /// (older builds, hand-edited prefs) snap to the nearest offered limit.
 pub fn step_media_cache_limit(current: u64, delta: i32) -> u64 {
     let position = MEDIA_CACHE_LIMITS
@@ -46,7 +62,7 @@ pub fn step_media_cache_limit(current: u64, delta: i32) -> u64 {
         .min_by_key(|(_, limit)| limit.abs_diff(current))
         .map_or(0, |(index, _)| index);
     let next = position as i64 + i64::from(delta);
-    let index = next.clamp(0, MEDIA_CACHE_LIMITS.len() as i64 - 1) as usize;
+    let index = next.rem_euclid(MEDIA_CACHE_LIMITS.len() as i64) as usize;
     MEDIA_CACHE_LIMITS[index]
 }
 
@@ -192,9 +208,10 @@ pub fn enforce_dir_limit(
 #[cfg(test)]
 mod tests {
     use super::{
-        CacheFileEntry, DEFAULT_MEDIA_CACHE_MAX_BYTES, MAX_MEDIA_CACHE_MAX_BYTES,
-        MEDIA_CACHE_LIMITS, MIN_MEDIA_CACHE_MAX_BYTES, clamp_media_cache_limit, disk_filename,
-        disk_key, enforce_dir_limit, plan_eviction, step_media_cache_limit,
+        BYTES_PER_CACHED_FILE, CacheFileEntry, DEFAULT_MEDIA_CACHE_MAX_BYTES,
+        MAX_MEDIA_CACHE_MAX_BYTES, MAX_MEDIA_CACHE_MAX_FILES, MEDIA_CACHE_LIMITS,
+        MIN_MEDIA_CACHE_MAX_BYTES, clamp_media_cache_limit, disk_filename, disk_key,
+        enforce_dir_limit, max_files_for_bytes, plan_eviction, step_media_cache_limit,
     };
     use std::collections::BTreeSet;
 
@@ -257,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn limit_table_steps_clamps_and_snaps() {
+    fn limit_table_steps_wraps_and_snaps() {
         assert_eq!(
             step_media_cache_limit(DEFAULT_MEDIA_CACHE_MAX_BYTES, 1),
             96 * 1024 * 1024
@@ -265,15 +282,6 @@ mod tests {
         assert_eq!(
             step_media_cache_limit(DEFAULT_MEDIA_CACHE_MAX_BYTES, -1),
             32 * 1024 * 1024
-        );
-        // Edges clamp instead of wrapping.
-        assert_eq!(
-            step_media_cache_limit(MEDIA_CACHE_LIMITS[0], -1),
-            MIN_MEDIA_CACHE_MAX_BYTES
-        );
-        assert_eq!(
-            step_media_cache_limit(MEDIA_CACHE_LIMITS[4], 1),
-            MAX_MEDIA_CACHE_MAX_BYTES
         );
         // Unknown values snap to the nearest offered limit.
         assert_eq!(
@@ -284,12 +292,60 @@ mod tests {
             step_media_cache_limit(60 * 1024 * 1024, 1),
             96 * 1024 * 1024
         );
+        // Both ends wrap, like GraphicsBackend::cycle(1).
+        assert_eq!(
+            step_media_cache_limit(MEDIA_CACHE_LIMITS[0], -1),
+            384 * 1024 * 1024
+        );
+        assert_eq!(
+            step_media_cache_limit(MEDIA_CACHE_LIMITS[0], -2),
+            192 * 1024 * 1024
+        );
+        assert_eq!(
+            step_media_cache_limit(MEDIA_CACHE_LIMITS[4], 1),
+            32 * 1024 * 1024
+        );
+        assert_eq!(
+            step_media_cache_limit(MEDIA_CACHE_LIMITS[4], 2),
+            48 * 1024 * 1024
+        );
         assert_eq!(clamp_media_cache_limit(1), MIN_MEDIA_CACHE_MAX_BYTES);
         assert_eq!(clamp_media_cache_limit(u64::MAX), MAX_MEDIA_CACHE_MAX_BYTES);
         assert_eq!(
             clamp_media_cache_limit(DEFAULT_MEDIA_CACHE_MAX_BYTES),
             DEFAULT_MEDIA_CACHE_MAX_BYTES
         );
+    }
+
+    #[test]
+    fn max_files_tracks_max_bytes_with_a_ceiling() {
+        // Every offered limit maps to a distinct, proportional file bound:
+        // max_bytes / 64 KB, clamped at the ceiling, so the byte limit is
+        // never silently a no-op.
+        let expected: Vec<usize> = MEDIA_CACHE_LIMITS
+            .iter()
+            .map(|&bytes| ((bytes / BYTES_PER_CACHED_FILE) as usize).min(MAX_MEDIA_CACHE_MAX_FILES))
+            .collect();
+        let derived: Vec<usize> = MEDIA_CACHE_LIMITS
+            .iter()
+            .map(|&bytes| max_files_for_bytes(bytes))
+            .collect();
+        assert_eq!(derived, expected);
+
+        // Sanity on the concrete values.
+        assert_eq!(max_files_for_bytes(32 * 1024 * 1024), 512);
+        assert_eq!(max_files_for_bytes(48 * 1024 * 1024), 768);
+        assert_eq!(max_files_for_bytes(96 * 1024 * 1024), 1536);
+        assert_eq!(max_files_for_bytes(192 * 1024 * 1024), 3072);
+        // 384 MiB would derive 6144; the ceiling keeps inode usage bounded.
+        assert_eq!(
+            max_files_for_bytes(384 * 1024 * 1024),
+            MAX_MEDIA_CACHE_MAX_FILES
+        );
+        assert_eq!(max_files_for_bytes(u64::MAX), MAX_MEDIA_CACHE_MAX_FILES);
+        // Degenerate inputs still allow at least one file.
+        assert_eq!(max_files_for_bytes(0), 1);
+        assert_eq!(max_files_for_bytes(1), 1);
     }
 
     #[test]

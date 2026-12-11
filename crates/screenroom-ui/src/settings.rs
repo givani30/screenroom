@@ -1048,15 +1048,21 @@ impl Home {
         #[cfg(target_os = "android")]
         {
             let directory = crate::android::artwork_cache_dir();
-            cx.background_executor()
-                .spawn(async move {
-                    crate::artwork::enforce_artwork_cache(
-                        directory,
-                        max_bytes,
-                        screenroom_core::cache_policy::MEDIA_CACHE_MAX_FILES,
-                    );
-                })
-                .detach();
+            let sweep = cx.background_executor().spawn(async move {
+                crate::artwork::enforce_artwork_cache(
+                    directory,
+                    max_bytes,
+                    screenroom_core::cache_policy::max_files_for_bytes(max_bytes),
+                )
+            });
+            // The sweep changed the on-disk cache size; refresh the usage
+            // display once it lands, or Settings > System keeps showing the
+            // pre-shrink total until the section is re-entered.
+            cx.spawn(async move |home, cx| {
+                sweep.await;
+                let _ = home.update(cx, |home, cx| home.refresh_media_cache_size(cx));
+            })
+            .detach();
         }
         self.apply_preferences(window, cx);
         self.show_settings_toast(format!("Cache limit: {}", format_bytes(max_bytes)), cx);

@@ -13,7 +13,7 @@ use std::{
 use gpui::{Context, RenderImage, Task, Window};
 use image::{Frame, ImageReader, Limits};
 use screenroom_core::cache_policy::{
-    CacheFileEntry, MEDIA_CACHE_MAX_FILES, disk_filename, enforce_dir_limit, plan_eviction,
+    CacheFileEntry, disk_filename, enforce_dir_limit, max_files_for_bytes, plan_eviction,
 };
 use screenroom_core::color::{AmbientPalette, extract_ambient_bgra};
 use screenroom_media::artwork::MAX_IMAGE_BYTES;
@@ -198,7 +198,7 @@ impl Home {
         let hero = request.hero;
         let limits = DiskCacheLimits {
             max_bytes: self.preferences.media_cache_max_bytes,
-            max_files: MEDIA_CACHE_MAX_FILES,
+            max_files: max_files_for_bytes(self.preferences.media_cache_max_bytes),
         };
         let work = AbortOnDropHandle::new(runtime.spawn(async move {
             let directory = android::artwork_cache_dir();
@@ -276,9 +276,15 @@ async fn load_artwork(
                 .take((MAX_IMAGE_BYTES + 1) as u64)
                 .read_to_end(&mut bytes)
                 .ok()?;
-            (bytes.len() <= MAX_IMAGE_BYTES)
+            let image = (bytes.len() <= MAX_IMAGE_BYTES)
                 .then(|| decode(&bytes, hero))
-                .flatten()
+                .flatten()?;
+            // Disk-cache hit: refresh the file mtime so `enforce_dir_limit`
+            // ranks this artwork as most recently used. Without the touch,
+            // eviction degrades to FIFO by write time and keeps re-fetching
+            // periodically re-watched artwork.
+            touch_file_mtime(&path);
+            Some(image)
         })
         .await
     {
@@ -302,6 +308,16 @@ async fn load_artwork(
     .await
     .ok()
     .flatten()
+}
+
+/// Best-effort mtime refresh for a disk-cache hit: best-effort by design,
+/// since a failed touch only degrades eviction back to FIFO ordering.
+fn touch_file_mtime(path: &Path) {
+    use std::fs::FileTimes;
+    let _ = std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .and_then(|file| file.set_times(FileTimes::new().set_modified(SystemTime::now())));
 }
 
 struct DiskCacheUsage {
