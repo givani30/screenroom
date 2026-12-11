@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(target_os = "android")]
 use std::sync::LazyLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 #[cfg(target_os = "android")]
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "android")]
 use gpui::Task;
@@ -78,11 +78,60 @@ pub(crate) async fn tmdb_client() -> Result<Option<Tmdb>, &'static str> {
     Ok(guard.get_or_insert(client).clone())
 }
 
-#[cfg(target_os = "android")]
+// Only consulted by the Android-gated `ensure_nearby_tmdb_rows` and by unit
+// tests, so Linux builds would otherwise flag it as dead code.
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(crate) enum RowFetchState {
     Loaded(Instant),
     Failed(Instant),
+}
+
+/// How long a successfully loaded row is considered fresh.
+#[allow(dead_code)]
+const ROW_FRESH_DURATION: Duration = Duration::from_secs(900);
+
+/// How long a row waits after a failed fetch before it may retry.
+#[allow(dead_code)]
+const ROW_FAILED_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// The work a row needs on one pass of `ensure_nearby_tmdb_rows`.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowFetchPlan {
+    /// Nothing to do: the row is fresh and no prefetch is due, or a failed
+    /// row is still inside its retry cooldown.
+    Skip,
+    /// Fetch `page`: 1 refreshes the row (and its disk cache), >1 appends a
+    /// trailing prefetch page.
+    Fetch(u32),
+}
+
+/// Makes the single prefetch decision for a row on one pass.
+///
+/// A due trailing prefetch wins while the row is fresh; stale or forced
+/// refreshes reload page 1 so the disk cache is updated instead of appending
+/// further pages; a failed row always backs off for
+/// `ROW_FAILED_RETRY_COOLDOWN` unless the refresh is forced.
+#[allow(dead_code)]
+fn plan_row_fetch(
+    force: bool,
+    trailing_page: Option<u32>,
+    state: Option<RowFetchState>,
+    now: Instant,
+) -> RowFetchPlan {
+    if force {
+        return RowFetchPlan::Fetch(1);
+    }
+    match state {
+        Some(RowFetchState::Failed(at)) if now.duration_since(at) < ROW_FAILED_RETRY_COOLDOWN => {
+            RowFetchPlan::Skip
+        }
+        Some(RowFetchState::Loaded(at)) if now.duration_since(at) < ROW_FRESH_DURATION => {
+            trailing_page.map_or(RowFetchPlan::Skip, RowFetchPlan::Fetch)
+        }
+        _ => RowFetchPlan::Fetch(1),
+    }
 }
 
 /// Per-row pagination state for infinite scrolling of TMDB shelves.
@@ -695,25 +744,23 @@ impl Home {
             // row's loaded entries, fetch its next page even if the row
             // loaded recently. `None` (no prefetch due) keeps the freshness
             // guard active for recently loaded rows.
-            let prefetch_page = if focus_row.as_deref() == Some(row_id.as_str()) {
+            let trailing_page = if focus_row.as_deref() == Some(row_id.as_str()) {
                 self.catalog
                     .trailing_prefetch_page(&row_id, focus_item.as_deref())
             } else {
                 None
             };
-            if !force
-                && prefetch_page.is_none()
-                && let Some(state) = self.catalog.row_states.get(&row_id)
-                && match state {
-                    RowFetchState::Loaded(at) => at.elapsed() < Duration::from_secs(900),
-                    RowFetchState::Failed(at) => at.elapsed() < Duration::from_secs(60),
-                }
-            {
+            // One prefetch decision per row per pass: trailing loads fetch
+            // the pending page, stale or forced refreshes reload page 1, and
+            // failed rows back off for the retry cooldown unless forced.
+            let RowFetchPlan::Fetch(prefetch_page) = plan_row_fetch(
+                force,
+                trailing_page,
+                self.catalog.row_states.get(&row_id).copied(),
+                Instant::now(),
+            ) else {
                 continue;
-            }
-            // Trailing-edge prefetch: which page this row should fetch next
-            // (`None` when a load is already running or the row is exhausted).
-            let prefetch_page = self.catalog.next_pending_page(&row_id);
+            };
 
             let row_id_req = row_id.clone();
             let row_id_log = row_id.clone();
@@ -771,7 +818,7 @@ impl Home {
                 // loads. Trailing prefetches always continue to the network:
                 // the cache stores page 1, which says nothing about later
                 // pages.
-                if is_fresh && !force && prefetch_page.unwrap_or(1) <= 1 {
+                if is_fresh && !force && prefetch_page <= 1 {
                     return Ok(());
                 }
 
@@ -780,7 +827,7 @@ impl Home {
                 };
 
                 let page = client
-                    .fetch_row_page(&spec, prefetch_page.unwrap_or(1))
+                    .fetch_row_page(&spec, prefetch_page)
                     .await
                     .map_err(|error| {
                         log::error!("TMDB row {row_id_log} failed: {error}");
@@ -790,7 +837,7 @@ impl Home {
 
                 // Only page-1 fetches refresh the disk cache: it stores the
                 // initial batch that seeds cold starts.
-                if let (Some(dir), 1) = (cache_dir, prefetch_page.unwrap_or(1)) {
+                if let (Some(dir), 1) = (cache_dir, prefetch_page) {
                     let lang = language;
                     let entries = page.entries;
                     let _ = tokio::task::spawn_blocking(move || {
@@ -1198,6 +1245,92 @@ mod tests {
         assert_eq!(state.loaded_pages, 1);
         // Unknown totals are optimistic: more pages may exist.
         assert!(state.has_more);
+    }
+
+    #[test]
+    fn expired_freshness_row_refreshes_page_1_not_page_2() {
+        let mut catalog = Catalog::default();
+        catalog.apply_row_page("row", sample_page(1, 3, &[1, 2, 3, 4, 5, 6]));
+        // The shadowed rebinding the old code performed appended this page
+        // even on stale refreshes; the decision helper must not consult it.
+        assert_eq!(catalog.next_pending_page("row"), Some(2));
+
+        let now = Instant::now();
+        let stale = RowFetchState::Loaded(now - (ROW_FRESH_DURATION + Duration::from_secs(1)));
+        // A stale row reloads page 1 (which refreshes the disk cache) instead
+        // of appending the next page.
+        assert_eq!(
+            plan_row_fetch(false, catalog.next_pending_page("row"), Some(stale), now),
+            RowFetchPlan::Fetch(1)
+        );
+
+        // A fresh row with no trailing prefetch due is skipped entirely.
+        let fresh = RowFetchState::Loaded(now - Duration::from_secs(60));
+        assert_eq!(
+            plan_row_fetch(false, None, Some(fresh), now),
+            RowFetchPlan::Skip
+        );
+
+        // A row never fetched before starts at page 1.
+        assert_eq!(
+            plan_row_fetch(false, None, None, now),
+            RowFetchPlan::Fetch(1)
+        );
+
+        // Forced refreshes also reload page 1.
+        assert_eq!(
+            plan_row_fetch(true, catalog.next_pending_page("row"), Some(fresh), now),
+            RowFetchPlan::Fetch(1)
+        );
+    }
+
+    #[test]
+    fn fresh_row_with_trailing_focus_fetches_pending_page() {
+        let mut catalog = Catalog::default();
+        catalog.apply_row_page("row", sample_page(1, 3, &[1, 2, 3, 4, 5, 6]));
+        // Focus on the last entry: within the trailing prefetch window.
+        let focus = entry_id(&catalog.row_entries("row")[5]);
+        let trailing = catalog.trailing_prefetch_page("row", Some(&focus));
+        assert_eq!(trailing, Some(2));
+
+        // While the row is fresh, the due trailing prefetch is fetched even
+        // though the freshness guard would skip a plain refresh.
+        let now = Instant::now();
+        let fresh = RowFetchState::Loaded(now - Duration::from_secs(60));
+        assert_eq!(
+            plan_row_fetch(false, trailing, Some(fresh), now),
+            RowFetchPlan::Fetch(2)
+        );
+    }
+
+    #[test]
+    fn failed_row_backs_off_for_60s_even_with_trailing_prefetch_due() {
+        let now = Instant::now();
+
+        // Offline with focus near the trailing edge: the trailing prefetch is
+        // due, but a recent failure must not retry on every D-pad keypress.
+        let recent = RowFetchState::Failed(now - Duration::from_secs(59));
+        assert_eq!(
+            plan_row_fetch(false, Some(2), Some(recent), now),
+            RowFetchPlan::Skip
+        );
+        assert_eq!(
+            plan_row_fetch(false, None, Some(recent), now),
+            RowFetchPlan::Skip
+        );
+
+        // After the cooldown the row retries, back at page 1.
+        let cooled = RowFetchState::Failed(now - Duration::from_secs(61));
+        assert_eq!(
+            plan_row_fetch(false, Some(2), Some(cooled), now),
+            RowFetchPlan::Fetch(1)
+        );
+
+        // Force bypasses the backoff.
+        assert_eq!(
+            plan_row_fetch(true, Some(2), Some(recent), now),
+            RowFetchPlan::Fetch(1)
+        );
     }
 
     fn sample_details(trailer_key: Option<&str>) -> Details {
