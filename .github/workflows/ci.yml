@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: fmt, clippy & tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins the toolchain; clippy is needed on top of the
+      # minimal profile. rustfmt comes with the stable toolchain used for fmt.
+      - name: Install clippy
+        run: rustup component add clippy
+
+      - name: Install just
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just
+
+      - name: Cache cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: just fmt
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked
+
+      - name: Tests
+        run: just test
+
+  android:
+    name: Android build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Only the version-pinned NDK directory is cached; the rest of the SDK
+      # ships with the runner image (licenses pre-accepted) or is auto-installed
+      # by AGP (platform 36 / build-tools) during the Gradle build.
+      - name: Cache Android NDK
+        id: android-ndk
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/lib/android/sdk/ndk/27.2.12479018
+          key: android-ndk-27.2.12479018
+
+      - name: Install Android NDK
+        if: steps.android-ndk.outputs.cache-hit != 'true'
+        run: sdkmanager --install "ndk;27.2.12479018"
+
+      - name: Install Rust Android targets
+        run: rustup target add armv7-linux-androideabi aarch64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk@4.1.2
+
+      - name: Check Rust Android build
+        run: |
+          cargo ndk -t armeabi-v7a -P 29 check --locked -p screenroom-ui --lib
+          cargo ndk -t aarch64-linux-android -P 29 check --locked -p screenroom-ui --lib
+
+      - name: Build debug APK
+        run: |
+          cargo ndk -t armeabi-v7a -P 29 -o screenroom/app/build/rust/jniLibs build --locked -p screenroom-ui --lib
+          cd screenroom && ./gradlew :app:assembleDebug
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenroom-debug-apk
+          path: screenroom/app/build/outputs/apk/debug/app-debug.apk
