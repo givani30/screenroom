@@ -20,12 +20,18 @@ use screenroom_core::{
 #[cfg(target_os = "android")]
 use screenroom_core::{
     navigation::Focus,
-    rows::{RowSource, TmdbRowSpec},
+    rows::RowSource,
     tv_listings::{CatalogKind, Listing},
 };
+// Also compiled for Linux `cargo test`, which exercises the pure row-pass
+// helpers below against real row-cache fixtures.
+#[cfg(any(target_os = "android", test))]
+use screenroom_core::rows::TmdbRowSpec;
 use screenroom_media::tmdb::{Details, Entry, Kind, RowPage};
 #[cfg(target_os = "android")]
-use screenroom_media::tmdb::{MatchCache, Query, RowCache, Tmdb, row_cache_key};
+use screenroom_media::tmdb::{MatchCache, Query, Tmdb};
+#[cfg(any(target_os = "android", test))]
+use screenroom_media::tmdb::{RowCache, row_cache_key};
 #[cfg(target_os = "android")]
 use serde::Deserialize;
 #[cfg(target_os = "android")]
@@ -132,6 +138,67 @@ fn plan_row_fetch(
         }
         _ => RowFetchPlan::Fetch(1),
     }
+}
+
+/// How many TMDB rows one pass of `ensure_nearby_tmdb_rows` may have in
+/// flight at once.
+#[cfg(any(target_os = "android", test))]
+const MAX_IN_FLIGHT_TMDB_ROWS: usize = 2;
+
+/// The rows one pass of `ensure_nearby_tmdb_rows` starts.
+///
+/// `nearby` is the enabled TMDB rows within the focus window, already sorted
+/// by focus distance, and `plans` holds the per-row prefetch decision for
+/// this pass. Rows whose plan is `Skip` (fresh, or in the failed-retry
+/// cooldown) are passed over without consuming a slot; rows already in
+/// flight are skipped too but still hold a slot. The pass walks `nearby` in
+/// order and stops once the cap is reached. Rows the cap defers are picked
+/// up by the next pass: when an in-flight row completes, the completion
+/// path re-invokes `ensure_nearby_tmdb_rows`, which drains the remainder
+/// without any focus change.
+#[cfg(any(target_os = "android", test))]
+fn rows_to_start(
+    nearby: &[(usize, String, TmdbRowSpec)],
+    plans: &HashMap<String, RowFetchPlan>,
+    in_flight: &HashSet<String>,
+    max_concurrent: usize,
+) -> Vec<(usize, String, TmdbRowSpec, RowFetchPlan)> {
+    let mut start = Vec::new();
+    for (idx, row_id, spec) in nearby {
+        if start.len() + in_flight.len() >= max_concurrent {
+            break;
+        }
+        if in_flight.contains(row_id) {
+            continue;
+        }
+        let Some(&plan) = plans.get(row_id) else {
+            continue;
+        };
+        if plan == RowFetchPlan::Skip {
+            continue;
+        }
+        start.push((*idx, row_id.clone(), spec.clone(), plan));
+    }
+    start
+}
+
+/// The disk-cache prune decision for one pass of `ensure_nearby_tmdb_rows`.
+///
+/// Pruning only happens once per session (the first pass with preferences
+/// loaded), against the cache keys of the enabled rows. Before the Android
+/// settings snapshot arrives the enabled set would come from
+/// `Preferences::default()` alone, so pruning then would delete every
+/// custom row's cache as an orphan.
+#[cfg(any(target_os = "android", test))]
+fn row_cache_prune_specs(
+    loaded_preferences: bool,
+    pruned_cache: bool,
+    enabled_specs: &[TmdbRowSpec],
+) -> Option<Vec<TmdbRowSpec>> {
+    if !loaded_preferences || pruned_cache {
+        return None;
+    }
+    Some(enabled_specs.to_vec())
 }
 
 /// Per-row pagination state for infinite scrolling of TMDB shelves.
@@ -674,6 +741,15 @@ impl Home {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        // The pass reads `self.preferences`, which stays `Preferences::default()`
+        // until the Android settings snapshot arrives. Running before that
+        // would prune every custom TMDB row's disk cache as an orphan (the
+        // active key set would only contain the default rows) and refetch
+        // default rows the user removed. `refresh_apps` re-invokes the pass
+        // once the snapshot loads.
+        if !self.android.loaded_preferences {
+            return;
+        }
         let Ok(runtime) = &*MEDIA_RUNTIME else { return };
         let (focus_row, focus_item) = match self.navigation.focus() {
             Focus::Shelf { row, item } => (Some(row.clone()), item.clone()),
@@ -726,39 +802,46 @@ impl Home {
         targets.sort_by_key(|(idx, _, _)| idx.abs_diff(focused_index));
 
         let all_specs: Vec<TmdbRowSpec> = enabled_tmdb.into_iter().map(|(_, _, s)| s).collect();
-        let mut prune_specs = if !self.catalog.pruned_cache {
+        let mut prune_specs = row_cache_prune_specs(
+            self.android.loaded_preferences,
+            self.catalog.pruned_cache,
+            &all_specs,
+        );
+        if prune_specs.is_some() {
             self.catalog.pruned_cache = true;
-            Some(all_specs)
-        } else {
-            None
-        };
+        }
 
-        for (_, row_id, spec) in targets {
-            if self.catalog.in_flight_rows.len() >= 2 {
-                break;
-            }
-            if self.catalog.in_flight_rows.contains(&row_id) {
-                continue;
-            }
-            // Trailing-edge prefetch: when focus approaches the end of this
-            // row's loaded entries, fetch its next page even if the row
-            // loaded recently. `None` (no prefetch due) keeps the freshness
-            // guard active for recently loaded rows.
-            let trailing_page = if focus_row.as_deref() == Some(row_id.as_str()) {
-                self.catalog
-                    .trailing_prefetch_page(&row_id, focus_item.as_deref())
-            } else {
-                None
-            };
-            // One prefetch decision per row per pass: trailing loads fetch
-            // the pending page, stale or forced refreshes reload page 1, and
-            // failed rows back off for the retry cooldown unless forced.
-            let RowFetchPlan::Fetch(prefetch_page) = plan_row_fetch(
-                force,
-                trailing_page,
-                self.catalog.row_states.get(&row_id).copied(),
-                Instant::now(),
-            ) else {
+        // One prefetch decision per row per pass: trailing loads fetch the
+        // pending page, stale or forced refreshes reload page 1, and failed
+        // rows back off for the retry cooldown unless forced.
+        let plans: HashMap<String, RowFetchPlan> = targets
+            .iter()
+            .map(|(_, row_id, _)| {
+                let trailing_page = if focus_row.as_deref() == Some(row_id.as_str()) {
+                    self.catalog
+                        .trailing_prefetch_page(row_id, focus_item.as_deref())
+                } else {
+                    None
+                };
+                (
+                    row_id.clone(),
+                    plan_row_fetch(
+                        force,
+                        trailing_page,
+                        self.catalog.row_states.get(row_id).copied(),
+                        Instant::now(),
+                    ),
+                )
+            })
+            .collect();
+
+        for (_, row_id, spec, plan) in rows_to_start(
+            &targets,
+            &plans,
+            &self.catalog.in_flight_rows,
+            MAX_IN_FLIGHT_TMDB_ROWS,
+        ) {
+            let RowFetchPlan::Fetch(prefetch_page) = plan else {
                 continue;
             };
 
@@ -873,28 +956,36 @@ impl Home {
                     });
                 }
                 let outcome = request.await.unwrap_or(Err("TMDB refresh interrupted"));
-                let _ = home.update(cx, |home, cx| {
-                    home.catalog.in_flight_rows.remove(&row_id_req);
-                    home.catalog.row_tasks.remove(&row_id_req);
-                    match outcome {
-                        Ok(()) => {
-                            home.catalog
-                                .row_states
-                                .insert(row_id_req.clone(), RowFetchState::Loaded(Instant::now()));
-                            if home.catalog.in_flight_rows.is_empty() {
-                                home.catalog.refresh_message = None;
+                let _ = cx.update(|window, cx| {
+                    let _ = home.update(cx, |home, cx| {
+                        home.catalog.in_flight_rows.remove(&row_id_req);
+                        home.catalog.row_tasks.remove(&row_id_req);
+                        match outcome {
+                            Ok(()) => {
+                                home.catalog.row_states.insert(
+                                    row_id_req.clone(),
+                                    RowFetchState::Loaded(Instant::now()),
+                                );
+                                if home.catalog.in_flight_rows.is_empty() {
+                                    home.catalog.refresh_message = None;
+                                }
+                            }
+                            Err(message) => {
+                                home.catalog.in_flight_rows.remove(&row_id_req);
+                                home.catalog.row_states.insert(
+                                    row_id_req.clone(),
+                                    RowFetchState::Failed(Instant::now()),
+                                );
+                                home.catalog.refresh_message = Some(message);
                             }
                         }
-                        Err(message) => {
-                            home.catalog.in_flight_rows.remove(&row_id_req);
-                            home.catalog
-                                .row_states
-                                .insert(row_id_req.clone(), RowFetchState::Failed(Instant::now()));
-                            home.catalog.refresh_message = Some(message);
-                        }
-                    }
-                    home.sync_shelves();
-                    cx.notify();
+                        home.sync_shelves();
+                        // The finished row freed a concurrency slot. Drain
+                        // the remaining nearby rows so shelves the cap
+                        // deferred start without waiting for a focus change.
+                        home.ensure_nearby_tmdb_rows(false, window, cx);
+                        cx.notify();
+                    });
                 });
             });
             self.catalog.row_tasks.insert(row_id, task);
@@ -1331,6 +1422,197 @@ mod tests {
             plan_row_fetch(true, Some(2), Some(recent), now),
             RowFetchPlan::Fetch(1)
         );
+    }
+
+    fn sample_nearby_rows(count: usize) -> Vec<(usize, String, TmdbRowSpec)> {
+        use screenroom_core::rows::TmdbPreset;
+        (0..count)
+            .map(|idx| {
+                let mut spec = TmdbRowSpec::default();
+                spec.preset = match idx % 4 {
+                    0 => TmdbPreset::Trending,
+                    1 => TmdbPreset::Popular,
+                    2 => TmdbPreset::TopRated,
+                    _ => TmdbPreset::Upcoming,
+                };
+                (idx, format!("tmdb-row-{idx}"), spec)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn in_flight_cap_defers_rows_and_completion_drains_them() {
+        // Four nearby TMDB rows, two concurrency slots, no focus change: the
+        // first pass starts the two closest rows only.
+        let nearby = sample_nearby_rows(4);
+        let fetch_all = |count: usize| {
+            (0..count)
+                .map(|idx| (format!("tmdb-row-{idx}"), RowFetchPlan::Fetch(1)))
+                .collect::<HashMap<_, _>>()
+        };
+        let started_ids = |started: &[(usize, String, TmdbRowSpec, RowFetchPlan)]| -> Vec<String> {
+            started
+                .iter()
+                .map(|(_, id, _, _)| id.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut in_flight = HashSet::new();
+        let mut fetched = Vec::new();
+
+        let started = rows_to_start(&nearby, &fetch_all(4), &in_flight, MAX_IN_FLIGHT_TMDB_ROWS);
+        assert_eq!(started_ids(&started), vec!["tmdb-row-0", "tmdb-row-1"]);
+        for (_, id, _, _) in &started {
+            fetched.push(id.clone());
+            in_flight.insert(id.clone());
+        }
+
+        // Row 0 finishes (loaded, fresh): its completion path removes it
+        // from the in-flight set and re-invokes the pass. The fresh row is
+        // skipped without consuming a slot, so the next deferred row starts.
+        in_flight.remove("tmdb-row-0");
+        let mut plans = fetch_all(4);
+        plans.insert("tmdb-row-0".into(), RowFetchPlan::Skip);
+        let started = rows_to_start(&nearby, &plans, &in_flight, MAX_IN_FLIGHT_TMDB_ROWS);
+        assert_eq!(started_ids(&started), vec!["tmdb-row-2"]);
+        for (_, id, _, _) in &started {
+            fetched.push(id.clone());
+            in_flight.insert(id.clone());
+        }
+
+        // Row 1 also finishes fresh: the drain starts the last deferred row.
+        in_flight.remove("tmdb-row-1");
+        plans.insert("tmdb-row-1".into(), RowFetchPlan::Skip);
+        let started = rows_to_start(&nearby, &plans, &in_flight, MAX_IN_FLIGHT_TMDB_ROWS);
+        assert_eq!(started_ids(&started), vec!["tmdb-row-3"]);
+        for (_, id, _, _) in &started {
+            fetched.push(id.clone());
+            in_flight.insert(id.clone());
+        }
+
+        // All four rows fetched without any focus change.
+        assert_eq!(fetched.len(), 4);
+        assert_eq!(
+            {
+                let mut v = fetched.clone();
+                v.sort();
+                v
+            },
+            vec![
+                "tmdb-row-0".to_string(),
+                "tmdb-row-1".to_string(),
+                "tmdb-row-2".to_string(),
+                "tmdb-row-3".to_string()
+            ]
+        );
+
+        // A final pass with everything loaded fresh starts nothing new.
+        let mut settled = fetch_all(4);
+        for idx in 0..4 {
+            settled.insert(format!("tmdb-row-{idx}"), RowFetchPlan::Skip);
+        }
+        in_flight.remove("tmdb-row-3");
+        assert!(rows_to_start(&nearby, &settled, &in_flight, MAX_IN_FLIGHT_TMDB_ROWS).is_empty());
+        // A row in the failed-retry cooldown is likewise skipped, and rows
+        // in flight always consume their slot against the cap.
+        assert!(rows_to_start(&nearby, &settled, &in_flight, MAX_IN_FLIGHT_TMDB_ROWS).is_empty());
+        let two_in_flight: HashSet<String> =
+            ["tmdb-row-0".to_string(), "tmdb-row-1".to_string()].into();
+        assert!(
+            rows_to_start(
+                &nearby,
+                &fetch_all(4),
+                &two_in_flight,
+                MAX_IN_FLIGHT_TMDB_ROWS
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn prune_waits_for_preferences_and_then_spares_custom_rows() {
+        use screenroom_core::rows::TmdbPreset;
+
+        let dir = std::env::temp_dir().join(format!(
+            "screenroom-prune-test-{}-{}",
+            std::process::id(),
+            ROW_FRESH_DURATION.as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create cache dir");
+
+        let entries = vec![Entry {
+            kind: Kind::Movie,
+            id: 42,
+            title: "Cached".into(),
+            overview: None,
+            backdrop_path: None,
+            card_backdrop_path: None,
+            poster_path: None,
+            rating: None,
+            year: None,
+            genres: Vec::new(),
+        }];
+        let now = 1_700_000_000u64;
+        let trending = TmdbRowSpec::trending_movies();
+        let mut custom = TmdbRowSpec::default();
+        custom.preset = TmdbPreset::TopRated;
+        let specs = vec![trending.clone(), custom.clone()];
+        let trending_key = row_cache_key(&trending, "en-US");
+        let custom_key = row_cache_key(&custom, "en-US");
+        RowCache::write(&dir, &trending_key, "en-US", &entries, now).expect("write trending cache");
+        RowCache::write(&dir, &custom_key, "en-US", &entries, now).expect("write custom cache");
+        // A cache file no enabled row references anymore.
+        RowCache::write(&dir, "orphan-key", "en-US", &entries, now).expect("write orphan cache");
+
+        // Cold start, preferences not loaded yet: the pass must defer the
+        // prune entirely, so no cache file — custom rows included — is
+        // touched. (Pruning now would run against only the default rows'
+        // keys and delete the custom row's cache as an orphan.)
+        let decision = row_cache_prune_specs(false, false, &[TmdbRowSpec::trending_movies()]);
+        assert_eq!(decision, None::<Vec<TmdbRowSpec>>);
+        assert!(dir.join(format!("{custom_key}.json")).exists());
+        assert!(dir.join("orphan-key.json").exists());
+
+        // Preferences loaded, first pass: prune against the enabled rows'
+        // keys — the custom row is active, so its cache survives while the
+        // orphan is cleared.
+        let decision = row_cache_prune_specs(true, false, &specs);
+        let keys: HashSet<String> = match decision {
+            Some(specs) => specs
+                .iter()
+                .map(|spec| row_cache_key(spec, "en-US"))
+                .collect(),
+            None => panic!("first pass with loaded preferences must prune"),
+        };
+        assert_eq!(
+            keys,
+            HashSet::from([trending_key.clone(), custom_key.clone()])
+        );
+        assert_eq!(RowCache::prune_orphans(&dir, &keys).unwrap(), 1);
+        assert!(dir.join(format!("{custom_key}.json")).exists());
+        assert!(dir.join(format!("{trending_key}.json")).exists());
+        assert!(!dir.join("orphan-key.json").exists());
+
+        // Pruning runs once per session: later passes defer.
+        assert_eq!(
+            row_cache_prune_specs(true, true, &specs),
+            None::<Vec<TmdbRowSpec>>
+        );
+
+        // The user removed every TMDB row: the enabled set is empty and the
+        // pass prunes with no active keys, clearing the orphans.
+        let decision = row_cache_prune_specs(true, false, &[]);
+        let keys = match decision {
+            Some(specs) => specs
+                .iter()
+                .map(|spec| row_cache_key(spec, "en-US"))
+                .collect::<HashSet<_>>(),
+            None => panic!("pruned_cache reset by row removal must allow a prune"),
+        };
+        assert!(keys.is_empty());
+        assert_eq!(RowCache::prune_orphans(&dir, &keys).unwrap(), 2);
+        assert!(!dir.join(format!("{custom_key}.json")).exists());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn sample_details(trailer_key: Option<&str>) -> Details {
