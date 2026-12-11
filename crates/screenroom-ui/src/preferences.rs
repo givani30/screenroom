@@ -202,6 +202,21 @@ pub(crate) enum BackupImportOutcome {
     Payload(String),
 }
 
+/// Outcome of the Android SAF backup export, reported by the Kotlin host.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BackupExportOutcome {
+    /// The backup file was written.
+    Saved,
+    /// The user dismissed the create-document picker; exporting nothing is
+    /// intended, so this stays silent.
+    Cancelled,
+    /// No activity handles the create-document picker.
+    NoPicker,
+    /// The picked location could not be written.
+    WriteFailed,
+}
+
 impl Preferences {
     /// Serializes the full user state (preferences, Watchlist/hidden media,
     /// and pinned apps) into the backup JSON document. The preferences half
@@ -508,19 +523,30 @@ impl Home {
         // If the restore shrank the media cache limit, enforce it right away
         // (the same behavior as the Settings cache-limit cycler), so the
         // restored bound is not just cosmetic until the next startup sweep.
+        // Either way, re-measure the on-device cache size: the restore
+        // overwrote the live `media_cache_bytes` readout with the source
+        // device's value, so without a refresh Settings keeps showing that
+        // stale number until the tab is re-entered.
         #[cfg(target_os = "android")]
-        if self.preferences.media_cache_max_bytes < _previous_media_cache_max_bytes {
-            let directory = crate::android::artwork_cache_dir();
-            let max_bytes = self.preferences.media_cache_max_bytes;
-            let sweep = cx.background_executor().spawn(async move {
-                crate::artwork::enforce_artwork_cache(
-                    directory,
-                    max_bytes,
-                    screenroom_core::cache_policy::max_files_for_bytes(max_bytes),
-                )
-            });
+        {
+            let sweep = if self.preferences.media_cache_max_bytes < _previous_media_cache_max_bytes
+            {
+                let directory = crate::android::artwork_cache_dir();
+                let max_bytes = self.preferences.media_cache_max_bytes;
+                Some(cx.background_executor().spawn(async move {
+                    crate::artwork::enforce_artwork_cache(
+                        directory,
+                        max_bytes,
+                        screenroom_core::cache_policy::max_files_for_bytes(max_bytes),
+                    )
+                }))
+            } else {
+                None
+            };
             cx.spawn(async move |home, cx| {
-                sweep.await;
+                if let Some(sweep) = sweep {
+                    let _ = sweep.await;
+                }
                 let _ = home.update(cx, |home, cx| home.refresh_media_cache_size(cx));
             })
             .detach();

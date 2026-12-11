@@ -426,11 +426,26 @@ impl Home {
                             android::HostEvent::ListingsChanged => {
                                 home.refresh_listings(window, cx)
                             }
-                            android::HostEvent::BackupExported(success) => {
-                                if success {
-                                    home.show_settings_toast("Backup saved", cx);
-                                } else {
-                                    home.show_settings_toast("Backup was not saved", cx);
+                            android::HostEvent::BackupExported(outcome) => {
+                                use crate::preferences::BackupExportOutcome;
+                                match outcome {
+                                    BackupExportOutcome::Saved => {
+                                        home.show_settings_toast("Backup saved", cx);
+                                    }
+                                    BackupExportOutcome::Cancelled => {
+                                        // The user dismissed the create-document
+                                        // picker; exporting nothing is the
+                                        // intended outcome, stay silent.
+                                    }
+                                    BackupExportOutcome::NoPicker => {
+                                        home.show_settings_toast(
+                                            "No file picker is installed; install a documents app to export a backup",
+                                            cx,
+                                        );
+                                    }
+                                    BackupExportOutcome::WriteFailed => {
+                                        home.show_settings_toast("Backup was not saved", cx);
+                                    }
                                 }
                             }
                             android::HostEvent::BackupImported(payload) => {
