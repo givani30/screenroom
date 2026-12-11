@@ -19,6 +19,11 @@ GRADLE_FILE="$REPO_ROOT/screenroom/app/build.gradle.kts"
 README_FILE="$REPO_ROOT/screenroom/README.md"
 APK="$REPO_ROOT/screenroom/app/build/outputs/apk/release/app-release.apk"
 ANDROID_HOME="${ANDROID_HOME:-/home/givanib/Android/Sdk}"
+if [[ ! -d "$ANDROID_HOME/build-tools" ]]; then
+    echo "error: ANDROID_HOME=$ANDROID_HOME does not look like an Android SDK (no build-tools directory)." >&2
+    echo "Hint: pass a valid SDK, e.g. ANDROID_HOME=/home/givanib/Android/Sdk just release $VERSION" >&2
+    exit 1
+fi
 
 step() { printf '\n=== %s ===\n' "$1"; }
 
@@ -67,8 +72,9 @@ if [[ -z "$APKSIGNER" ]]; then
 fi
 "$APKSIGNER" verify "$APK"
 echo "signature verified: $APKSIGNER verify (v1/v2/v3 schemes checked by default)"
+APK_LISTING="$(unzip -l "$APK")"
 for abi in armeabi-v7a arm64-v8a; do
-    if ! unzip -l "$APK" | grep -q "lib/$abi/libscreenroom_ui.so"; then
+    if ! grep -q "lib/$abi/libscreenroom_ui.so" <<<"$APK_LISTING"; then
         echo "error: missing lib/$abi/libscreenroom_ui.so in $APK" >&2
         exit 1
     fi
