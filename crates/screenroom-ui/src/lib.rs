@@ -2420,19 +2420,24 @@ impl Render for Home {
         self.backdrop.hero_stage.update(cx, |view, cx| {
             view.set(hero_content, hero_height_rem, reduce_motion, cx);
         });
-        self.backdrop.hero_backdrop.update(cx, |backdrop, cx| {
-            backdrop.set_state(
-                hero,
-                gpui::size(viewport.width, viewport.height * backdrop_height),
-                parallax_target,
-                hero_palette,
-                self.preferences.glow,
-                media_mode,
-                reduce_motion,
-                cx,
-            );
-        });
-        let show_backdrop = !matches!(self.navigation.route(), Route::Details(_));
+        // Details hides the backdrop and Settings fills the viewport with an
+        // opaque background, so in both cases skip the backdrop state update
+        // and paint instead of redrawing a full-screen pass that is invisible.
+        let show_backdrop = !matches!(self.navigation.route(), Route::Details(_) | Route::Settings);
+        if show_backdrop {
+            self.backdrop.hero_backdrop.update(cx, |backdrop, cx| {
+                backdrop.set_state(
+                    hero,
+                    gpui::size(viewport.width, viewport.height * backdrop_height),
+                    parallax_target,
+                    hero_palette,
+                    self.preferences.glow,
+                    media_mode,
+                    reduce_motion,
+                    cx,
+                );
+            });
+        }
         let show_home = matches!(
             self.navigation.route(),
             Route::Home | Route::AppActions(_) | Route::ContextActions(_)
