@@ -789,6 +789,9 @@ impl Home {
                             cx,
                         );
                     }
+                    SettingsTarget::MediaCacheLimit => {
+                        self.change_media_cache_limit(delta, window, cx);
+                    }
                     _ if !forward && self.settings.sub_view.is_none() => {
                         self.settings.return_to_rail();
                     }
@@ -1015,9 +1018,48 @@ impl Home {
             SettingsTarget::ClearCache => {
                 self.clear_media_cache_action(window, cx);
             }
+            SettingsTarget::MediaCacheLimit => {
+                self.change_media_cache_limit(1, window, cx);
+            }
             _ => {}
         }
         cx.notify();
+    }
+
+    /// Settings > Home & System: "Media Cache Limit" cycler. Persists the new
+    /// bound immediately and enforces it on disk right away (an effective
+    /// shrink trims the oldest artwork), so the setting is never just
+    /// cosmetic. Displayed hero/tiles stay protected during the sweep.
+    fn change_media_cache_limit(
+        &mut self,
+        delta: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preferences.media_cache_max_bytes =
+            screenroom_core::cache_policy::step_media_cache_limit(
+                self.preferences.media_cache_max_bytes,
+                delta,
+            );
+        let max_bytes = self.preferences.media_cache_max_bytes;
+        // Enforce the new bound on disk right away (an effective shrink
+        // trims the oldest artwork). Linux demo builds maintain no artwork
+        // cache; the Settings clear entry handles those directories.
+        #[cfg(target_os = "android")]
+        {
+            let directory = crate::android::artwork_cache_dir();
+            cx.background_executor()
+                .spawn(async move {
+                    crate::artwork::enforce_artwork_cache(
+                        directory,
+                        max_bytes,
+                        screenroom_core::cache_policy::MEDIA_CACHE_MAX_FILES,
+                    );
+                })
+                .detach();
+        }
+        self.apply_preferences(window, cx);
+        self.show_settings_toast(format!("Cache limit: {}", format_bytes(max_bytes)), cx);
     }
 
     fn sync_pinned_strip_to_app(&mut self, app_id: &str) {
@@ -2438,7 +2480,56 @@ impl Home {
             );
         }
 
-        // 9: Clear Artwork & TMDB Cache
+        // 9: Media Cache Limit
+        {
+            let focused =
+                right_focused && self.settings.focus_target == SettingsTarget::MediaCacheLimit;
+            let row = hairline_row(focused, false, accent_rgb)
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(rems(0.1))
+                        .child(
+                            div()
+                                .text_size(rems(1.0625))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xf6f4f0))
+                                .child("Media Cache Limit"),
+                        )
+                        .child(
+                            div()
+                                .text_size(rems(0.875))
+                                .text_color(rgb(0x9aa7ba))
+                                .child("Bound on artwork kept on disk · oldest evicted first, on-screen artwork never evicted"),
+                        ),
+                )
+                .child(cycler_pill(
+                    &format_bytes(self.preferences.media_cache_max_bytes),
+                    focused,
+                ));
+            pane.push_target(
+                SettingsTarget::MediaCacheLimit,
+                modal_button(
+                    "sr-sys:cache-limit",
+                    focused,
+                    row,
+                    cx,
+                    |home, window, cx| {
+                        home.settings.focus_zone = SettingsFocusZone::Right;
+                        home.settings.focus_target = SettingsTarget::MediaCacheLimit;
+                        home.settings
+                            .remember_focus(SettingsTarget::MediaCacheLimit);
+                        home.settings_activate(window, cx);
+                    },
+                )
+                .into_any_element(),
+            );
+        }
+
+        // 10: Clear Artwork & TMDB Cache
         {
             let focused = right_focused && self.settings.focus_target == SettingsTarget::ClearCache;
             let bytes = self.preferences.media_cache_bytes;

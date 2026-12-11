@@ -23,6 +23,11 @@ pub(super) const MATCH_TTL: u64 = 30 * 24 * 60 * 60;
 pub(super) const MISS_TTL: u64 = 6 * 60 * 60;
 pub const ROW_CACHE_TTL: u64 = 6 * 60 * 60;
 pub const ROW_STALE_TTL: u64 = 7 * 24 * 60 * 60;
+/// Hard bound on the row-cache directory. Row files are small and the count
+/// is bounded by the active TMDB rows, but a TV box runs for months and rows
+/// get edited/deleted over time, so writes evict the oldest rows once the
+/// directory exceeds this bound (see `screenroom_core::cache_policy`).
+pub const ROW_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(super) fn normalize(title: &str) -> String {
     title
@@ -148,6 +153,16 @@ impl RowCache {
             let _ = fs::remove_file(&temp);
             return Err(error);
         }
+        // Enforce the documented directory bound after every store; row
+        // writes are rare (6 h TTL, page 1 only), so a full listing per write
+        // is cheap and keeps the cache honest across months of edits.
+        let _ = screenroom_core::cache_policy::enforce_dir_limit(
+            dir,
+            ROW_CACHE_MAX_BYTES,
+            usize::MAX,
+            &std::collections::BTreeSet::new(),
+            0,
+        );
         Ok(())
     }
 

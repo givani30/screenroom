@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod cache_policy;
 pub mod color;
 pub mod details;
 pub mod launcher;

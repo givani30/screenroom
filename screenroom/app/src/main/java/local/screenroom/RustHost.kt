@@ -147,6 +147,10 @@ class RustHost(private val activity: Activity) {
         .put("reduceMotion", preferences.getBoolean("reduceMotion", false))
         .put("graphicsBackend", preferences.getString("graphicsBackend", BuildConfig.GRAPHICS_BACKEND))
         .put("mediaCacheBytes", mediaCacheSize())
+        .put(
+            "mediaCacheMaxBytes",
+            preferences.getLong("mediaCacheMaxBytes", DEFAULT_MEDIA_CACHE_MAX_BYTES),
+        )
         .put("wallpaper", preferences.getString("wallpaper", "earth") ?: "earth")
         .put(
             "completedOnboarding",
@@ -186,6 +190,12 @@ class RustHost(private val activity: Activity) {
             .putBoolean("reduceMotion", settings.optBoolean("reduceMotion", false))
             .putBoolean("completedOnboarding", settings.optBoolean("completedOnboarding", true))
             .putString("graphicsBackend", settings.optString("graphicsBackend", BuildConfig.GRAPHICS_BACKEND))
+            .putLong(
+                "mediaCacheMaxBytes",
+                if (settings.has("mediaCacheMaxBytes") && !settings.isNull("mediaCacheMaxBytes"))
+                    settings.optLong("mediaCacheMaxBytes", DEFAULT_MEDIA_CACHE_MAX_BYTES)
+                else DEFAULT_MEDIA_CACHE_MAX_BYTES,
+            )
             .putString("wallpaper", settings.optString("wallpaper", "earth"))
             .putString("hiddenListings", hiddenListings)
             .putInt("rowsSchemaVersion", schemaVersion)
@@ -402,5 +412,8 @@ class RustHost(private val activity: Activity) {
 
         /** Schema version of the persisted `rows` array; see `screenroom-core/src/rows.rs`. */
         const val ROWS_SCHEMA_VERSION = 2
+
+        /** Default artwork disk-cache bound; mirrors `screenroom_core::cache_policy`. */
+        const val DEFAULT_MEDIA_CACHE_MAX_BYTES: Long = 48L * 1024 * 1024
     }
 }

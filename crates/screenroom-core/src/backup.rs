@@ -31,6 +31,10 @@ fn default_app_id() -> String {
     APP_ID.to_owned()
 }
 
+fn default_media_cache_max_bytes() -> u64 {
+    crate::cache_policy::DEFAULT_MEDIA_CACHE_MAX_BYTES
+}
+
 /// The persisted preferences as they appear inside a backup file. This mirrors
 /// `StoredPreferences` in `screenroom-ui` field for field (including the
 /// legacy row keys that only deserialize); `screenroom-ui` converts between
@@ -47,6 +51,10 @@ pub struct StoredPreferencesSnapshot {
     pub reduce_motion: bool,
     pub graphics_backend: String,
     pub media_cache_bytes: u64,
+    /// User-selected bound for the artwork disk cache; missing on backups
+    /// saved by older builds, which default to the historical 48 MiB limit.
+    #[serde(default = "default_media_cache_max_bytes")]
+    pub media_cache_max_bytes: u64,
     pub wallpaper: String,
     #[serde(default)]
     pub rows: Vec<RowDefinition>,
@@ -71,6 +79,7 @@ impl Default for StoredPreferencesSnapshot {
             reduce_motion: false,
             graphics_backend: "auto".to_owned(),
             media_cache_bytes: 0,
+            media_cache_max_bytes: crate::cache_policy::DEFAULT_MEDIA_CACHE_MAX_BYTES,
             wallpaper: "earth".to_owned(),
             rows: Vec::new(),
             preferred_initial_row: Some("watchlist".to_owned()),
@@ -204,6 +213,7 @@ mod tests {
         snapshot.reduce_motion = true;
         snapshot.graphics_backend = "vulkan".to_owned();
         snapshot.media_cache_bytes = 4_096;
+        snapshot.media_cache_max_bytes = 96 * 1024 * 1024;
         snapshot.wallpaper = "aurora".to_owned();
         snapshot.preferred_initial_row = Some("favorites".to_owned());
         snapshot
