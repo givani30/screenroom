@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import dev.gpui.mobile.GpuiInputActivity
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -29,7 +30,14 @@ class HomeActivity : GpuiInputActivity() {
     private external fun nativeBackupExportFinished(status: Int)
     private external fun nativeBackupImportFinished(status: Int, payload: String?)
     private var pendingAllApps = false
-    private var pendingBackupExport: String? = null
+
+    /**
+     * Staged backup document for the pending SAF export. The full JSON can
+     * reach [MAX_BACKUP_BYTES] (16 MB) while Binder transactions cap near
+     * 1 MB, so the payload lives in a private temp file under [cacheDir]
+     * and only its path travels through the saved-instance-state Bundle.
+     */
+    private var pendingBackupExportFile: File? = null
 
     /**
      * Single-threaded executor for SAF backup I/O. ContentResolver reads and
@@ -53,7 +61,16 @@ class HomeActivity : GpuiInputActivity() {
         // (low-RAM boxes may destroy the activity behind the picker): the
         // pending payload would otherwise be lost and the eventual picker
         // result would have nothing to write.
-        state?.getString(PENDING_BACKUP_EXPORT)?.let { pendingBackupExport = it }
+        // Restore the staged export across activity recreation while the
+        // SAF picker is open (low-RAM boxes may destroy the activity behind
+        // the picker): the pending payload would otherwise be lost and the
+        // eventual picker result would have nothing to write.
+        if (state?.getBoolean(PENDING_BACKUP_EXPORT, false) == true) {
+            state.getString(PENDING_BACKUP_EXPORT_PATH)?.let { path ->
+                val file = File(path)
+                if (file.isFile) pendingBackupExportFile = file
+            }
+        }
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_PACKAGE_ADDED)
             addAction(Intent.ACTION_PACKAGE_REMOVED)
@@ -90,15 +107,24 @@ class HomeActivity : GpuiInputActivity() {
 
     override fun onDestroy() {
         unregisterReceiver(packageReceiver)
-        // Stop the backup I/O thread; otherwise it leaks across activity
-        // recreations (configuration changes, background/foreground cycles).
-        backupIo.shutdownNow()
+        // Stop the backup I/O thread once queued work drains; otherwise it
+        // leaks across activity recreations (configuration changes,
+        // background/foreground cycles). shutdownNow would interrupt an
+        // in-flight OutputStream write mid-flush and leave a truncated
+        // backup file, so drain instead of interrupting.
+        backupIo.shutdown()
+        // A finished activity can no longer receive the picker result, so
+        // its staged export would only linger in cache.
+        if (isFinishing) pendingBackupExportFile?.delete()
         super.onDestroy()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        pendingBackupExport?.let { outState.putString(PENDING_BACKUP_EXPORT, it) }
+        pendingBackupExportFile?.let { file ->
+            outState.putBoolean(PENDING_BACKUP_EXPORT, true)
+            outState.putString(PENDING_BACKUP_EXPORT_PATH, file.absolutePath)
+        }
     }
 
     fun accessibilityHost(): android.view.View? =
@@ -162,7 +188,20 @@ class HomeActivity : GpuiInputActivity() {
      * [nativeBackupExportFinished] once the write finishes (or fails).
      */
     fun beginBackupExport(payload: String) = runOnUiThread {
-        pendingBackupExport = payload
+        // Stage the document in a private cacheDir temp file so nothing
+        // larger than a path crosses a Binder transaction (the Bundle
+        // caps near 1 MB while backups reach 16 MB).
+        val file = File(cacheDir, PENDING_BACKUP_EXPORT_FILE)
+        val staged = runCatching {
+            file.parentFile?.mkdirs()
+            file.writeText(payload, Charsets.UTF_8)
+        }.isSuccess
+        if (!staged) {
+            file.delete()
+            nativeBackupExportFinished(BACKUP_STATUS_IO_FAILED)
+            return@runOnUiThread
+        }
+        pendingBackupExportFile = file
         val fileName = "screenroom-backup-" +
             SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()) + ".json"
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
@@ -171,7 +210,8 @@ class HomeActivity : GpuiInputActivity() {
             putExtra(Intent.EXTRA_TITLE, fileName)
         }
         if (openActivityForResult(intent, BACKUP_EXPORT_REQUEST) == PickerLaunch.NoPicker) {
-            pendingBackupExport = null
+            pendingBackupExportFile = null
+            file.delete()
             nativeBackupExportFinished(BACKUP_STATUS_NO_PICKER)
         }
     }
@@ -209,17 +249,19 @@ class HomeActivity : GpuiInputActivity() {
         super.onActivityResult(requestCode, resultCode, data)
         when (requestCode) {
             BACKUP_EXPORT_REQUEST -> {
-                val payload = pendingBackupExport
-                pendingBackupExport = null
+                val stagedFile = pendingBackupExportFile
+                pendingBackupExportFile = null
                 if (resultCode != RESULT_OK) {
                     // The user dismissed the create-document picker;
                     // exporting nothing is the intended outcome, so stay
                     // silent instead of showing a "not saved" error.
+                    stagedFile?.delete()
                     nativeBackupExportFinished(BACKUP_STATUS_CANCELLED)
                     return
                 }
                 val uri = data?.data
-                if (uri == null || payload == null) {
+                if (uri == null || stagedFile == null || !stagedFile.isFile) {
+                    stagedFile?.delete()
                     nativeBackupExportFinished(BACKUP_STATUS_IO_FAILED)
                     return
                 }
@@ -228,10 +270,13 @@ class HomeActivity : GpuiInputActivity() {
                 backupIo.execute {
                     val written = runCatching {
                         contentResolver.openOutputStream(uri)?.use { output ->
-                            output.write(payload.toByteArray(Charsets.UTF_8))
+                            stagedFile.inputStream().use { input -> input.copyTo(output) }
                             output.flush()
                         } ?: error("No output stream for $uri")
                     }.isSuccess
+                    // The staged copy is no longer needed once the write
+                    // finished (or failed).
+                    stagedFile.delete()
                     val status = if (written) BACKUP_STATUS_OK else BACKUP_STATUS_IO_FAILED
                     runOnUiThread { nativeBackupExportFinished(status) }
                 }
@@ -283,6 +328,8 @@ class HomeActivity : GpuiInputActivity() {
         private const val BACKUP_IMPORT_REQUEST = 102
         private const val MAX_BACKUP_BYTES = 16 * 1024 * 1024
         private const val PENDING_BACKUP_EXPORT = "pendingBackupExport"
+        private const val PENDING_BACKUP_EXPORT_PATH = "pendingBackupExportPath"
+        private const val PENDING_BACKUP_EXPORT_FILE = "pending-backup-export.json"
 
         // Backup status codes reported through nativeBackupExportFinished
         // (export) and nativeBackupImportFinished (import); mirror the

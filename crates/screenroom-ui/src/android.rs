@@ -95,7 +95,9 @@ extern "system" fn Java_local_screenroom_HomeActivity_nativeBackupExportFinished
         BACKUP_STATUS_NO_PICKER => crate::preferences::BackupExportOutcome::NoPicker,
         BACKUP_STATUS_IO_FAILED => crate::preferences::BackupExportOutcome::WriteFailed,
         BACKUP_STATUS_OK => crate::preferences::BackupExportOutcome::Saved,
-        _ => crate::preferences::BackupExportOutcome::Saved,
+        // Unknown status codes are failures we cannot classify; reporting
+        // them as Saved would silently mask lost backups.
+        _ => crate::preferences::BackupExportOutcome::WriteFailed,
     };
     let _ = HOST_EVENTS.0.try_send(HostEvent::BackupExported(outcome));
 }
@@ -124,7 +126,10 @@ extern "system" fn Java_local_screenroom_HomeActivity_nativeBackupImportFinished
     });
     let outcome = match payload {
         Ok(Some(payload)) => crate::preferences::BackupImportOutcome::Payload(payload),
-        _ => match status {
+        // The jstring was present but could not be read even though the
+        // host reported OK; that is a read failure, not a cancellation.
+        Err(_) => crate::preferences::BackupImportOutcome::ReadFailed,
+        Ok(None) => match status {
             BACKUP_STATUS_NO_PICKER => crate::preferences::BackupImportOutcome::NoPicker,
             BACKUP_STATUS_IO_FAILED => crate::preferences::BackupImportOutcome::ReadFailed,
             _ => crate::preferences::BackupImportOutcome::Cancelled,
