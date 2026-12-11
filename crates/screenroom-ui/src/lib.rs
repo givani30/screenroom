@@ -732,10 +732,21 @@ impl Home {
                                 let permission_changed =
                                     home.listings.permission_denied != permission_denied;
                                 home.listings.permission_denied = permission_denied;
-                                if home.replace_listings(parsed) || permission_changed {
+                                let listings_changed = home.replace_listings(parsed);
+                                if listings_changed || permission_changed {
                                     home.sync_shelves();
                                     home.maybe_match_focused_media(window, cx);
                                     cx.notify();
+                                }
+                                // Keep the onboarding step-2 channel list in
+                                // sync even when onboarding opened before the
+                                // listings arrived.
+                                if let Some(view) = home.onboarding.clone() {
+                                    view.update(cx, |view, cx| {
+                                        view.set_discovered_channels(
+                                            &home.listings.discovered_channels,
+                                        );
+                                    });
                                 }
                             });
                         });

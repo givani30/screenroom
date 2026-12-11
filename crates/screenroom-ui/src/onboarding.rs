@@ -17,7 +17,6 @@ use screenroom_core::{
         ChannelKey, DEFAULT_INITIAL_ROW, RowDefinition, RowSource, SystemRow, TmdbRowSpec,
         default_watchlist_row, find_channel_row, next_row_id,
     },
-    settings::SettingsTarget,
     tv_listings::{ChannelMeta, ProviderChannelGroup, group_discovered_channels},
 };
 
@@ -94,7 +93,7 @@ impl OnboardingStep {
                 "Start with clean built-in feeds and optionally enable channels published by your installed TV apps."
             }
             Self::DisplayAndStart => {
-                "Set your TMDB region, ambient lighting, density, and which row opens focused first."
+                "Set ambient lighting, density, and which row opens focused first."
             }
             Self::Permissions => {
                 "Optional Android TV permissions for Continue Watching channels and Home button replacement."
@@ -129,7 +128,6 @@ pub(crate) enum OnboardingTarget {
     BuiltinTrendingMovies,
     BuiltinTrendingTv,
     Channel { group: usize, channel: usize },
-    Region,
     AmbientGlow,
     CompactUi,
     StartingRow,
@@ -156,18 +154,6 @@ pub(crate) enum OnboardingFinished {
     Skipped,
 }
 
-const REGIONS: &[Option<&str>] = &[
-    None,
-    Some("US"),
-    Some("GB"),
-    Some("NL"),
-    Some("DE"),
-    Some("FR"),
-    Some("JP"),
-    Some("CA"),
-    Some("AU"),
-];
-
 pub(crate) struct OnboardingState {
     pub(crate) step: OnboardingStep,
     pub(crate) apps: Vec<TvApp>,
@@ -178,7 +164,6 @@ pub(crate) struct OnboardingState {
     pub(crate) include_trending_tv: bool,
     pub(crate) provider_groups: Vec<ProviderChannelGroup>,
     pub(crate) selected_channels: BTreeSet<String>,
-    pub(crate) region: Option<String>,
     pub(crate) glow: bool,
     pub(crate) compact_ui: bool,
     pub(crate) starting_row_id: String,
@@ -213,7 +198,6 @@ impl OnboardingState {
             include_trending_tv: true,
             provider_groups,
             selected_channels: BTreeSet::new(),
-            region: None,
             glow: prefs.glow,
             compact_ui: prefs.compact_ui,
             starting_row_id: prefs
@@ -243,15 +227,30 @@ impl OnboardingState {
         }
     }
 
-    pub(crate) fn cycle_region(&mut self, forward: bool) {
-        let current = self.region.as_deref();
-        let idx = REGIONS.iter().position(|r| *r == current).unwrap_or(0);
-        let next = if forward {
-            (idx + 1) % REGIONS.len()
-        } else {
-            (idx + REGIONS.len() - 1) % REGIONS.len()
-        };
-        self.region = REGIONS[next].map(str::to_owned);
+    /// Replaces the discovered-channel snapshot with live state so step 2
+    /// reacts to channels that arrive after onboarding opened. Existing
+    /// selections are kept (they are keyed by canonical channel id), and focus
+    /// is re-clamped in case previously targeted channels disappeared.
+    /// Only called from Home's listings refresh, which is Android-only today.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn set_discovered_channels(&mut self, channels: &[ChannelMeta]) {
+        let groups = group_discovered_channels(channels, [], |pkg| {
+            self.apps
+                .iter()
+                .find(|app| app.id == pkg)
+                .map(|app| app.label.as_str())
+        });
+        if groups == self.provider_groups {
+            return;
+        }
+        self.provider_groups = groups;
+        let targets = self.step_targets();
+        if !targets.contains(&self.focus) {
+            self.focus = targets
+                .first()
+                .copied()
+                .unwrap_or(OnboardingTarget::ActionPrimary);
+        }
     }
 
     pub(crate) fn build_rows(&self) -> Vec<RowDefinition> {
@@ -274,23 +273,19 @@ impl OnboardingState {
             source: RowSource::System(SystemRow::Favorites),
         });
         if self.include_trending_movies {
-            let mut spec = TmdbRowSpec::trending_movies();
-            spec.region = self.region.clone();
             rows.push(RowDefinition {
                 id: "trending-movies".into(),
                 title: "Trending Movies".into(),
                 enabled: true,
-                source: RowSource::Tmdb(spec),
+                source: RowSource::Tmdb(TmdbRowSpec::trending_movies()),
             });
         }
         if self.include_trending_tv {
-            let mut spec = TmdbRowSpec::trending_tv();
-            spec.region = self.region.clone();
             rows.push(RowDefinition {
                 id: "trending-tv".into(),
                 title: "Trending TV".into(),
                 enabled: true,
-                source: RowSource::Tmdb(spec),
+                source: RowSource::Tmdb(TmdbRowSpec::trending_tv()),
             });
         }
         for group in &self.provider_groups {
@@ -360,7 +355,6 @@ impl OnboardingState {
                 list
             }
             OnboardingStep::DisplayAndStart => vec![
-                OnboardingTarget::Region,
                 OnboardingTarget::AmbientGlow,
                 OnboardingTarget::CompactUi,
                 OnboardingTarget::StartingRow,
@@ -399,10 +393,6 @@ impl OnboardingState {
             "left" | "right" => {
                 let forward = key == "right";
                 match self.focus {
-                    OnboardingTarget::Region => {
-                        self.cycle_region(forward);
-                        return true;
-                    }
                     OnboardingTarget::StartingRow => {
                         self.cycle_starting_row(forward);
                         return true;
@@ -511,6 +501,19 @@ impl OnboardingView {
         }
     }
 
+    /// Feeds late-arriving discovered channels into the wizard so step 2
+    /// reflects live listings state; called by Home when listings refresh.
+    /// Only Home's Android listings refresh calls this today.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn set_discovered_channels(
+        &mut self,
+        channels: &[ChannelMeta],
+        cx: &mut Context<Self>,
+    ) {
+        self.state.set_discovered_channels(channels);
+        cx.notify();
+    }
+
     fn sync_scroll(&self) {
         if let Some((_, idx)) = self
             .target_indices
@@ -552,7 +555,6 @@ impl OnboardingView {
                     self.state.toggle_channel(&key);
                 }
             }
-            OnboardingTarget::Region => self.state.cycle_region(true),
             OnboardingTarget::AmbientGlow => self.state.glow = !self.state.glow,
             OnboardingTarget::CompactUi => self.state.compact_ui = !self.state.compact_ui,
             OnboardingTarget::StartingRow => self.state.cycle_starting_row(true),
@@ -651,7 +653,7 @@ impl Render for OnboardingView {
         ));
         let shadow: Hsla = rgba(0x00000080).into();
 
-        let mut pane: PaneBuilder<AnyElement> = PaneBuilder::new();
+        let mut pane: PaneBuilder<AnyElement, OnboardingTarget> = PaneBuilder::new();
         pane.push(
             div()
                 .flex_none()
@@ -758,7 +760,7 @@ impl Render for OnboardingView {
                                 view.activate_target(target, cx);
                             }))
                             .into_any_element();
-                        pane.push_target(SettingsTarget::InstalledApp(app.id.clone()), el);
+                        pane.push_target(target, el);
                     }
                 }
             }
@@ -843,7 +845,7 @@ impl Render for OnboardingView {
                             view.activate_target(target, cx);
                         }))
                         .into_any_element();
-                    pane.push_target(SettingsTarget::AddTmdb, el);
+                    pane.push_target(target, el);
                 }
 
                 if !self.state.provider_groups.is_empty() {
@@ -897,7 +899,7 @@ impl Render for OnboardingView {
                                     view.activate_target(target, cx);
                                 }))
                                 .into_any_element();
-                            pane.push_target(SettingsTarget::ProviderChannel(c_idx), el);
+                            pane.push_target(target, el);
                         }
                     }
                 }
@@ -909,16 +911,8 @@ impl Render for OnboardingView {
                     .find(|r| r.id == self.state.resolved_starting_row(&rows))
                     .map(|r| r.title.clone())
                     .unwrap_or_else(|| "Favorites".into());
-                let region_label = self.state.region.as_deref().unwrap_or("Auto").to_string();
 
                 let items: Vec<(OnboardingTarget, String, &str, AnyElement)> = vec![
-                    (
-                        OnboardingTarget::Region,
-                        "TMDB Region".into(),
-                        "← / → Cycle region for discovery availability",
-                        cycler_pill(&region_label, self.state.focus == OnboardingTarget::Region)
-                            .into_any_element(),
-                    ),
                     (
                         OnboardingTarget::AmbientGlow,
                         "Ambient Glow".into(),
@@ -976,7 +970,7 @@ impl Render for OnboardingView {
                             view.activate_target(target, cx);
                         }))
                         .into_any_element();
-                    pane.push_target(SettingsTarget::AmbientGlow, el);
+                    pane.push_target(target, el);
                 }
             }
             OnboardingStep::Permissions => {
@@ -1039,7 +1033,7 @@ impl Render for OnboardingView {
                             view.activate_target(target, cx);
                         }))
                         .into_any_element();
-                    pane.push_target(SettingsTarget::DefaultHome, el);
+                    pane.push_target(target, el);
                 }
             }
         }
@@ -1120,38 +1114,25 @@ impl Render for OnboardingView {
             }));
 
         action_bar = action_bar.child(left_actions).child(primary_btn);
-        pane.push(action_bar.into_any_element());
-
-        let (children, _) = pane.finish();
-        // Record exact child indices for all targets so sync_scroll matches 1:1.
-        let targets = self.state.step_targets();
-        self.target_indices = targets
+        let action_targets = self
+            .state
+            .step_targets()
             .into_iter()
-            .map(|target| {
-                let idx = match target {
-                    OnboardingTarget::App(i) => i + 1,
-                    OnboardingTarget::BuiltinWatchlist => 2,
-                    OnboardingTarget::BuiltinWatchNext => 3,
-                    OnboardingTarget::BuiltinTrendingMovies => 4,
-                    OnboardingTarget::BuiltinTrendingTv => 5,
-                    OnboardingTarget::Channel { group, channel } => {
-                        let prior: usize = self.state.provider_groups[..group]
-                            .iter()
-                            .map(|g| g.channels.len())
-                            .sum();
-                        7 + prior + channel
-                    }
-                    OnboardingTarget::Region | OnboardingTarget::ListingsPermission => 1,
-                    OnboardingTarget::AmbientGlow | OnboardingTarget::DefaultHome => 2,
-                    OnboardingTarget::CompactUi | OnboardingTarget::OverlayPermission => 3,
-                    OnboardingTarget::StartingRow | OnboardingTarget::AccessibilityOverride => 4,
+            .filter(|t| {
+                matches!(
+                    t,
                     OnboardingTarget::ActionBack
-                    | OnboardingTarget::ActionSkip
-                    | OnboardingTarget::ActionPrimary => children.len().saturating_sub(1),
-                };
-                (target, idx)
+                        | OnboardingTarget::ActionSkip
+                        | OnboardingTarget::ActionPrimary
+                )
             })
-            .collect();
+            .collect::<Vec<_>>();
+        pane.push_targets(action_targets, action_bar.into_any_element());
+
+        let (children, targets) = pane.finish();
+        // The pane recorded the exact child index for every rendered target, so
+        // sync_scroll matches 1:1 without any manual index arithmetic.
+        self.target_indices = targets;
 
         div()
             .id("screenroom-onboarding")
@@ -1313,7 +1294,7 @@ mod tests {
     use crate::preferences::Preferences;
 
     #[test]
-    fn onboarding_state_builds_clean_rows_and_propagates_region_and_starting_row() {
+    fn onboarding_state_builds_clean_rows_and_starting_row() {
         let apps = vec![
             TvApp {
                 id: "com.example.one".into(),
@@ -1351,7 +1332,6 @@ mod tests {
         state.toggle_channel(&channels[0].key);
 
         state.enter_step(OnboardingStep::DisplayAndStart);
-        state.cycle_region(true); // Some("US")
         state.starting_row_id = "trending-movies".into();
 
         let result = state.into_result();
@@ -1374,6 +1354,74 @@ mod tests {
             RowSource::Tmdb(spec) => spec,
             other => panic!("expected Tmdb row, got {other:?}"),
         };
-        assert_eq!(movies_spec.region.as_deref(), Some("US"));
+        // Onboarding no longer sets a region: the old Region control was a
+        // no-op because Trending presets strip it during sanitization.
+        assert_eq!(movies_spec.region, None);
+    }
+
+    #[test]
+    fn onboarding_step_two_reacts_to_late_arriving_channels() {
+        let apps = vec![TvApp {
+            id: "com.example.one".into(),
+            label: "App One".into(),
+        }];
+        let mut state = OnboardingState::new(apps, vec![], &[], &Preferences::default());
+        assert!(state.provider_groups.is_empty());
+
+        state.enter_step(OnboardingStep::StarterRows);
+        assert_eq!(
+            state.step_targets(),
+            vec![
+                OnboardingTarget::BuiltinWatchlist,
+                OnboardingTarget::BuiltinWatchNext,
+                OnboardingTarget::BuiltinTrendingMovies,
+                OnboardingTarget::BuiltinTrendingTv,
+                OnboardingTarget::ActionBack,
+                OnboardingTarget::ActionSkip,
+                OnboardingTarget::ActionPrimary,
+            ]
+        );
+
+        // Listings arrive after onboarding opened: the channels show up and
+        // stay targetable without restarting the step.
+        let late = ChannelMeta {
+            key: ChannelKey::by_display_name("com.example.one", "Featured"),
+            channel_id: "1".into(),
+            package_name: "com.example.one".into(),
+            publisher: "App One".into(),
+            display_name: "Featured".into(),
+            internal_provider_id: None,
+            browsable: true,
+        };
+        state.set_discovered_channels(&[late.clone()]);
+        assert_eq!(state.provider_groups.len(), 1);
+        assert!(state.step_targets().contains(&OnboardingTarget::Channel {
+            group: 0,
+            channel: 0
+        }));
+
+        // Selecting a channel survives a refresh that re-reports the listing.
+        state.toggle_channel(&late.key);
+        state.set_discovered_channels(&[late]);
+        assert!(
+            state.selected_channels.contains(
+                &ChannelKey::by_display_name("com.example.one", "Featured").canonical_id()
+            )
+        );
+
+        // Focus is re-clamped if the targeted channel disappears.
+        state.focus = OnboardingTarget::Channel {
+            group: 0,
+            channel: 0,
+        };
+        state.set_discovered_channels(&[]);
+        assert_eq!(state.provider_groups.len(), 0);
+        assert_ne!(
+            state.focus,
+            OnboardingTarget::Channel {
+                group: 0,
+                channel: 0
+            }
+        );
     }
 }
