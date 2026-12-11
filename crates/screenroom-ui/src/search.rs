@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use gpui::{
-    Context, Focusable, FontWeight, KeyDownEvent, ScrollHandle, Window, div, img, prelude::*, rems,
-    rgb, rgba,
-};
 #[cfg(target_os = "android")]
-use gpui::{ObjectFit, linear_color_stop, linear_gradient};
+use gpui::ObjectFit;
+use gpui::{
+    Context, Focusable, FontWeight, KeyDownEvent, ScrollHandle, Window, div, img, point,
+    prelude::*, px, rems, rgb, rgba,
+};
 use gpui_kit::component::input::Input;
 use screenroom_core::{
     color::AmbientPalette,
@@ -346,6 +346,25 @@ pub(crate) fn move_search_selection(
         }
         (Some(sel), _) => Some(sel),
     }
+}
+
+/// Index of the visual row holding `selected` among the direct children of
+/// the flattened `#global-search-results` list: `leading` status/error rows
+/// followed, per group, by one header and one row per `columns`-sized chunk
+/// of items — see the render in `render_search`.
+pub(crate) fn search_scroll_child_index(
+    selected: SearchSelection,
+    group_lengths: &[usize],
+    columns: usize,
+    leading: usize,
+) -> usize {
+    let columns = columns.max(1);
+    let rows_before: usize = group_lengths
+        .iter()
+        .take(selected.group)
+        .map(|len| 1 + len.div_ceil(columns))
+        .sum();
+    leading + rows_before + 1 + selected.item / columns
 }
 
 /// Tile-artwork candidates for a search result, following the same
@@ -755,6 +774,48 @@ impl Home {
         )
     }
 
+    /// Keep the selected card's row fully visible in the results list after
+    /// D-pad movement, scrolling `#global-search-results` by the least amount
+    /// that shows the row. Follows the animated scroll spring the rest of the
+    /// shell uses; `search_scroll_child_index` maps the selection to the row.
+    fn scroll_search_selection_into_view(&mut self, columns: usize) {
+        let Some(selected) = self.global_search.selected else {
+            return;
+        };
+        let lengths: Vec<usize> = self
+            .global_search
+            .cached_groups
+            .iter()
+            .map(|group| group.items.len())
+            .collect();
+        let leading = self.global_search.tmdb_loading as usize
+            + self.global_search.tmdb_error.is_some() as usize;
+        let index = search_scroll_child_index(selected, &lengths, columns, leading);
+        let handle = self.global_search.scroll.clone();
+        let bounds = handle.bounds();
+        let offset = handle.offset();
+        let to = handle.bounds_for_item(index).map(|child| {
+            // gpui scroll offset: content shifts by +offset, so scrolling
+            // down decreases y. Clamp so the row stays fully in view.
+            let top = bounds.top() - child.top();
+            let bottom = bounds.bottom() - child.bottom();
+            let y = if top > offset.y {
+                top
+            } else if bottom < offset.y {
+                bottom
+            } else {
+                offset.y
+            };
+            point(px(0.0), y)
+        });
+        match to {
+            Some(to) => self.retarget_scroll("search-results", handle, to),
+            // The row has not been laid out yet; fall back to the handle's
+            // immediate prepaint scroll.
+            None => handle.scroll_to_item(index),
+        }
+    }
+
     /// Queue tile-artwork requests for every search result so the cards can
     /// pick up posters/backdrops as they finish loading. Idempotent: cached
     /// requests (including failed ones) are not re-queued.
@@ -830,6 +891,7 @@ impl Home {
                     self.ensure_search_groups(cx);
                     let columns = self.search_columns(window);
                     self.global_search.enter_grid_from_input(columns);
+                    self.scroll_search_selection_into_view(columns);
                     self.keyboard_focus.focus(window, cx);
                 } else {
                     self.global_search.tmdb_task = None;
@@ -856,6 +918,7 @@ impl Home {
                         .focus_handle(cx)
                         .focus(window, cx),
                 }
+                self.scroll_search_selection_into_view(columns);
                 cx.notify();
                 true
             }
@@ -959,7 +1022,15 @@ impl Home {
                 .track_scroll(&self.global_search.scroll)
                 .flex()
                 .flex_col()
-                .gap(rems(1.1))
+                // The direct children are flattened into one list — status
+                // rows, then per group a header and one row per chunk — so
+                // the scroll handle can target the selected card's row (see
+                // `search_scroll_child_index`). Spacing matches the previous
+                // nested layout: the container gap is the header-to-row
+                // 0.55rem, rows add 0.2rem above (0.75rem between rows) and
+                // headers add 0.55rem above unless first (1.1rem between
+                // groups).
+                .gap(rems(0.55))
                 .when(self.global_search.tmdb_loading, |col| {
                     col.child(
                         div()
@@ -969,84 +1040,80 @@ impl Home {
                     )
                 })
                 .when_some(self.global_search.tmdb_error.as_ref(), |col, err| {
+                    // An error row below the status row shares the group
+                    // boundary spacing.
                     col.child(
                         div()
+                            .when(self.global_search.tmdb_loading, |err| err.mt(rems(0.55)))
                             .text_size(rems(0.8125))
                             .text_color(rgb(0xe8a898))
                             .child(err.clone()),
                     )
                 })
-                .children(groups.iter().enumerate().map(|(g_idx, group)| {
-                    // Wrap into explicit rows of `columns` cards so the
-                    // visual grid matches the 2D navigation model.
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(rems(0.55))
-                        .child(
-                            div()
-                                .text_size(rems(0.75))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(accent))
-                                .child(group.title),
-                        )
-                        .child(
-                            div().flex().flex_col().gap(rems(0.75)).children(
-                                group
-                                    .items
-                                    .chunks(columns)
-                                    .enumerate()
-                                    .map(|(row, row_items)| {
-                                        let row_start = row * columns;
-                                        div().flex().gap(rems(0.75)).children(
-                                            row_items.iter().enumerate().map(|(i_in_row, item)| {
-                                                let i_idx = row_start + i_in_row;
-                                                let focused = self.global_search.selected
-                                                    == Some(SearchSelection {
-                                                        group: g_idx,
-                                                        item: i_idx,
-                                                    });
-                                                let card_el =
-                                                    self.render_search_card(item, focused, accent);
-                                                let label = match item {
-                                                    SearchResultItem::Tmdb { entry, .. } => {
-                                                        entry.title.clone()
-                                                    }
-                                                    SearchResultItem::Channel { title, .. } => {
-                                                        title.clone()
-                                                    }
-                                                    SearchResultItem::App { app } => {
-                                                        app.label.clone()
-                                                    }
-                                                };
-                                                let item_for_click = item.clone();
-                                                div()
-                                                    .id(format!("search:{g_idx}:{i_idx}:{label}"))
-                                                    .role(gpui::Role::Button)
-                                                    .aria_label(label)
-                                                    .when(focused, |b| b.aria_active_descendant())
-                                                    .child(card_el)
-                                                    .on_click(cx.listener(
-                                                        move |home, _, window, cx| {
-                                                            home.global_search.selected =
-                                                                Some(SearchSelection {
-                                                                    group: g_idx,
-                                                                    item: i_idx,
-                                                                });
-                                                            home.activate_search_item(
-                                                                item_for_click.clone(),
-                                                                false,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ))
-                                            }),
-                                        )
-                                    }),
-                            ),
-                        )
-                }))
+                .children({
+                    // Build the flattened children eagerly: one header per
+                    // group, then one row per chunk of `columns` cards, so
+                    // the visual grid matches the 2D navigation model and
+                    // the scroll handle can target the selected row.
+                    let first_header =
+                        !self.global_search.tmdb_loading && self.global_search.tmdb_error.is_none();
+                    let mut children = Vec::new();
+                    for (g_idx, group) in groups.iter().enumerate() {
+                        let mut header = div()
+                            .text_size(rems(0.75))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(accent))
+                            .child(group.title);
+                        if !(first_header && g_idx == 0) {
+                            header = header.mt(rems(0.55));
+                        }
+                        children.push(header.into_any_element());
+                        for (row, row_items) in group.items.chunks(columns).enumerate() {
+                            let row_start = row * columns;
+                            let mut row_div = div().flex().gap(rems(0.75));
+                            for (i_in_row, item) in row_items.iter().enumerate() {
+                                let i_idx = row_start + i_in_row;
+                                let focused = self.global_search.selected
+                                    == Some(SearchSelection {
+                                        group: g_idx,
+                                        item: i_idx,
+                                    });
+                                let card_el = self.render_search_card(item, focused, accent);
+                                let label = match item {
+                                    SearchResultItem::Tmdb { entry, .. } => entry.title.clone(),
+                                    SearchResultItem::Channel { title, .. } => title.clone(),
+                                    SearchResultItem::App { app } => app.label.clone(),
+                                };
+                                let item_for_click = item.clone();
+                                row_div = row_div.child(
+                                    div()
+                                        .id(format!("search:{g_idx}:{i_idx}:{label}"))
+                                        .role(gpui::Role::Button)
+                                        .aria_label(label)
+                                        .when(focused, |b| b.aria_active_descendant())
+                                        .child(card_el)
+                                        .on_click(cx.listener(move |home, _, window, cx| {
+                                            home.global_search.selected = Some(SearchSelection {
+                                                group: g_idx,
+                                                item: i_idx,
+                                            });
+                                            home.activate_search_item(
+                                                item_for_click.clone(),
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                );
+                            }
+                            if row > 0 {
+                                row_div = row_div.mt(rems(0.2));
+                            }
+                            children.push(row_div.into_any_element());
+                        }
+                    }
+                    children
+                })
                 .into_any_element()
         };
 
@@ -1188,23 +1255,9 @@ impl Home {
                         .size_full()
                         .object_fit(ObjectFit::Cover),
                 )
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded(rems(crate::layout::CARD_CORNER_RADIUS_REM))
-                        .bg(linear_gradient(
-                            180.0,
-                            linear_color_stop(
-                                rgba(0x090c1200),
-                                crate::layout::MEDIA_SCRIM_START_FRACTION,
-                            ),
-                            linear_color_stop(
-                                rgba(u32::from(crate::layout::MEDIA_SCRIM_MAX_ALPHA) | 0x090c1200),
-                                1.0,
-                            ),
-                        )),
-                )
+                // The RenderImage already carries the bottom gradient
+                // scrim baked in by `tile_bake::bake_media_tile_bgra`;
+                // painting another one here double-darkens the card.
                 .when(in_watchlist || hidden, |card| {
                     card.child(
                         div()
@@ -1472,6 +1525,47 @@ mod tests {
         let up = move_search_selection(up, &lengths, "up", 1);
         assert_eq!(up, Some(SearchSelection { group: 0, item: 0 }));
         assert_eq!(move_search_selection(up, &lengths, "up", 1), None);
+    }
+
+    #[test]
+    fn search_scroll_child_index_maps_selection_to_flattened_row() {
+        // Groups of 7 and 4 items at 3 columns: 3 visual rows, then 2. The
+        // flattened child list is [header0, row0, row1, row2, header1,
+        // row0, row1].
+        let lengths = [7, 4];
+        let columns = 3;
+        assert_eq!(
+            search_scroll_child_index(SearchSelection { group: 0, item: 0 }, &lengths, columns, 0),
+            1
+        );
+        assert_eq!(
+            search_scroll_child_index(SearchSelection { group: 0, item: 4 }, &lengths, columns, 0),
+            2
+        );
+        assert_eq!(
+            search_scroll_child_index(SearchSelection { group: 0, item: 6 }, &lengths, columns, 0),
+            3
+        );
+        assert_eq!(
+            search_scroll_child_index(SearchSelection { group: 1, item: 0 }, &lengths, columns, 0),
+            5
+        );
+        assert_eq!(
+            search_scroll_child_index(SearchSelection { group: 1, item: 3 }, &lengths, columns, 0),
+            6
+        );
+
+        // A "Searching TMDB…" status row shifts every row down by one.
+        assert_eq!(
+            search_scroll_child_index(SearchSelection { group: 1, item: 3 }, &lengths, columns, 1),
+            7
+        );
+
+        // One-column groups give every item its own row after the header.
+        assert_eq!(
+            search_scroll_child_index(SearchSelection { group: 1, item: 2 }, &[2, 3], 1, 0),
+            6
+        );
     }
 
     #[gpui::test]
