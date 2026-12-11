@@ -189,6 +189,7 @@ pub enum SettingsTarget {
     BackupExport,
     BackupImport,
     GraphicsBackend,
+    MediaCacheLimit,
     ClearCache,
     // Credits
     CreditsTop,

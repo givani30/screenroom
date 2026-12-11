@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use screenroom_core::{
+    cache_policy::{DEFAULT_MEDIA_CACHE_MAX_BYTES, clamp_media_cache_limit},
     library::{LibraryState, MediaKey, WatchlistItem},
     rows::{
         DEFAULT_INITIAL_ROW, ROWS_SCHEMA_VERSION, RowDefinition, default_rows,
@@ -33,6 +34,9 @@ pub struct Preferences {
     pub reduce_motion: bool,
     pub graphics_backend: GraphicsBackend,
     pub media_cache_bytes: u64,
+    /// User-selected bound for the artwork disk cache (Settings > Home &
+    /// System). Always kept clamped to the supported range.
+    pub media_cache_max_bytes: u64,
     pub wallpaper: String,
     pub rows: Vec<RowDefinition>,
     pub preferred_initial_row: Option<String>,
@@ -50,6 +54,7 @@ impl Default for Preferences {
             reduce_motion: false,
             graphics_backend: GraphicsBackend::Auto,
             media_cache_bytes: 0,
+            media_cache_max_bytes: DEFAULT_MEDIA_CACHE_MAX_BYTES,
             wallpaper: crate::wallpapers::DEFAULT_WALLPAPER_ID.to_owned(),
             rows: default_rows(),
             preferred_initial_row: Some(DEFAULT_INITIAL_ROW.to_owned()),
@@ -69,6 +74,11 @@ fn default_true() -> bool {
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn default_media_cache_max_bytes() -> u64 {
+    DEFAULT_MEDIA_CACHE_MAX_BYTES
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct StoredPreferences {
@@ -80,6 +90,8 @@ pub(crate) struct StoredPreferences {
     pub(crate) reduce_motion: bool,
     pub(crate) graphics_backend: String,
     pub(crate) media_cache_bytes: u64,
+    #[serde(default = "default_media_cache_max_bytes")]
+    pub(crate) media_cache_max_bytes: u64,
     pub(crate) wallpaper: String,
     #[serde(default)]
     pub(crate) rows: Vec<RowDefinition>,
@@ -103,6 +115,7 @@ impl Default for StoredPreferences {
             reduce_motion: false,
             graphics_backend: "auto".to_owned(),
             media_cache_bytes: 0,
+            media_cache_max_bytes: DEFAULT_MEDIA_CACHE_MAX_BYTES,
             wallpaper: crate::wallpapers::DEFAULT_WALLPAPER_ID.to_owned(),
             rows: Vec::new(),
             preferred_initial_row: Some(DEFAULT_INITIAL_ROW.to_owned()),
@@ -143,6 +156,7 @@ impl StoredPreferences {
             reduce_motion: self.reduce_motion,
             graphics_backend: GraphicsBackend::from_stored(&self.graphics_backend),
             media_cache_bytes: self.media_cache_bytes,
+            media_cache_max_bytes: clamp_media_cache_limit(self.media_cache_max_bytes),
             wallpaper: self.wallpaper,
             rows,
             preferred_initial_row,
@@ -160,6 +174,7 @@ impl StoredPreferences {
             reduce_motion: prefs.reduce_motion,
             graphics_backend: prefs.graphics_backend.as_stored().to_owned(),
             media_cache_bytes: prefs.media_cache_bytes,
+            media_cache_max_bytes: prefs.media_cache_max_bytes,
             wallpaper: prefs.wallpaper.clone(),
             rows: prefs.rows.clone(),
             preferred_initial_row: prefs.preferred_initial_row.clone(),
@@ -290,6 +305,7 @@ impl From<&StoredPreferences> for screenroom_core::backup::StoredPreferencesSnap
             reduce_motion: stored.reduce_motion,
             graphics_backend: stored.graphics_backend.clone(),
             media_cache_bytes: stored.media_cache_bytes,
+            media_cache_max_bytes: stored.media_cache_max_bytes,
             wallpaper: stored.wallpaper.clone(),
             rows: stored.rows.clone(),
             preferred_initial_row: stored.preferred_initial_row.clone(),
@@ -311,6 +327,7 @@ impl From<screenroom_core::backup::StoredPreferencesSnapshot> for StoredPreferen
             reduce_motion: snapshot.reduce_motion,
             graphics_backend: snapshot.graphics_backend,
             media_cache_bytes: snapshot.media_cache_bytes,
+            media_cache_max_bytes: snapshot.media_cache_max_bytes,
             wallpaper: snapshot.wallpaper,
             rows: snapshot.rows,
             preferred_initial_row: snapshot.preferred_initial_row,
@@ -529,6 +546,12 @@ mod tests {
         let prefs = stored.into_preferences();
         assert!(!prefs.reduce_motion);
         assert_eq!(prefs.graphics_backend, GraphicsBackend::Auto);
+        // The cache-limit field postdates this snapshot shape and must fall
+        // back to the documented default instead of to 0.
+        assert_eq!(
+            prefs.media_cache_max_bytes,
+            screenroom_core::cache_policy::DEFAULT_MEDIA_CACHE_MAX_BYTES
+        );
         assert_eq!(prefs.rows.len(), default_rows().len());
     }
 
