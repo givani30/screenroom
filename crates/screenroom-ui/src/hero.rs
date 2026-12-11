@@ -84,16 +84,19 @@ impl HeroBackdrop {
         }
     }
 
+    /// Replaces the fallback image and returns the replaced one so the caller
+    /// can release its GPU texture (`window.drop_image`); `None` when the new
+    /// fallback equals the current one and nothing changed.
     pub fn set_fallback(
         &mut self,
         fallback: ImageSource,
         palette: AmbientPalette,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<ImageSource> {
         if same_image(&Some(self.fallback.clone()), &Some(fallback.clone())) {
-            return;
+            return None;
         }
-        self.fallback = fallback;
+        let replaced = std::mem::replace(&mut self.fallback, fallback);
         if self.target.is_none() {
             let now = Instant::now();
             let reduce_motion = self.reduce_motion || cx.reduce_motion();
@@ -106,6 +109,7 @@ impl HeroBackdrop {
                 .retarget(glow_target, now, FIRST_FRAME_LEAD, reduce_motion);
         }
         cx.notify();
+        Some(replaced)
     }
 
     #[allow(clippy::too_many_arguments)]

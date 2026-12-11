@@ -196,6 +196,10 @@ pub(crate) struct HomeBackdrop {
     /// In-flight wallpaper load+decode; the decoded preset is applied on the
     /// UI thread when it completes.
     pub(crate) wallpaper_load_task: Option<gpui::Task<()>>,
+    /// Preset whose load+decode is currently in flight. Kept separate from
+    /// `active_wallpaper` so a failed load leaves the previous (working)
+    /// wallpaper committed and the preset retryable.
+    pub(crate) wallpaper_pending: Option<String>,
     pub(crate) _wallpaper_timer: gpui::Task<()>,
     pub(crate) hero_backdrop: Entity<hero::HeroBackdrop>,
     pub(crate) hero_stage: Entity<hero_stage::HeroStage>,
@@ -482,8 +486,17 @@ impl Home {
             }
         });
         let default_wallpaper = wallpapers::default_preset();
-        let (fallback_artwork, earth_palette) =
-            Self::wallpaper_source(Self::load_wallpaper(default_wallpaper));
+        // Startup has no previous wallpaper to preserve, so a failed initial
+        // load falls back to blank payload rather than aborting construction.
+        let initial_payload =
+            Self::load_wallpaper(default_wallpaper).unwrap_or_else(|| WallpaperPayload {
+                #[cfg(target_os = "android")]
+                render: None,
+                format: default_wallpaper.format,
+                bytes: Vec::new(),
+                palette: default_wallpaper.palette,
+            });
+        let (fallback_artwork, earth_palette) = Self::wallpaper_source(initial_payload);
         let hero_backdrop =
             cx.new(|_| hero::HeroBackdrop::new(fallback_artwork.clone(), earth_palette));
         let hero_stage = cx.new(|_| hero_stage::HeroStage::new());
@@ -544,6 +557,7 @@ impl Home {
                 wallpaper_previews: BTreeMap::new(),
                 wallpaper_previews_task: None,
                 wallpaper_load_task: None,
+                wallpaper_pending: None,
                 _wallpaper_timer: wallpaper_timer,
                 hero_backdrop,
                 hero_stage,
@@ -769,6 +783,7 @@ impl Home {
                                     view.update(cx, |view, cx| {
                                         view.set_discovered_channels(
                                             &home.listings.discovered_channels,
+                                            home.listings.entries.values(),
                                             cx,
                                         );
                                     });
@@ -1052,18 +1067,23 @@ impl Home {
     }
 
     /// Loads the asset bytes (JNI round-trip on Android) and decodes them.
-    /// Runs on a background thread only.
-    fn load_wallpaper(preset: &wallpapers::WallpaperPreset) -> WallpaperPayload {
-        let bytes = wallpapers::load_bytes(preset).unwrap_or_default();
+    /// Runs on a background thread only. Returns `None` when the asset cannot
+    /// be read or the decoded artwork is invalid so the caller keeps the
+    /// current wallpaper instead of committing a blank image.
+    fn load_wallpaper(preset: &wallpapers::WallpaperPreset) -> Option<WallpaperPayload> {
+        let bytes = wallpapers::load_bytes(preset)?;
+        if bytes.is_empty() {
+            return None;
+        }
         #[cfg(target_os = "android")]
-        let render = artwork::decode_earth(&bytes);
-        WallpaperPayload {
+        let render = Some(artwork::decode_earth(&bytes)?);
+        Some(WallpaperPayload {
             #[cfg(target_os = "android")]
             render,
             format: preset.format,
             bytes,
             palette: preset.palette,
-        }
+        })
     }
 
     fn wallpaper_source(payload: WallpaperPayload) -> (ImageSource, AmbientPalette) {
@@ -1077,6 +1097,14 @@ impl Home {
         )
     }
 
+    /// Releases the sprite-atlas texture of a replaced `ImageSource::Render`
+    /// image. Sources that decode lazily from bytes carry no pre-rendered GPU
+    /// texture of their own.
+    fn drop_render_image(cx: &mut App, source: ImageSource) {
+        if let ImageSource::Render(image) = source {
+            cx.drop_image(image, None);
+        }
+    }
     /// Syncs the active wallpaper with the current rotation. Returns whether
     /// the preset actually changed, so periodic callers can skip notifying
     /// (and waking render) when nothing rotated.
@@ -1084,73 +1112,92 @@ impl Home {
     /// Loading the asset bytes (a JNI round-trip on Android) and decoding is
     /// done on a background thread; the decoded result is applied back on the
     /// UI thread so scrubbing the Wallpaper Set strip and 5-minute rotations
-    /// never block render.
+    /// never block render. `active_wallpaper` is only committed once valid
+    /// artwork has decoded, so a failed load leaves the previous wallpaper on
+    /// screen and the preset retryable instead of wedged.
     pub(crate) fn sync_wallpaper(&mut self, cx: &mut Context<Self>) -> bool {
         let preset =
             wallpapers::image_for_set(&self.preferences.wallpaper, wallpapers::current_rotation());
-        if self.backdrop.active_wallpaper == preset.id {
+        if self.backdrop.active_wallpaper == preset.id
+            || self.backdrop.wallpaper_pending.as_deref() == Some(preset.id)
+        {
             return false;
         }
-        // Record the target preset up front so repeat calls while a decode is
-        // in flight do not spawn duplicate work; a stale result is discarded
-        // at apply time if the user has already moved to another preset.
-        self.backdrop.active_wallpaper = preset.id.to_owned();
+        // Track the in-flight target separately from `active_wallpaper` so
+        // repeat calls while a decode is running do not spawn duplicate work;
+        // a stale result is discarded at apply time if the user has already
+        // moved to another preset.
+        self.backdrop.wallpaper_pending = Some(preset.id.to_owned());
         let preset = *preset;
         #[cfg(target_os = "android")]
-        let work = {
+        let work: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<WallpaperPayload>> + Send>,
+        > = {
             // Same pattern as artwork/catalog loading: MEDIA_RUNTIME workers
-            // may attach to the JVM for the JNI asset read. AbortOnDropHandle
-            // cancels the tokio task if the outer task is dropped. A join
-            // error (cancelled or panicked decode) maps to None and keeps the
-            // current wallpaper on screen.
+            // may attach to the JVM for the JNI asset read. The JNI asset
+            // read and the WebP/JPEG decode block their thread, so run them
+            // via spawn_blocking instead of stalling one of the runtime's two
+            // async workers. AbortOnDropHandle cancels the tokio task if the
+            // outer task is dropped. A join error (cancelled or panicked
+            // decode) maps to None and keeps the current wallpaper on screen.
             match &*MEDIA_RUNTIME {
                 Ok(runtime) => {
-                    let task = AbortOnDropHandle::new(
-                        runtime.spawn(async move { Self::load_wallpaper(&preset) }),
-                    );
-                    let work: std::pin::Pin<
-                        Box<dyn std::future::Future<Output = Option<WallpaperPayload>> + Send>,
-                    > = Box::pin(async move { task.await.ok() });
-                    work
+                    let task = AbortOnDropHandle::new(runtime.spawn(async move {
+                        tokio::task::spawn_blocking(move || Self::load_wallpaper(&preset))
+                            .await
+                            .ok()
+                            .flatten()
+                    }));
+                    Box::pin(async move { task.await.ok().flatten() })
                 }
                 Err(_) => {
                     let task = cx
                         .background_executor()
                         .spawn(async move { Self::load_wallpaper(&preset) });
-                    let work: std::pin::Pin<
-                        Box<dyn std::future::Future<Output = Option<WallpaperPayload>> + Send>,
-                    > = Box::pin(async move { Some(task.await) });
-                    work
+                    Box::pin(async move { task.await })
                 }
             }
         };
         #[cfg(not(target_os = "android"))]
-        let work = {
+        let work: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<WallpaperPayload>> + Send>,
+        > = {
             let task = cx
                 .background_executor()
                 .spawn(async move { Self::load_wallpaper(&preset) });
-            let work: std::pin::Pin<
-                Box<dyn std::future::Future<Output = Option<WallpaperPayload>> + Send>,
-            > = Box::pin(async move { Some(task.await) });
-            work
+            Box::pin(async move { task.await })
         };
         self.backdrop.wallpaper_load_task = Some(cx.spawn(async move |home, cx| {
-            let Some(payload) = work.await else {
-                return;
-            };
+            let payload = work.await;
             let _ = home.update(cx, |home, cx| {
-                home.backdrop.wallpaper_load_task = None;
-                // Skip stale results: only apply if this preset is still the
-                // active one.
-                if home.backdrop.active_wallpaper != preset.id {
+                // Skip stale results: only apply (or revert) if this preset is
+                // still the in-flight target; a newer load owns the slot.
+                if home.backdrop.wallpaper_pending.as_deref() != Some(preset.id) {
                     return;
                 }
+                home.backdrop.wallpaper_pending = None;
+                home.backdrop.wallpaper_load_task = None;
+                // The load already validated the bytes (and the decode on
+                // Android), so committing here cannot overwrite a working
+                // wallpaper with a blank image; failures return None above and
+                // leave `active_wallpaper` untouched so the preset retries.
+                let Some(payload) = payload else {
+                    return;
+                };
                 let (artwork, palette) = Self::wallpaper_source(payload);
-                home.backdrop.artwork = artwork.clone();
+                let replaced_artwork =
+                    std::mem::replace(&mut home.backdrop.artwork, artwork.clone());
                 home.backdrop.earth_palette = palette;
-                home.backdrop.hero_backdrop.update(cx, |backdrop, cx| {
-                    backdrop.set_fallback(artwork, palette, cx);
+                let replaced_fallback = home.backdrop.hero_backdrop.update(cx, |backdrop, cx| {
+                    backdrop.set_fallback(artwork, palette, cx)
                 });
+                // Release the GPU textures of the replaced wallpaper images;
+                // otherwise every rotation or Wallpaper Set scrub leaks a
+                // 960x640 texture until shutdown.
+                Self::drop_render_image(cx, replaced_artwork);
+                if let Some(replaced_fallback) = replaced_fallback {
+                    Self::drop_render_image(cx, replaced_fallback);
+                }
                 cx.notify();
             });
         }));
@@ -1180,6 +1227,7 @@ impl Home {
                 initial_favs,
                 &self.app_artwork,
                 &self.listings.discovered_channels,
+                self.listings.entries.values(),
                 &self.preferences,
                 self.backdrop.screenroom_logo.clone(),
                 self.backdrop.earth_palette,
@@ -2739,6 +2787,43 @@ mod host_guard_tests {
             assert!(host_navigation_allowed(&route), "route: {route:?}");
         }
         assert!(host_navigation_allowed(&Route::Details("id".into())));
+    }
+}
+
+#[cfg(test)]
+mod wallpaper_lifecycle_tests {
+    use super::*;
+    use crate::wallpapers::{PRESETS, WallpaperPreset};
+
+    #[test]
+    fn load_wallpaper_decodes_shipped_preset() {
+        let payload = Home::load_wallpaper(wallpapers::default_preset())
+            .expect("default wallpaper asset should load and decode");
+        assert!(!payload.bytes.is_empty());
+        assert_eq!(payload.format, wallpapers::default_preset().format);
+        for preset in PRESETS {
+            assert!(
+                Home::load_wallpaper(preset).is_some(),
+                "preset {} should load and decode",
+                preset.id
+            );
+        }
+    }
+
+    #[test]
+    fn load_wallpaper_returns_none_for_missing_asset() {
+        // A failed load must not yield empty bytes: the caller keeps the
+        // current wallpaper instead of committing a blank image.
+        let missing = WallpaperPreset {
+            id: "missing",
+            set: "Earth",
+            name: "Missing",
+            format: gpui::ImageFormat::Webp,
+            asset_path: "wallpapers/does-not-exist.webp",
+            palette: screenroom_core::color::AmbientPalette::neutral(),
+            credit: "",
+        };
+        assert!(Home::load_wallpaper(&missing).is_none());
     }
 }
 

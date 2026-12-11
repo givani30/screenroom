@@ -72,14 +72,16 @@ pub struct ProviderChannelGroup {
 }
 
 /// Groups discovered Android TV preview channels by publisher package, attaching
-/// live item counts and up to 3 preview titles per channel.
-pub fn group_discovered_channels<'a, F>(
+/// live item counts and up to 3 preview titles per channel. The listing
+/// references and the labels returned by `app_label` may have independent
+/// lifetimes.
+pub fn group_discovered_channels<'a, 'b, F>(
     channels: &[ChannelMeta],
     listings: impl IntoIterator<Item = &'a Listing>,
     app_label: F,
 ) -> Vec<ProviderChannelGroup>
 where
-    F: Fn(&str) -> Option<&'a str>,
+    F: Fn(&str) -> Option<&'b str>,
 {
     let channel_listings: Vec<&Listing> = listings
         .into_iter()
