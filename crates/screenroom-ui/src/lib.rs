@@ -402,6 +402,16 @@ impl Home {
                             android::HostEvent::ListingsChanged => {
                                 home.refresh_listings(window, cx)
                             }
+                            android::HostEvent::BackupExported(success) => {
+                                if success {
+                                    home.show_settings_toast("Backup saved", cx);
+                                } else {
+                                    home.show_settings_toast("Backup was not saved", cx);
+                                }
+                            }
+                            android::HostEvent::BackupImported(payload) => {
+                                home.backup_import_finished(payload, window, cx)
+                            }
                         });
                     })
                     .is_err()

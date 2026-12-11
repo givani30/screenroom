@@ -1002,6 +1002,8 @@ impl Home {
                 #[cfg(not(target_os = "android"))]
                 self.show_settings_toast("Android TV system settings open on device", cx);
             }
+            SettingsTarget::BackupExport => self.begin_backup_export(cx),
+            SettingsTarget::BackupImport => self.begin_backup_import(cx),
             SettingsTarget::GraphicsBackend => {
                 self.preferences.graphics_backend = self.preferences.graphics_backend.cycle(1);
                 self.apply_preferences(window, cx);
@@ -2263,6 +2265,119 @@ impl Home {
                         .remember_focus(SettingsTarget::AndroidSettings);
                     home.settings_activate(window, cx);
                 })
+                .into_any_element(),
+            );
+        }
+
+        // BACKUP heading
+        pane.push(
+            div()
+                .flex_none()
+                .pt(rems(0.85))
+                .pb(rems(0.25))
+                .px(rems(0.25))
+                .child(section_heading("BACKUP & RESTORE"))
+                .into_any_element(),
+        );
+
+        // 7: Export backup
+        {
+            let focused =
+                right_focused && self.settings.focus_target == SettingsTarget::BackupExport;
+            let row = hairline_row(focused, false, accent_rgb)
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(rems(0.1))
+                        .child(
+                            div()
+                                .text_size(rems(1.0625))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xf6f4f0))
+                                .child("Back Up to File…"),
+                        )
+                        .child(
+                            div()
+                                .text_size(rems(0.875))
+                                .text_color(rgb(0x9aa7ba))
+                                .child("Saves watchlist, rows, favorites, hidden items & settings as JSON"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(rems(1.125))
+                        .text_color(rgb(0x9aa7ba))
+                        .child("›"),
+                );
+            pane.push_target(
+                SettingsTarget::BackupExport,
+                modal_button(
+                    "sr-sys:backup-export",
+                    focused,
+                    row,
+                    cx,
+                    |home, window, cx| {
+                        home.settings.focus_zone = SettingsFocusZone::Right;
+                        home.settings.focus_target = SettingsTarget::BackupExport;
+                        home.settings.remember_focus(SettingsTarget::BackupExport);
+                        home.settings_activate(window, cx);
+                    },
+                )
+                .into_any_element(),
+            );
+        }
+
+        // 8: Import backup
+        {
+            let focused =
+                right_focused && self.settings.focus_target == SettingsTarget::BackupImport;
+            let row = hairline_row(focused, false, accent_rgb)
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(rems(0.1))
+                        .child(
+                            div()
+                                .text_size(rems(1.0625))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xf6f4f0))
+                                .child("Restore from Backup…"),
+                        )
+                        .child(
+                            div()
+                                .text_size(rems(0.875))
+                                .text_color(rgb(0x9aa7ba))
+                                .child(
+                                    "Replaces the current watchlist, rows, favorites & settings",
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(rems(1.125))
+                        .text_color(rgb(0x9aa7ba))
+                        .child("›"),
+                );
+            pane.push_target(
+                SettingsTarget::BackupImport,
+                modal_button(
+                    "sr-sys:backup-import",
+                    focused,
+                    row,
+                    cx,
+                    |home, window, cx| {
+                        home.settings.focus_zone = SettingsFocusZone::Right;
+                        home.settings.focus_target = SettingsTarget::BackupImport;
+                        home.settings.remember_focus(SettingsTarget::BackupImport);
+                        home.settings_activate(window, cx);
+                    },
+                )
                 .into_any_element(),
             );
         }

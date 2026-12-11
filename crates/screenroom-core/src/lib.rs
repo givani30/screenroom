@@ -1,3 +1,4 @@
+pub mod backup;
 pub mod color;
 pub mod details;
 pub mod launcher;
