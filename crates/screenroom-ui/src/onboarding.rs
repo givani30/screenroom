@@ -17,7 +17,7 @@ use screenroom_core::{
         ChannelKey, DEFAULT_INITIAL_ROW, RowDefinition, RowSource, SystemRow, TmdbRowSpec,
         default_watchlist_row, find_channel_row, next_row_id,
     },
-    tv_listings::{ChannelMeta, ProviderChannelGroup, group_discovered_channels},
+    tv_listings::{ChannelMeta, Listing, ProviderChannelGroup, group_discovered_channels},
 };
 
 use crate::{
@@ -172,17 +172,19 @@ pub(crate) struct OnboardingState {
 
 impl OnboardingState {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub(crate) fn new<'a>(
         apps: Vec<TvApp>,
         initial_favorites: Vec<String>,
         discovered_channels: &[ChannelMeta],
+        channel_listings: impl IntoIterator<Item = &'a Listing>,
         prefs: &Preferences,
     ) -> Self {
-        let provider_groups = group_discovered_channels(discovered_channels, [], |pkg| {
-            apps.iter()
-                .find(|app| app.id == pkg)
-                .map(|app| app.label.as_str())
-        });
+        let provider_groups =
+            group_discovered_channels(discovered_channels, channel_listings, |pkg| {
+                apps.iter()
+                    .find(|app| app.id == pkg)
+                    .map(|app| app.label.as_str())
+            });
         let initial_focus = if apps.is_empty() {
             OnboardingTarget::ActionPrimary
         } else {
@@ -233,8 +235,12 @@ impl OnboardingState {
     /// is re-clamped in case previously targeted channels disappeared.
     /// Only called from Home's listings refresh, which is Android-only today.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    pub(crate) fn set_discovered_channels(&mut self, channels: &[ChannelMeta]) {
-        let groups = group_discovered_channels(channels, [], |pkg| {
+    pub(crate) fn set_discovered_channels<'a>(
+        &mut self,
+        channels: &[ChannelMeta],
+        channel_listings: impl IntoIterator<Item = &'a Listing>,
+    ) {
+        let groups = group_discovered_channels(channels, channel_listings, |pkg| {
             self.apps
                 .iter()
                 .find(|app| app.id == pkg)
@@ -471,11 +477,12 @@ impl Focusable for OnboardingView {
 }
 
 impl OnboardingView {
-    pub(crate) fn new(
+    pub(crate) fn new<'a>(
         apps: Vec<TvApp>,
         initial_favorites: Vec<String>,
         artwork: &BTreeMap<String, AppArtwork>,
         discovered_channels: &[ChannelMeta],
+        channel_listings: impl IntoIterator<Item = &'a Listing>,
         prefs: &Preferences,
         screenroom_logo: ImageSource,
         palette: AmbientPalette,
@@ -491,7 +498,13 @@ impl OnboardingView {
         }
         Self {
             focus_handle: cx.focus_handle(),
-            state: OnboardingState::new(apps, initial_favorites, discovered_channels, prefs),
+            state: OnboardingState::new(
+                apps,
+                initial_favorites,
+                discovered_channels,
+                channel_listings,
+                prefs,
+            ),
             app_artwork,
             app_banners,
             screenroom_logo,
@@ -505,12 +518,14 @@ impl OnboardingView {
     /// reflects live listings state; called by Home when listings refresh.
     /// Only Home's Android listings refresh calls this today.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    pub(crate) fn set_discovered_channels(
+    pub(crate) fn set_discovered_channels<'a>(
         &mut self,
         channels: &[ChannelMeta],
+        channel_listings: impl IntoIterator<Item = &'a Listing>,
         cx: &mut Context<Self>,
     ) {
-        self.state.set_discovered_channels(channels);
+        self.state
+            .set_discovered_channels(channels, channel_listings);
         cx.notify();
     }
 
@@ -1318,6 +1333,7 @@ mod tests {
             apps,
             vec!["com.example.one".into()],
             &channels,
+            [],
             &Preferences::default(),
         );
         assert_eq!(state.step, OnboardingStep::Favorites);
@@ -1365,7 +1381,7 @@ mod tests {
             id: "com.example.one".into(),
             label: "App One".into(),
         }];
-        let mut state = OnboardingState::new(apps, vec![], &[], &Preferences::default());
+        let mut state = OnboardingState::new(apps, vec![], &[], [], &Preferences::default());
         assert!(state.provider_groups.is_empty());
 
         state.enter_step(OnboardingStep::StarterRows);
@@ -1393,7 +1409,7 @@ mod tests {
             internal_provider_id: None,
             browsable: true,
         };
-        state.set_discovered_channels(&[late.clone()]);
+        state.set_discovered_channels(&[late.clone()], []);
         assert_eq!(state.provider_groups.len(), 1);
         assert!(state.step_targets().contains(&OnboardingTarget::Channel {
             group: 0,
@@ -1402,7 +1418,7 @@ mod tests {
 
         // Selecting a channel survives a refresh that re-reports the listing.
         state.toggle_channel(&late.key);
-        state.set_discovered_channels(&[late]);
+        state.set_discovered_channels(&[late], []);
         assert!(
             state.selected_channels.contains(
                 &ChannelKey::by_display_name("com.example.one", "Featured").canonical_id()
@@ -1414,7 +1430,7 @@ mod tests {
             group: 0,
             channel: 0,
         };
-        state.set_discovered_channels(&[]);
+        state.set_discovered_channels(&[], []);
         assert_eq!(state.provider_groups.len(), 0);
         assert_ne!(
             state.focus,
@@ -1423,5 +1439,76 @@ mod tests {
                 channel: 0
             }
         );
+    }
+
+    #[test]
+    fn onboarding_step_two_shows_non_browsable_channels_with_programs() {
+        let apps = vec![TvApp {
+            id: "com.example.one".into(),
+            label: "App One".into(),
+        }];
+        let key = ChannelKey::by_display_name("com.example.one", "Featured");
+        let channel = ChannelMeta {
+            key: key.clone(),
+            channel_id: "1".into(),
+            package_name: "com.example.one".into(),
+            publisher: "App One".into(),
+            display_name: "Featured".into(),
+            internal_provider_id: None,
+            browsable: false,
+        };
+        // Without live listings a non-browsable channel stays hidden.
+        let state = OnboardingState::new(
+            apps.clone(),
+            vec![],
+            &[channel.clone()],
+            [],
+            &Preferences::default(),
+        );
+        assert!(state.provider_groups.is_empty());
+
+        // Once the listings publish programs for it, it shows up in step 2
+        // like it does in Settings instead of being dropped for not being
+        // browsable.
+        let listing = Listing {
+            id: "ch-1-0".into(),
+            package: "com.example.one".into(),
+            publisher: "App One".into(),
+            source: screenroom_core::tv_listings::ListingSource::Channel(key.clone()),
+            channel_name: Some("Featured".into()),
+            title: "Now Playing".into(),
+            artwork: None,
+            description: None,
+            intent: None,
+            played: None,
+            progress: None,
+            hero_artwork: Vec::new(),
+            catalog_kind: None,
+            release_year: None,
+            season: None,
+            episode: None,
+            episode_title: None,
+            content_rating: None,
+        };
+        let mut state = OnboardingState::new(
+            apps,
+            vec![],
+            &[channel.clone()],
+            [&listing],
+            &Preferences::default(),
+        );
+        assert_eq!(state.provider_groups.len(), 1);
+        assert_eq!(state.provider_groups[0].channels[0].item_count, 1);
+        assert_eq!(
+            state.provider_groups[0].channels[0].preview_titles,
+            vec!["Now Playing".to_owned()]
+        );
+        state.set_discovered_channels(&[channel], [&listing]);
+        assert_eq!(state.provider_groups.len(), 1);
+        state.enter_step(OnboardingStep::StarterRows);
+        assert!(state.step_targets().contains(&OnboardingTarget::Channel {
+            group: 0,
+            channel: 0
+        }));
     }
 }
