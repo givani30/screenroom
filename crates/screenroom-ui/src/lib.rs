@@ -667,7 +667,9 @@ impl Home {
                                         crate::artwork::enforce_artwork_cache(
                                             android::artwork_cache_dir(),
                                             cache_max_bytes,
-                                            screenroom_core::cache_policy::MEDIA_CACHE_MAX_FILES,
+                                            screenroom_core::cache_policy::max_files_for_bytes(
+                                                cache_max_bytes,
+                                            ),
                                         );
                                     })
                                     .detach();
