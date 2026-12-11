@@ -563,7 +563,10 @@ impl Home {
         {
             home.refresh_apps(window, cx);
             home.refresh_listings(window, cx);
-            home.ensure_nearby_tmdb_rows(false, window, cx);
+            // No ensure_nearby_tmdb_rows here: preferences have not loaded
+            // yet, and running the pass would prune every custom row's disk
+            // cache against only the default rows. refresh_apps re-invokes
+            // it once the settings snapshot arrives.
             if android::consume_pending_all_apps() {
                 home.open_drawer(Route::AppDrawer, window, cx);
             }
