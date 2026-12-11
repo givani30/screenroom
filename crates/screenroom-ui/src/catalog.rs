@@ -154,8 +154,8 @@ const MAX_IN_FLIGHT_TMDB_ROWS: usize = 2;
 /// flight are skipped too but still hold a slot. The pass walks `nearby` in
 /// order and stops once the cap is reached. Rows the cap defers are picked
 /// up by the next pass: when an in-flight row completes, the completion
-/// path re-invokes `ensure_nearby_tmdb_rows`, which drains the remainder
-/// without any focus change.
+/// path re-invokes the pass in drain mode, which starts page-1 rows only
+/// and never chains another trailing prefetch, without any focus change.
 #[cfg(any(target_os = "android", test))]
 fn rows_to_start(
     nearby: &[(usize, String, TmdbRowSpec)],
@@ -199,6 +199,42 @@ fn row_cache_prune_specs(
         return None;
     }
     Some(enabled_specs.to_vec())
+}
+
+/// Whether a row's in-memory entries should suppress the disk-cache update a
+/// fetch just read for it. Keyed on the fetch state rather than on the
+/// entries themselves: after `invalidate_rows` (restore, reset, cache clear)
+/// stale entries can linger, but their fetch state is gone — a fresh disk
+/// cache must still re-emit the row so removed ids disappear from it.
+#[cfg(any(target_os = "android", test))]
+fn row_suppresses_cached_update(row_states: &HashMap<String, RowFetchState>, row_id: &str) -> bool {
+    row_states.contains_key(row_id)
+}
+
+/// Which pass of `ensure_nearby_tmdb_rows` is running.
+#[cfg(any(target_os = "android", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowPassKind {
+    /// A user-facing pass (focus change, window activation, settings
+    /// refresh): trailing prefetches are allowed for the focused row.
+    Focus,
+    /// The row-completion drain: rows the concurrency cap deferred start
+    /// here. Only rows still needing their page-1 fetch may start — a
+    /// trailing prefetch is never chained from a row completion, or focus
+    /// parked at a shelf's trailing edge would loop page after page (the
+    /// pagination storm) with no user input.
+    Drain,
+}
+
+/// The trailing prefetch decision for one row on one pass: only a
+/// user-facing pass may chase a trailing prefetch, and only for the row the
+/// focus sits on.
+#[cfg(any(target_os = "android", test))]
+fn pass_trailing_page(kind: RowPassKind, is_focus_row: bool, due: Option<u32>) -> Option<u32> {
+    match kind {
+        RowPassKind::Focus if is_focus_row => due,
+        _ => None,
+    }
 }
 
 /// Per-row pagination state for infinite scrolling of TMDB shelves.
@@ -287,13 +323,23 @@ impl Catalog {
         self.remove_row(row_id);
     }
 
-    #[cfg(target_os = "android")]
+    /// Drops every row's entries and fetch state so the next pass rebuilds
+    /// the catalog from scratch. Restore-from-backup and reset-to-default
+    /// call this: a reused row id whose disk cache is still fresh must not
+    /// keep showing pre-restore entries, and rows the restore removed must
+    /// leave `rows`/`index` immediately instead of lingering as orphans.
+    #[cfg(any(target_os = "android", test))]
     pub fn invalidate_rows(&mut self) {
-        self.row_states.clear();
+        self.rows.clear();
+        self.index.clear();
         self.row_pages.clear();
-        self.in_flight_rows.clear();
-        self.row_tasks.clear();
-        self.pruned_cache = false;
+        #[cfg(target_os = "android")]
+        {
+            self.row_states.clear();
+            self.in_flight_rows.clear();
+            self.row_tasks.clear();
+            self.pruned_cache = false;
+        }
     }
 
     pub fn row_entries(&self, row_id: &str) -> &[Entry] {
@@ -304,12 +350,16 @@ impl Catalog {
     // `ensure_nearby_tmdb_rows` and from unit tests, so Linux builds would
     // otherwise flag them as dead code.
     /// The next page a row should fetch, if a load may start: some page was
-    /// loaded, the last page reported more available, and none is in flight.
+    /// loaded, the last page reported more available, the per-shelf page cap
+    /// has not been reached, and none is in flight.
     /// Concurrency is governed by `in_flight_rows`; this only gates duplicates.
     #[allow(dead_code)]
     pub(crate) fn next_pending_page(&self, row_id: &str) -> Option<u32> {
         let state = self.row_pages.get(row_id)?;
         if !state.has_more {
+            return None;
+        }
+        if state.loaded_pages >= Self::MAX_PAGES_PER_ROW {
             return None;
         }
         Some(state.loaded_pages.saturating_add(1))
@@ -318,6 +368,13 @@ impl Catalog {
     /// Focus within this many cards of a shelf's end triggers a next-page fetch.
     #[allow(dead_code)]
     const TRAILING_PREFETCH_CARDS: usize = 5;
+
+    /// The most pages one shelf may fetch. Trending and Discover rows report
+    /// hundreds of pages, so without a cap a shelf could keep fetching as long
+    /// as it keeps growing; 10 pages (200 entries) is far past any realistic
+    /// scroll depth on TV.
+    #[allow(dead_code)]
+    const MAX_PAGES_PER_ROW: u32 = 10;
 
     /// Returns the page to prefetch for a row whose focus sits within
     /// `TRAILING_PREFETCH_CARDS` of the loaded entries' end, or `None` when
@@ -385,6 +442,16 @@ impl Catalog {
                 .or_insert_with(|| (row_id.to_owned(), start + offset));
         }
         self.note_page_loaded(row_id, page.page, Some(page.total_pages));
+        if page.page > 1 && added == 0 {
+            // A trailing page that yielded nothing new (every entry already
+            // present, filtered, or hidden) means the row is exhausted for
+            // pagination purposes, even while TMDB still reports pages.
+            // Stopping here keeps focus at the trailing edge from chaining
+            // page after page with no user input.
+            if let Some(state) = self.row_pages.get_mut(row_id) {
+                state.has_more = false;
+            }
+        }
         added
     }
 
@@ -741,6 +808,25 @@ impl Home {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.run_tmdb_row_pass(force, RowPassKind::Focus, window, cx)
+    }
+
+    /// The row-completion drain: rows the concurrency cap deferred start
+    /// here without a focus change. Page-1 rows only — no trailing prefetch
+    /// is chained from the row that just finished (the pagination storm).
+    #[cfg(target_os = "android")]
+    fn drain_deferred_tmdb_rows(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.run_tmdb_row_pass(false, RowPassKind::Drain, window, cx)
+    }
+
+    #[cfg(target_os = "android")]
+    fn run_tmdb_row_pass(
+        &mut self,
+        force: bool,
+        pass_kind: RowPassKind,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         // The pass reads `self.preferences`, which stays `Preferences::default()`
         // until the Android settings snapshot arrives. Running before that
         // would prune every custom TMDB row's disk cache as an orphan (the
@@ -813,16 +899,19 @@ impl Home {
 
         // One prefetch decision per row per pass: trailing loads fetch the
         // pending page, stale or forced refreshes reload page 1, and failed
-        // rows back off for the retry cooldown unless forced.
+        // rows back off for the retry cooldown unless forced. The completion
+        // drain never chases a trailing prefetch.
         let plans: HashMap<String, RowFetchPlan> = targets
             .iter()
             .map(|(_, row_id, _)| {
-                let trailing_page = if focus_row.as_deref() == Some(row_id.as_str()) {
+                let is_focus_row = focus_row.as_deref() == Some(row_id.as_str());
+                let due_trailing = if is_focus_row {
                     self.catalog
                         .trailing_prefetch_page(row_id, focus_item.as_deref())
                 } else {
                     None
                 };
+                let trailing_page = pass_trailing_page(pass_kind, is_focus_row, due_trailing);
                 (
                     row_id.clone(),
                     plan_row_fetch(
@@ -847,11 +936,11 @@ impl Home {
 
             let row_id_req = row_id.clone();
             let row_id_log = row_id.clone();
-            let has_in_memory = self
-                .catalog
-                .rows
-                .get(&row_id)
-                .is_some_and(|entries| !entries.is_empty());
+            // Keyed on the fetch state, not the in-memory entries: an
+            // invalidated row (restore/reset) must accept a fresh disk-cache
+            // update even though stale entries may still be loaded.
+            let suppress_cached_update =
+                row_suppresses_cached_update(&self.catalog.row_states, &row_id);
             let prune_specs = prune_specs.take();
 
             enum RowUpdate {
@@ -891,7 +980,7 @@ impl Home {
                     .await
                     {
                         is_fresh = fresh;
-                        if !has_in_memory {
+                        if !suppress_cached_update {
                             let _ = updates.try_send(RowUpdate::Cached(entries));
                         }
                     }
@@ -983,7 +1072,10 @@ impl Home {
                         // The finished row freed a concurrency slot. Drain
                         // the remaining nearby rows so shelves the cap
                         // deferred start without waiting for a focus change.
-                        home.ensure_nearby_tmdb_rows(false, window, cx);
+                        // The drain starts page-1 rows only: it must not
+                        // chain another trailing prefetch on the row that
+                        // just finished (the pagination storm).
+                        home.drain_deferred_tmdb_rows(window, cx);
                         cx.notify();
                     });
                 });
@@ -1422,6 +1514,137 @@ mod tests {
             plan_row_fetch(true, Some(2), Some(recent), now),
             RowFetchPlan::Fetch(1)
         );
+    }
+
+    #[test]
+    fn trailing_page_with_no_new_entries_stops_the_chain() {
+        let mut catalog = Catalog::default();
+        // TMDB reports 500 pages for Trending/Discover.
+        catalog.apply_row_page("row", sample_page(1, 500, &[1, 2, 3]));
+        assert!(catalog.row_pages["row"].has_more);
+        assert_eq!(catalog.next_pending_page("row"), Some(2));
+
+        // A trailing page whose entries are all duplicates (already present,
+        // filtered, or hidden) adds nothing: the row is exhausted for
+        // pagination purposes, even though total_pages is still 500.
+        assert_eq!(
+            catalog.apply_row_page("row", sample_page(2, 500, &[1, 2, 3])),
+            0
+        );
+        assert!(!catalog.row_pages["row"].has_more);
+        assert_eq!(catalog.next_pending_page("row"), None);
+        // With focus on the last entry, no further prefetch is due either.
+        let focus = entry_id(catalog.row_entries("row").last().expect("row kept page 1"));
+        assert_eq!(catalog.trailing_prefetch_page("row", Some(&focus)), None);
+    }
+
+    #[test]
+    fn page_cap_limits_prefetches_per_shelf() {
+        let mut catalog = Catalog::default();
+        // TMDB reports 500 pages, and every page adds fresh entries so the
+        // zero-new-entries stop never fires. The per-shelf cap must end the
+        // chain instead.
+        for page in 1..=Catalog::MAX_PAGES_PER_ROW {
+            let ids: Vec<u64> = (0..20).map(|i| page as u64 * 100 + i).collect();
+            assert_eq!(
+                catalog.apply_row_page("row", sample_page(page, 500, &ids)),
+                ids.len()
+            );
+            let next = if page < Catalog::MAX_PAGES_PER_ROW {
+                Some(page + 1)
+            } else {
+                None
+            };
+            assert_eq!(catalog.next_pending_page("row"), next);
+        }
+        // At the cap, trailing focus on the last entry is due no more pages.
+        let focus = entry_id(
+            catalog
+                .row_entries("row")
+                .last()
+                .expect("capped row kept entries"),
+        );
+        assert_eq!(catalog.trailing_prefetch_page("row", Some(&focus)), None);
+    }
+
+    #[test]
+    fn completion_drain_only_starts_page_1_rows() {
+        let now = Instant::now();
+        let fresh = RowFetchState::Loaded(now - Duration::from_secs(60));
+        let stale = RowFetchState::Loaded(now - (ROW_FRESH_DURATION + Duration::from_secs(1)));
+
+        // A user-facing pass may chase the focused row's trailing prefetch.
+        assert_eq!(
+            pass_trailing_page(RowPassKind::Focus, true, Some(2)),
+            Some(2)
+        );
+        // The completion drain never does: not on the row that just finished,
+        // not on any other row.
+        assert_eq!(pass_trailing_page(RowPassKind::Drain, true, Some(2)), None);
+        assert_eq!(pass_trailing_page(RowPassKind::Drain, false, Some(2)), None);
+        assert_eq!(pass_trailing_page(RowPassKind::Focus, false, Some(2)), None);
+
+        // So a drain pass over a fresh row with a due trailing prefetch — the
+        // exact shape of the pagination storm — starts nothing.
+        assert_eq!(
+            plan_row_fetch(
+                false,
+                pass_trailing_page(RowPassKind::Drain, true, Some(2)),
+                Some(fresh),
+                now
+            ),
+            RowFetchPlan::Skip
+        );
+        // While rows that still need their page-1 fetch (never loaded, stale,
+        // failed past its cooldown) do start — the deferred-row drain still
+        // works.
+        assert_eq!(
+            plan_row_fetch(
+                false,
+                pass_trailing_page(RowPassKind::Drain, true, None),
+                None,
+                now
+            ),
+            RowFetchPlan::Fetch(1)
+        );
+        assert_eq!(
+            plan_row_fetch(
+                false,
+                pass_trailing_page(RowPassKind::Drain, true, None),
+                Some(stale),
+                now
+            ),
+            RowFetchPlan::Fetch(1)
+        );
+    }
+
+    #[test]
+    fn invalidate_rows_clears_rows_index_and_accepts_fresh_cache() {
+        let mut catalog = Catalog::default();
+        catalog.apply_row_page("row", sample_page(1, 500, &[1, 2, 3]));
+        catalog.apply_row_page("row", sample_page(2, 500, &[4]));
+        let kept = entry_id(&catalog.row_entries("row")[0]);
+        assert!(catalog.entry(&kept).is_some());
+        assert!(catalog.row_pages.contains_key("row"));
+
+        // Restore/reset drop the entries too, not just the fetch state:
+        // removed row ids must not linger as orphans in rows/index.
+        catalog.invalidate_rows();
+        assert!(catalog.row_entries("row").is_empty());
+        assert!(catalog.index.is_empty());
+        assert!(catalog.entry(&kept).is_none());
+        assert!(catalog.row_pages.is_empty());
+
+        // With the fetch state gone, a reused row id whose disk cache is
+        // still fresh accepts the update: RowUpdate::Cached is re-emitted
+        // (the row is not suppressed), replacing the stale pre-restore
+        // entries on the next pass.
+        let invalidated: HashMap<String, RowFetchState> = HashMap::new();
+        assert!(!row_suppresses_cached_update(&invalidated, "row"));
+        // A row that was loaded normally keeps suppressing the cached update
+        // (its in-memory entries are already current).
+        let loaded = HashMap::from([("row".to_string(), RowFetchState::Loaded(Instant::now()))]);
+        assert!(row_suppresses_cached_update(&loaded, "row"));
     }
 
     fn sample_nearby_rows(count: usize) -> Vec<(usize, String, TmdbRowSpec)> {
