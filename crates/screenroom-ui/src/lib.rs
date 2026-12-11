@@ -640,6 +640,20 @@ impl Home {
                                 home.sync_clock(cx);
                                 home.sync_wallpaper(cx);
                                 home.android.loaded_preferences = true;
+                                // Long-running cache hygiene: before anything
+                                // renders, trim a preexisting artwork cache
+                                // (including anything an older build left
+                                // over) down to the configured bound.
+                                let cache_max_bytes = home.preferences.media_cache_max_bytes;
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        crate::artwork::enforce_artwork_cache(
+                                            android::artwork_cache_dir(),
+                                            cache_max_bytes,
+                                            screenroom_core::cache_policy::MEDIA_CACHE_MAX_FILES,
+                                        );
+                                    })
+                                    .detach();
                             }
                             home.sync_shelves();
                             if initial_load && !home.preferences.completed_onboarding {

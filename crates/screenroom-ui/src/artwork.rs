@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::{Cursor, Read},
     path::{Path, PathBuf},
@@ -12,6 +12,9 @@ use std::{
 
 use gpui::{Context, RenderImage, Task, Window};
 use image::{Frame, ImageReader, Limits};
+use screenroom_core::cache_policy::{
+    CacheFileEntry, MEDIA_CACHE_MAX_FILES, enforce_dir_limit, plan_eviction,
+};
 use screenroom_core::color::{AmbientPalette, extract_ambient_bgra};
 use screenroom_media::artwork::MAX_IMAGE_BYTES;
 use sha2::{Digest, Sha256};
@@ -58,6 +61,51 @@ pub struct MediaArtwork {
     cache_generation: u64,
     visible_tiles_key: Option<(u64, usize, Vec<(usize, std::ops::Range<usize>)>)>,
     pub(crate) visible_tiles: BTreeMap<String, Arc<RenderImage>>,
+    /// Disk file names backing the currently visible tiles, rebuilt whenever
+    /// the visible tile window changes; published with the hero's keys by
+    /// `prepare_artwork`.
+    pub(crate) protected_tiles: BTreeSet<String>,
+}
+
+/// Disk file names backing what is on screen right now (hex SHA-256 of each
+/// candidate URI of the displayed hero and the visible tiles), published by
+/// `prepare_artwork` on every Home render and read at eviction time. A global
+/// because a fetch's store sweep runs on a background thread and must see the
+/// protection set as of *then*, not as of when the fetch was queued.
+static PROTECTED: Mutex<Option<BTreeSet<String>>> = Mutex::new(None);
+
+pub(crate) fn publish_protected(names: BTreeSet<String>) {
+    *PROTECTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(names);
+}
+
+fn protected_names() -> BTreeSet<String> {
+    PROTECTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .unwrap_or_default()
+}
+
+/// The cache bound a single artwork fetch is stored under.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DiskCacheLimits {
+    pub(crate) max_bytes: u64,
+    pub(crate) max_files: usize,
+}
+
+/// Hex SHA-256 of the source URI: the disk file name (without extension) and
+/// the eviction key.
+pub(crate) fn disk_key(uri: &str) -> String {
+    format!("{:x}", Sha256::digest(uri.as_bytes()))
+}
+
+impl Request {
+    /// Every disk file name this request could have written, for protection.
+    fn disk_keys(&self) -> impl Iterator<Item = String> + '_ {
+        self.candidates.iter().map(|uri| disk_key(uri))
+    }
 }
 
 impl MediaArtwork {
@@ -152,10 +200,16 @@ impl Home {
         let request_key = request.clone();
         let candidates = request.candidates.clone();
         let hero = request.hero;
+        let limits = DiskCacheLimits {
+            max_bytes: self.preferences.media_cache_max_bytes,
+            max_files: MEDIA_CACHE_MAX_FILES,
+        };
         let work = AbortOnDropHandle::new(runtime.spawn(async move {
             let directory = android::artwork_cache_dir();
             for uri in candidates.iter() {
-                if let Some(image) = load_artwork(uri.clone(), hero, directory.as_deref()).await {
+                if let Some(image) =
+                    load_artwork(uri.clone(), hero, directory.as_deref(), limits).await
+                {
                     return Some(image);
                 }
             }
@@ -209,9 +263,9 @@ async fn load_artwork(
     uri: String,
     hero: bool,
     directory: Option<&Path>,
+    limits: DiskCacheLimits,
 ) -> Option<(Arc<RenderImage>, Option<AmbientPalette>)> {
-    let path = directory
-        .map(|directory| directory.join(format!("{:x}.image", Sha256::digest(uri.as_bytes()))));
+    let path = directory.map(|directory| directory.join(format!("{}.image", disk_key(&uri))));
     if let Some(path) = path.clone()
         && let Ok(Some(image)) = tokio::task::spawn_blocking(move || {
             let age = SystemTime::now()
@@ -245,7 +299,7 @@ async fn load_artwork(
     tokio::task::spawn_blocking(move || {
         let image = decode(&bytes, hero)?;
         if let Some(path) = path {
-            let _ = store_artwork(&path, &bytes);
+            let _ = store_artwork(&path, &bytes, limits);
         }
         Some(image)
     })
@@ -267,11 +321,51 @@ pub(crate) fn reset_disk_cache_usage() {
     *CACHE_USAGE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *PROTECTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
-fn store_artwork(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    const BYTE_LIMIT: u64 = 48 * 1024 * 1024;
-    const FILE_LIMIT: usize = 80;
+/// Enforces the configured bound on the artwork cache directory: trims a
+/// preexisting cache down to its limit — including anything an older build
+/// wrote over the current one — and evicts stale `.tmp` leftovers from
+/// interrupted stores. Artwork currently displayed (published by
+/// `prepare_artwork`) is never evicted, even when that leaves the cache over
+/// its bound. Runs at startup and whenever the Settings cache-limit cycler
+/// shrinks the limit. Returns the number of files removed.
+pub(crate) fn enforce_artwork_cache(
+    directory: Option<std::path::PathBuf>,
+    max_bytes: u64,
+    max_files: usize,
+) -> usize {
+    let Some(directory) = directory else {
+        return 0;
+    };
+    let protected = protected_names();
+    let Ok((removed, _)) = enforce_dir_limit(&directory, max_bytes, max_files, &protected, 0)
+    else {
+        return 0;
+    };
+    if removed > 0 {
+        // The incremental usage snapshot no longer matches the directory; the
+        // next store re-lists it. The protection set is kept: what is on
+        // screen must stay protected until the next render republishes it.
+        *CACHE_USAGE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+    removed
+}
+
+/// Headroom kept free when the cache sweeps, so a full cache can still absorb
+/// the next hero-sized write. Mirrors the historical free-space behavior.
+const SWEEP_HEADROOM_BYTES: u64 = MAX_IMAGE_BYTES as u64;
+
+/// Files evicted in one sweep beyond the byte accounting, so a burst of
+/// stores cannot ping-pong the directory listing.
+const SWEEP_HEADROOM_FILES: usize = 8;
+
+fn store_artwork(path: &Path, bytes: &[u8], limits: DiskCacheLimits) -> std::io::Result<()> {
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let Some(directory) = path.parent() else {
         return Ok(());
@@ -314,49 +408,63 @@ fn store_artwork(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
                 .unwrap_or_default(),
         ) + size;
         known.files = known.entries.len();
-        if known.bytes <= BYTE_LIMIT && known.files <= FILE_LIMIT {
+        if known.bytes <= limits.max_bytes && known.files <= limits.max_files {
             return Ok(());
         }
     }
 
-    let mut entries: Vec<(PathBuf, SystemTime, u64)> = fs::read_dir(directory)?
+    // Over a bound: sweep with the shared core policy. Files backing the
+    // currently displayed hero/tiles are never evicted, even when that leaves
+    // the cache over its bound; the file just stored is protected too.
+    let mut protected = protected_names();
+    if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+        protected.insert(name.to_owned());
+    }
+    let entries: Vec<CacheFileEntry> = fs::read_dir(directory)?
         .filter_map(|entry| {
             let entry = entry.ok()?;
-            let path = entry.path();
-            if path.extension()?.to_str()? != "image" {
+            let metadata = entry.metadata().ok()?;
+            if !metadata.is_file() {
                 return None;
             }
-            let metadata = entry.metadata().ok()?;
-            Some((
-                path,
-                metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                metadata.len(),
-            ))
+            Some(CacheFileEntry {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                size: metadata.len(),
+                last_modified: metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .map_or(0, |age| age.as_secs()),
+            })
         })
         .collect();
-    let mut kept = DiskCacheUsage {
+    let (plan, _, _) = plan_eviction(
+        &entries,
+        limits.max_bytes,
+        limits.max_files,
+        &protected,
+        SWEEP_HEADROOM_BYTES,
+        SWEEP_HEADROOM_FILES,
+    );
+    let evicted: BTreeSet<&str> = plan.iter().map(|name| name.as_str()).collect();
+    for name in &plan {
+        let _ = fs::remove_file(directory.join(name));
+    }
+
+    let kept = DiskCacheUsage {
         directory: directory.to_owned(),
-        bytes: entries.iter().map(|(_, _, size)| size).sum(),
-        files: entries.len(),
+        bytes: entries
+            .iter()
+            .filter(|entry| !evicted.contains(entry.name.as_str()))
+            .map(|entry| entry.size)
+            .sum(),
+        files: entries.len() - evicted.len(),
         entries: entries
             .iter()
-            .map(|(path, _, size)| (path.clone(), *size))
+            .filter(|entry| !evicted.contains(entry.name.as_str()))
+            .map(|entry| (directory.join(&entry.name), entry.size))
             .collect(),
     };
-    if kept.bytes > BYTE_LIMIT || kept.files > FILE_LIMIT {
-        // Free headroom in one sweep so a full cache can absorb subsequent writes.
-        entries.sort_by_key(|(_, modified, _)| *modified);
-        for (file, _, size) in entries {
-            if kept.bytes <= BYTE_LIMIT - MAX_IMAGE_BYTES as u64 && kept.files <= FILE_LIMIT - 8 {
-                break;
-            }
-            if fs::remove_file(&file).is_ok() {
-                kept.bytes -= size;
-                kept.files -= 1;
-                kept.entries.remove(&file);
-            }
-        }
-    }
     *usage = Some(kept);
     Ok(())
 }
@@ -545,6 +653,15 @@ impl Home {
             .as_deref()
             .filter(|_| !awaiting_match)
             .and_then(|id| self.artwork_request(id, true));
+        // Publish what is on screen before any fetch can store-and-sweep, so
+        // eviction can never delete artwork backing the displayed hero or
+        // tiles. The hero's keys are refreshed here; the tiles' keys were
+        // rebuilt with the visible window (or are unchanged on a cache hit).
+        let mut protected = BTreeSet::new();
+        if let Some(request) = &hero {
+            protected.extend(request.disk_keys());
+        }
+        protected.extend(self.android.media_artwork.protected_tiles.iter().cloned());
         self.android.media_artwork.selected_hero = hero.clone();
         let next_hero = hero
             .as_ref()
@@ -598,6 +715,7 @@ impl Home {
             });
         if !cache_hit {
             let mut tile_ids = Vec::new();
+            let mut tile_protected = BTreeSet::new();
             for &(index, ref range) in &window_ranges {
                 let Some(row) = self.shelves.items.get(index) else {
                     continue;
@@ -613,6 +731,7 @@ impl Home {
                 .into_iter()
                 .filter_map(|(_, id)| {
                     let request = self.artwork_request(&id, false)?;
+                    tile_protected.extend(request.disk_keys());
                     let image = self.android.media_artwork.image(&request);
                     if image.is_none() {
                         self.request_artwork(request, window, cx);
@@ -622,12 +741,17 @@ impl Home {
                         let listing = self.listings.entries.get(&id)?;
                         let fallback =
                             Request::new(Self::publisher_artwork(listing, false), false)?;
-                        self.android.media_artwork.image(&fallback)
+                        let image = self.android.media_artwork.image(&fallback);
+                        if image.is_some() {
+                            tile_protected.extend(fallback.disk_keys());
+                        }
+                        image
                     });
                     image.map(|image| (id, image))
                 })
                 .collect();
             self.android.media_artwork.visible_tiles = tile_images;
+            self.android.media_artwork.protected_tiles = tile_protected;
             self.android.media_artwork.visible_tiles_key =
                 Some((generation, row_index, window_ranges));
         }
@@ -635,6 +759,7 @@ impl Home {
         if let Some(request) = next_hero {
             self.load_artwork_request(request, true, window, cx);
         }
+        publish_protected(protected);
         hero_image
     }
 }
