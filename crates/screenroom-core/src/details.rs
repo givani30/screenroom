@@ -49,8 +49,8 @@ pub fn metadata_line(
     parts.join("  ·  ")
 }
 
-/// Builds a cleaner editorial metadata line for the redesigned Details view
-/// (uses `★ 8.2` instead of `TMDB 8.2/10` and includes season counts for series).
+/// Builds the editorial metadata line shown under a title
+/// (`★ 8.2` rating, season counts for series, genres, runtime).
 pub fn editorial_metadata_line(
     year: Option<u16>,
     runtime: Option<(u16, bool)>,

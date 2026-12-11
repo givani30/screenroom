@@ -1346,8 +1346,7 @@ impl Home {
         wp_preset: &'static crate::wallpapers::WallpaperPreset,
         _window: &Window,
     ) -> gpui::Div {
-        // Only rendered for the Appearance section (see the call site); the
-        // per-section arms that used to live here were unreachable.
+        // Only rendered for the Appearance section (see the call site).
         debug_assert_eq!(self.settings.section, SettingsSection::Appearance);
         let art = if let Some(src) = self.backdrop.wallpaper_previews.get(wp_preset.id) {
             img(src.clone())

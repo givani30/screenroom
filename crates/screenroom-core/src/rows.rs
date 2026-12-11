@@ -729,7 +729,7 @@ pub fn migrate_legacy_rows(
 }
 
 /// Ensures a `System(SystemRow::Watchlist)` row exists above Continue Watching
-/// when migrating Sprint 2 row layouts that do not yet contain it.
+/// when migrating older row layouts that do not yet contain it.
 pub fn ensure_watchlist_row_above_continue_watching(rows: &mut Vec<RowDefinition>) -> bool {
     if has_system_row(rows, SystemRow::Watchlist) {
         return false;
@@ -1089,7 +1089,7 @@ mod tests {
     }
 
     #[test]
-    fn watchlist_default_placement_and_sprint2_migration() {
+    fn watchlist_default_placement_and_legacy_migration() {
         let defaults = default_rows();
         assert_eq!(defaults[0].id, "watchlist");
         assert!(matches!(
@@ -1098,8 +1098,8 @@ mod tests {
         ));
         assert!(defaults[0].enabled);
 
-        // Sprint 2 layout with Stremio + WatchNext: Watchlist is inserted above Stremio.
-        let mut sprint2_rows = vec![
+        // Legacy layout with Stremio + WatchNext: Watchlist is inserted above Stremio.
+        let mut legacy_rows = vec![
             RowDefinition {
                 id: "favorites".into(),
                 title: "Favorites".into(),
@@ -1123,14 +1123,14 @@ mod tests {
             },
         ];
         assert!(ensure_watchlist_row_above_continue_watching(
-            &mut sprint2_rows
+            &mut legacy_rows
         ));
-        let ids: Vec<&str> = sprint2_rows.iter().map(|r| r.id.as_str()).collect();
+        let ids: Vec<&str> = legacy_rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["favorites", "watchlist", "stremio", "watch-next"]);
 
         // Idempotent when already present.
         assert!(!ensure_watchlist_row_above_continue_watching(
-            &mut sprint2_rows
+            &mut legacy_rows
         ));
 
         // WatchNext-only layout: Watchlist is inserted right before WatchNext.
