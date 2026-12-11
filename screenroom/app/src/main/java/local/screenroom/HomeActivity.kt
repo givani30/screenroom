@@ -26,7 +26,7 @@ class HomeActivity : GpuiInputActivity() {
     private external fun nativeSearchRequested()
     private external fun nativePackagesChanged()
     private external fun nativeListingsChanged()
-    private external fun nativeBackupExportFinished(success: Boolean)
+    private external fun nativeBackupExportFinished(status: Int)
     private external fun nativeBackupImportFinished(status: Int, payload: String?)
     private var pendingAllApps = false
     private var pendingBackupExport: String? = null
@@ -49,6 +49,11 @@ class HomeActivity : GpuiInputActivity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         if (isAllAppsIntent(intent)) pendingAllApps = true
+        // Survive activity recreation while the SAF export picker is open
+        // (low-RAM boxes may destroy the activity behind the picker): the
+        // pending payload would otherwise be lost and the eventual picker
+        // result would have nothing to write.
+        state?.getString(PENDING_BACKUP_EXPORT)?.let { pendingBackupExport = it }
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_PACKAGE_ADDED)
             addAction(Intent.ACTION_PACKAGE_REMOVED)
@@ -85,7 +90,15 @@ class HomeActivity : GpuiInputActivity() {
 
     override fun onDestroy() {
         unregisterReceiver(packageReceiver)
+        // Stop the backup I/O thread; otherwise it leaks across activity
+        // recreations (configuration changes, background/foreground cycles).
+        backupIo.shutdownNow()
         super.onDestroy()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingBackupExport?.let { outState.putString(PENDING_BACKUP_EXPORT, it) }
     }
 
     fun accessibilityHost(): android.view.View? =
@@ -159,7 +172,7 @@ class HomeActivity : GpuiInputActivity() {
         }
         if (openActivityForResult(intent, BACKUP_EXPORT_REQUEST) == PickerLaunch.NoPicker) {
             pendingBackupExport = null
-            nativeBackupExportFinished(false)
+            nativeBackupExportFinished(BACKUP_STATUS_NO_PICKER)
         }
     }
 
@@ -167,7 +180,14 @@ class HomeActivity : GpuiInputActivity() {
     fun beginBackupImport() = runOnUiThread {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
-            type = "application/json"
+            // Some pickers (USB/FAT32 providers) tag .json files as
+            // octet-stream or text/plain, which an application/json filter
+            // grays out; */* plus EXTRA_MIME_TYPES keeps them selectable.
+            type = "*/*"
+            putExtra(
+                Intent.EXTRA_MIME_TYPES,
+                arrayOf("application/json", "application/octet-stream", "text/plain"),
+            )
         }
         if (openActivityForResult(intent, BACKUP_IMPORT_REQUEST) == PickerLaunch.NoPicker) {
             nativeBackupImportFinished(BACKUP_STATUS_NO_PICKER, null)
@@ -192,13 +212,15 @@ class HomeActivity : GpuiInputActivity() {
                 val payload = pendingBackupExport
                 pendingBackupExport = null
                 if (resultCode != RESULT_OK) {
-                    // The user dismissed the create-document picker.
-                    nativeBackupExportFinished(false)
+                    // The user dismissed the create-document picker;
+                    // exporting nothing is the intended outcome, so stay
+                    // silent instead of showing a "not saved" error.
+                    nativeBackupExportFinished(BACKUP_STATUS_CANCELLED)
                     return
                 }
                 val uri = data?.data
                 if (uri == null || payload == null) {
-                    nativeBackupExportFinished(false)
+                    nativeBackupExportFinished(BACKUP_STATUS_IO_FAILED)
                     return
                 }
                 // SAF I/O can block on slow cloud providers; run it off the
@@ -210,7 +232,8 @@ class HomeActivity : GpuiInputActivity() {
                             output.flush()
                         } ?: error("No output stream for $uri")
                     }.isSuccess
-                    runOnUiThread { nativeBackupExportFinished(written) }
+                    val status = if (written) BACKUP_STATUS_OK else BACKUP_STATUS_IO_FAILED
+                    runOnUiThread { nativeBackupExportFinished(status) }
                 }
             }
             BACKUP_IMPORT_REQUEST -> {
@@ -223,12 +246,12 @@ class HomeActivity : GpuiInputActivity() {
                 }
                 val uri = data?.data
                 if (uri == null) {
-                    nativeBackupImportFinished(BACKUP_STATUS_READ_FAILED, null)
+                    nativeBackupImportFinished(BACKUP_STATUS_IO_FAILED, null)
                     return
                 }
                 backupIo.execute {
                     val payload = readBackupPayload(uri)
-                    val status = if (payload != null) BACKUP_STATUS_OK else BACKUP_STATUS_READ_FAILED
+                    val status = if (payload != null) BACKUP_STATUS_OK else BACKUP_STATUS_IO_FAILED
                     runOnUiThread { nativeBackupImportFinished(status, payload) }
                 }
             }
@@ -259,12 +282,14 @@ class HomeActivity : GpuiInputActivity() {
         private const val BACKUP_EXPORT_REQUEST = 101
         private const val BACKUP_IMPORT_REQUEST = 102
         private const val MAX_BACKUP_BYTES = 16 * 1024 * 1024
+        private const val PENDING_BACKUP_EXPORT = "pendingBackupExport"
 
-        // Import status codes reported through nativeBackupImportFinished;
-        // mirror the constants in screenroom-ui/src/android.rs.
+        // Backup status codes reported through nativeBackupExportFinished
+        // (export) and nativeBackupImportFinished (import); mirror the
+        // constants in screenroom-ui/src/android.rs. Nonzero is a failure.
         private const val BACKUP_STATUS_CANCELLED = 0
         private const val BACKUP_STATUS_NO_PICKER = 1
-        private const val BACKUP_STATUS_READ_FAILED = 2
+        private const val BACKUP_STATUS_IO_FAILED = 2
         private const val BACKUP_STATUS_OK = 3
     }
 }

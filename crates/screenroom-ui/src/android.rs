@@ -18,18 +18,21 @@ pub enum HostEvent {
     Search,
     PackagesChanged,
     ListingsChanged,
-    /// The host finished writing the backup file (`true` = success).
-    BackupExported(bool),
+    /// The host finished the backup export. Cancellation stays silent; a
+    /// missing picker and a write failure each get their own message.
+    BackupExported(crate::preferences::BackupExportOutcome),
     /// The host finished the backup import. Cancellation stays silent; a
     /// missing picker and a read failure each get their own message.
     BackupImported(crate::preferences::BackupImportOutcome),
 }
 
-/// Status codes the Kotlin host reports with `nativeBackupImportFinished`.
-/// Mirrored in `HomeActivity.kt`'s companion object.
+/// Status codes the Kotlin host reports with `nativeBackupExportFinished` and
+/// `nativeBackupImportFinished`. Mirrored in `HomeActivity.kt`'s companion
+/// object; a nonzero status is a failure.
 pub(crate) const BACKUP_STATUS_CANCELLED: i32 = 0;
 pub(crate) const BACKUP_STATUS_NO_PICKER: i32 = 1;
-pub(crate) const BACKUP_STATUS_READ_FAILED: i32 = 2;
+/// Read (import) or write (export) failed.
+pub(crate) const BACKUP_STATUS_IO_FAILED: i32 = 2;
 pub(crate) const BACKUP_STATUS_OK: i32 = 3;
 
 static HOST_EVENTS: LazyLock<(
@@ -85,9 +88,16 @@ extern "system" fn Java_local_screenroom_HomeActivity_nativeListingsChanged(
 extern "system" fn Java_local_screenroom_HomeActivity_nativeBackupExportFinished(
     _env: *mut std::ffi::c_void,
     _activity: *mut std::ffi::c_void,
-    success: jni::sys::jboolean,
+    status: jni::sys::jint,
 ) {
-    let _ = HOST_EVENTS.0.try_send(HostEvent::BackupExported(success));
+    let outcome = match status {
+        BACKUP_STATUS_CANCELLED => crate::preferences::BackupExportOutcome::Cancelled,
+        BACKUP_STATUS_NO_PICKER => crate::preferences::BackupExportOutcome::NoPicker,
+        BACKUP_STATUS_IO_FAILED => crate::preferences::BackupExportOutcome::WriteFailed,
+        BACKUP_STATUS_OK => crate::preferences::BackupExportOutcome::Saved,
+        _ => crate::preferences::BackupExportOutcome::Saved,
+    };
+    let _ = HOST_EVENTS.0.try_send(HostEvent::BackupExported(outcome));
 }
 
 #[unsafe(no_mangle)]
@@ -101,7 +111,11 @@ extern "system" fn Java_local_screenroom_HomeActivity_nativeBackupImportFinished
         if payload.is_null() {
             return Ok(None);
         }
-        let string = unsafe { jni::objects::JString::from_raw(env, payload) };
+        // The jstring is a caller-owned JNI argument; ManuallyDrop stops
+        // `JString`'s Drop (DeleteLocalRef) from deleting a reference the
+        // host's calling frame still owns.
+        let string =
+            std::mem::ManuallyDrop::new(unsafe { jni::objects::JString::from_raw(env, payload) });
         Ok(Some(
             string
                 .try_to_string(env)
@@ -112,7 +126,7 @@ extern "system" fn Java_local_screenroom_HomeActivity_nativeBackupImportFinished
         Ok(Some(payload)) => crate::preferences::BackupImportOutcome::Payload(payload),
         _ => match status {
             BACKUP_STATUS_NO_PICKER => crate::preferences::BackupImportOutcome::NoPicker,
-            BACKUP_STATUS_READ_FAILED => crate::preferences::BackupImportOutcome::ReadFailed,
+            BACKUP_STATUS_IO_FAILED => crate::preferences::BackupImportOutcome::ReadFailed,
             _ => crate::preferences::BackupImportOutcome::Cancelled,
         },
     };
