@@ -29,14 +29,14 @@ step() { printf '\n=== %s ===\n' "$1"; }
 
 # Safety: refuse to run on top of uncommitted gradle/README edits, so a rerun
 # after a failed release can never stack two version bumps unnoticed.
-if ! git -C "$REPO_ROOT" diff --quiet -- screenroom/app/build.gradle.kts screenroom/README.md; then
+if ! git -C "$REPO_ROOT" diff --quiet HEAD -- screenroom/app/build.gradle.kts screenroom/README.md; then
     echo "error: build.gradle.kts or screenroom/README.md has uncommitted changes." >&2
     echo "Commit or revert them before releasing (the recipe edits both files)." >&2
     exit 1
 fi
 
 step "Bumping versionCode and setting versionName to $VERSION in build.gradle.kts"
-CURRENT_CODE="$(grep -oP 'versionCode = versionOverride \?: \K[0-9]+' "$GRADLE_FILE")"
+CURRENT_CODE="$(grep -oP 'versionCode = versionOverride \?: \K[0-9]+' "$GRADLE_FILE" || true)"
 if [[ -z "$CURRENT_CODE" ]]; then
     echo "error: could not find 'versionCode = versionOverride ?: N' in $GRADLE_FILE" >&2
     exit 1
@@ -65,7 +65,7 @@ if [[ ! -f "$APK" ]]; then
 fi
 
 step "Verifying signature and ABIs with apksigner"
-APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n1)"
+APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n1 || true)"
 if [[ -z "$APKSIGNER" ]]; then
     echo "error: apksigner not found under $ANDROID_HOME/build-tools" >&2
     exit 1

@@ -20,7 +20,7 @@ android-debug:
     cd screenroom && if [ -n "${ANDROID_HOME:-}" ]; then unset ANDROID_SDK_ROOT; fi; ./gradlew :app:assembleDebug
 
 release VERSION:
-    ANDROID_HOME="${ANDROID_HOME:-/home/givanib/Android/Sdk}" bash scripts/release.sh {{VERSION}}
+    ANDROID_HOME="${ANDROID_HOME:-/home/givanib/Android/Sdk}" bash scripts/release.sh '{{VERSION}}'
 
 android-release:
     rustup target add {{android_release_targets}}
