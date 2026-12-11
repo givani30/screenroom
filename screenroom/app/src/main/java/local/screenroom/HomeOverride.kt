@@ -1,6 +1,7 @@
 package local.screenroom
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Intent
 import android.os.SystemClock
 import android.provider.Settings
@@ -13,6 +14,11 @@ class HomeOverride : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        // OR into the existing flags so the manifest-declared configuration is preserved;
+        // without this flag KEYCODE_ALL_APPS is not delivered to onKeyEvent.
+        serviceInfo = serviceInfo?.apply {
+            flags = flags or AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+        }
         refreshWatchedPackages()
     }
 
