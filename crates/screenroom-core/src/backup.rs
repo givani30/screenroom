@@ -82,7 +82,9 @@ impl Default for StoredPreferencesSnapshot {
             media_cache_max_bytes: crate::cache_policy::DEFAULT_MEDIA_CACHE_MAX_BYTES,
             wallpaper: "earth".to_owned(),
             rows: Vec::new(),
-            preferred_initial_row: Some("watchlist".to_owned()),
+            // Reuse the shared default so the snapshot default cannot drift
+            // from what a fresh install uses (`StoredPreferences::default`).
+            preferred_initial_row: Some(crate::rows::DEFAULT_INITIAL_ROW.to_owned()),
             hidden_rows: BTreeSet::new(),
             discovery_row_order: Vec::new(),
             rows_schema_version: 0,
@@ -361,5 +363,19 @@ mod tests {
         let json = backup_to_json(&backup).unwrap();
         let parsed = parse_backup(&json).unwrap();
         assert_eq!(parsed, backup);
+    }
+
+    /// Pins the snapshot default initial row to the shared
+    /// `DEFAULT_INITIAL_ROW`, so the backup-schema default cannot drift from
+    /// what a fresh install uses (`StoredPreferences::default` in
+    /// `screenroom-ui`).
+    #[test]
+    fn snapshot_default_initial_row_matches_core_default() {
+        assert_eq!(
+            StoredPreferencesSnapshot::default()
+                .preferred_initial_row
+                .as_deref(),
+            Some(crate::rows::DEFAULT_INITIAL_ROW)
+        );
     }
 }
