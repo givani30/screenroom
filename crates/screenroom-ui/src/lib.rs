@@ -385,10 +385,11 @@ impl Home {
                     .update(|window, cx| {
                         let _ = home.update(cx, |home, cx| match event {
                             android::HostEvent::Home => {
-                                // Ignore while the first-run wizard is open so
-                                // returning from Android permission dialogs in
-                                // Step 4 does not exit onboarding.
-                                if home.navigation.route() == &Route::Onboarding {
+                                // Host navigation is inert while the first-run
+                                // wizard is open so returning from Android
+                                // permission dialogs in Step 4 does not exit
+                                // onboarding.
+                                if !host_navigation_allowed(home.navigation.route()) {
                                     return;
                                 }
                                 home.catalog.close();
@@ -403,8 +404,24 @@ impl Home {
                                 home.ensure_nearby_tmdb_rows(false, window, cx);
                                 cx.notify();
                             }
-                            android::HostEvent::AllApps => home.toggle_all_apps(window, cx),
-                            android::HostEvent::Search => home.open_search(window, cx),
+                            android::HostEvent::AllApps => {
+                                // Same onboarding guard as Home: toggling the
+                                // app drawer would call navigation.home() and
+                                // bypass (or orphan) the wizard.
+                                if !host_navigation_allowed(home.navigation.route()) {
+                                    return;
+                                }
+                                home.toggle_all_apps(window, cx);
+                            }
+                            android::HostEvent::Search => {
+                                // Same onboarding guard as Home: pushing the
+                                // search route on top of onboarding would leave
+                                // all D-pad input dead when backing out.
+                                if !host_navigation_allowed(home.navigation.route()) {
+                                    return;
+                                }
+                                home.open_search(window, cx);
+                            }
                             android::HostEvent::PackagesChanged => home.refresh_apps(window, cx),
                             android::HostEvent::ListingsChanged => {
                                 home.refresh_listings(window, cx)
@@ -2548,6 +2565,36 @@ fn default_favorites_for_installed(apps: &[screenroom_core::launcher::TvApp]) ->
         installed
     } else {
         apps.iter().take(6).map(|app| app.id.clone()).collect()
+    }
+}
+
+/// Whether host-driven navigation (Home, Search, AllApps) may act on `route`.
+///
+/// While the first-run wizard is open, all host navigation events must be
+/// ignored: they would otherwise push routes on top of onboarding or bypass it
+/// entirely, leaving D-pad input dead or the wizard state orphaned.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn host_navigation_allowed(route: &Route) -> bool {
+    route != &Route::Onboarding
+}
+
+#[cfg(test)]
+mod host_guard_tests {
+    use super::host_navigation_allowed;
+    use screenroom_core::navigation::Route;
+
+    #[test]
+    fn host_navigation_is_suppressed_only_during_onboarding() {
+        assert!(!host_navigation_allowed(&Route::Onboarding));
+        for route in [
+            Route::Home,
+            Route::Search,
+            Route::AppDrawer,
+            Route::Settings,
+        ] {
+            assert!(host_navigation_allowed(&route), "route: {route:?}");
+        }
+        assert!(host_navigation_allowed(&Route::Details("id".into())));
     }
 }
 
