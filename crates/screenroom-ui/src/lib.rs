@@ -769,6 +769,7 @@ impl Home {
                                     view.update(cx, |view, cx| {
                                         view.set_discovered_channels(
                                             &home.listings.discovered_channels,
+                                            cx,
                                         );
                                     });
                                 }
