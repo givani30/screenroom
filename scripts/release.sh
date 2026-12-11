@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Automated release recipe: `just release <version>`.
+#
+# 1. Bumps versionCode (monotonic counter) and versionName in screenroom/app/build.gradle.kts.
+# 2. Runs `just fmt` as a gate.
+# 3. Builds the signed universal APK via `just android-release`.
+# 4. Verifies the signature and both ABIs with apksigner.
+# 5. Prints the APK SHA-256 and appends a README implementation-history stub.
+set -euo pipefail
+
+VERSION="${1:?usage: just release <version>  (e.g. just release 0.4)}"
+if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+    echo "error: '$VERSION' is not a valid version (expected digits and dots, e.g. 0.4)" >&2
+    exit 1
+fi
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+GRADLE_FILE="$REPO_ROOT/screenroom/app/build.gradle.kts"
+README_FILE="$REPO_ROOT/screenroom/README.md"
+APK="$REPO_ROOT/screenroom/app/build/outputs/apk/release/app-release.apk"
+ANDROID_HOME="${ANDROID_HOME:-/home/givanib/Android/Sdk}"
+
+step() { printf '\n=== %s ===\n' "$1"; }
+
+# Safety: refuse to run on top of uncommitted gradle/README edits, so a rerun
+# after a failed release can never stack two version bumps unnoticed.
+if ! git -C "$REPO_ROOT" diff --quiet -- screenroom/app/build.gradle.kts screenroom/README.md; then
+    echo "error: build.gradle.kts or screenroom/README.md has uncommitted changes." >&2
+    echo "Commit or revert them before releasing (the recipe edits both files)." >&2
+    exit 1
+fi
+
+step "Bumping versionCode and setting versionName to $VERSION in build.gradle.kts"
+CURRENT_CODE="$(grep -oP 'versionCode = versionOverride \?: \K[0-9]+' "$GRADLE_FILE")"
+if [[ -z "$CURRENT_CODE" ]]; then
+    echo "error: could not find 'versionCode = versionOverride ?: N' in $GRADLE_FILE" >&2
+    exit 1
+fi
+NEW_CODE=$((CURRENT_CODE + 1))
+sed -i \
+    -e "s/^        versionCode = versionOverride ?: $CURRENT_CODE$/        versionCode = versionOverride ?: $NEW_CODE/" \
+    -e "s/^        versionName = \".*\"$/        versionName = \"$VERSION\"/" \
+    "$GRADLE_FILE"
+if ! grep -q "versionCode = versionOverride ?: $NEW_CODE" "$GRADLE_FILE" \
+    || ! grep -q "versionName = \"$VERSION\"" "$GRADLE_FILE"; then
+    echo "error: version bump verification failed; $GRADLE_FILE may need manual fixing" >&2
+    exit 1
+fi
+echo "versionCode: $CURRENT_CODE -> $NEW_CODE, versionName: $VERSION"
+
+step "Running fmt gate (just fmt)"
+( cd "$REPO_ROOT" && just fmt )
+
+step "Building signed universal APK (just android-release)"
+( cd "$REPO_ROOT" && ANDROID_HOME="$ANDROID_HOME" just android-release )
+
+if [[ ! -f "$APK" ]]; then
+    echo "error: expected APK not found at $APK" >&2
+    exit 1
+fi
+
+step "Verifying signature and ABIs with apksigner"
+APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n1)"
+if [[ -z "$APKSIGNER" ]]; then
+    echo "error: apksigner not found under $ANDROID_HOME/build-tools" >&2
+    exit 1
+fi
+"$APKSIGNER" verify "$APK"
+echo "signature verified: $APKSIGNER verify (v1/v2/v3 schemes checked by default)"
+for abi in armeabi-v7a arm64-v8a; do
+    if ! unzip -l "$APK" | grep -q "lib/$abi/libscreenroom_ui.so"; then
+        echo "error: missing lib/$abi/libscreenroom_ui.so in $APK" >&2
+        exit 1
+    fi
+    echo "ABI present: lib/$abi/libscreenroom_ui.so"
+done
+
+step "SHA-256"
+SHA="$(sha256sum "$APK" | cut -d' ' -f1)"
+echo "$SHA  $APK"
+
+step "Appending README implementation-history stub"
+DATE="$(date +%F)"
+STUB="- **$DATE — Release $VERSION (versionCode $NEW_CODE) — TODO placeholder summary**: Released via \`just release $VERSION\` after the \`just fmt\` gate; signed universal APK (SHA-256 \`$SHA\`) verified with apksigner, both \`lib/armeabi-v7a\` and \`lib/arm64-v8a\` present. TODO: replace this placeholder with the implementation summary, device verification results, and remaining gaps before sharing the APK."
+if grep -qF "## Latest implementation record" "$README_FILE"; then
+    # Insert directly under the "Latest implementation record" heading (newest first).
+    awk -v stub="$STUB" '
+        !inserted && /^## Latest implementation record/ { print; print ""; print stub; inserted = 1; next }
+        { print }
+    ' "$README_FILE" > "$README_FILE.tmp" && mv "$README_FILE.tmp" "$README_FILE"
+else
+    echo "error: '## Latest implementation record' heading not found in $README_FILE" >&2
+    exit 1
+fi
+
+printf '\nDone: release %s (versionCode %s)\nAPK: %s\nSHA-256: %s\n' \
+    "$VERSION" "$NEW_CODE" "$APK" "$SHA"
