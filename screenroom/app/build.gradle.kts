@@ -53,8 +53,8 @@ android {
         manifestPlaceholders["screenroomLabel"] = if (sideBySide) "Screenroom Dev" else "Screenroom"
         minSdk = 29
         targetSdk = 34
-        versionCode = versionOverride ?: 6
-        versionName = "0.3"
+        versionCode = versionOverride ?: 7
+        versionName = "0.4"
         buildConfigField("String", "GRAPHICS_BACKEND", "\"$graphicsBackend\"")
         buildConfigField("String", "TMDB_ACCESS_TOKEN", "\"$tmdbToken\"")
     }
