@@ -16,6 +16,8 @@ use screenroom_core::{
     tv_listings::Listing,
 };
 use screenroom_media::tmdb::Entry;
+#[cfg(target_os = "android")]
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::{Home, modals::modal_button, settings, shelves::focus_ring};
 
@@ -134,6 +136,17 @@ impl SearchState {
     pub(crate) fn reset_scroll_for_new_query(&mut self) {
         self.selected = None;
         self.scroll.set_offset(point(px(0.0), px(0.0)));
+    }
+
+    /// Clamp `selected` into the current group cache: a rebuild while the
+    /// user has already selected into the results (async TMDB hits arriving
+    /// after local ones, results shrinking) can leave the stored selection
+    /// out of bounds, which must not panic or silently drop focus.
+    pub(crate) fn clamp_selection(&mut self) {
+        let lengths: Vec<usize> = self.cached_groups.iter().map(|g| g.items.len()).collect();
+        if let Some(sel) = self.selected.take() {
+            self.selected = clamp_search_selection(sel, &lengths);
+        }
     }
 }
 
@@ -292,10 +305,44 @@ pub(crate) fn collect_search_groups(
     groups
 }
 
+/// Clamp a selection into the current group lengths after the result grid
+/// was rebuilt: async TMDB results can arrive while the user has already
+/// selected into the local results, shifting group indices and lengths and
+/// leaving the stored selection out of bounds.
+///
+/// The group index clamps to the last group (and the item to its last item)
+/// so focus stays on the grid instead of being silently dropped. Returns
+/// `None` only when there is nothing to focus.
+pub(crate) fn clamp_search_selection(
+    sel: SearchSelection,
+    group_lengths: &[usize],
+) -> Option<SearchSelection> {
+    if group_lengths.is_empty() {
+        return None;
+    }
+    let mut group = sel.group.min(group_lengths.len() - 1);
+    // `collect_search_groups` never pushes empty groups, but fall back to the
+    // nearest non-empty group above rather than landing on an empty one.
+    while group_lengths[group] == 0 {
+        if group == 0 {
+            return None;
+        }
+        group -= 1;
+    }
+    Some(SearchSelection {
+        group,
+        item: sel.item.min(group_lengths[group] - 1),
+    })
+}
+
 /// One D-pad step over the results grid. Each group wraps its items into
 /// visual rows of `columns` cards, so up/down moves within the group's rows
 /// first and only crosses into the neighbouring group at its edges, keeping
 /// column alignment like the rest of the app's grids.
+///
+/// `current` is clamped into `group_lengths` first, so a selection left
+/// out of bounds by a grid rebuild can neither panic nor silently drop
+/// keyboard focus.
 pub(crate) fn move_search_selection(
     current: Option<SearchSelection>,
     group_lengths: &[usize],
@@ -303,6 +350,7 @@ pub(crate) fn move_search_selection(
     columns: usize,
 ) -> Option<SearchSelection> {
     let columns = columns.max(1);
+    let current = current.and_then(|sel| clamp_search_selection(sel, group_lengths));
     if group_lengths.is_empty() {
         return None;
     }
@@ -327,7 +375,7 @@ pub(crate) fn move_search_selection(
                     group: sel.group,
                     item: sel.item - columns,
                 })
-            } else if sel.group > 0 {
+            } else if sel.group > 0 && group_lengths[sel.group - 1] > 0 {
                 let prev_len = group_lengths[sel.group - 1];
                 let last_row_start = (prev_len - 1) / columns * columns;
                 Some(SearchSelection {
@@ -384,6 +432,44 @@ pub(crate) fn search_scroll_child_index(
     leading + rows_before + 1 + selected.item / columns
 }
 
+/// Tile-artwork URL candidates for a channel-shaped search result, used by
+/// `search_artwork_request`: listing artwork when the hit came from the TV
+/// listings, otherwise the watchlist item's tile artwork (TMDB hits via the
+/// shared tile hierarchy, channel hits via their own artwork fields).
+/// Watchlist-only hits previously rendered text-only.
+// Only `search_artwork_request` (Android) consumes this outside tests.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn channel_artwork_candidates(
+    listing: Option<&Listing>,
+    watchlist_item: Option<&WatchlistItem>,
+) -> Vec<String> {
+    if let Some(listing) = listing {
+        return listing
+            .hero_artwork
+            .iter()
+            .cloned()
+            .chain(listing.artwork.clone())
+            .collect();
+    }
+    match watchlist_item {
+        Some(WatchlistItem::Tmdb { .. }) => {
+            screenroom_media::tmdb::watchlist_tile_artwork(watchlist_item.unwrap())
+                .into_iter()
+                .collect()
+        }
+        Some(WatchlistItem::Channel {
+            artwork,
+            hero_artwork,
+            ..
+        }) => artwork
+            .clone()
+            .into_iter()
+            .chain(hero_artwork.iter().cloned())
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
 /// Tile-artwork candidates for a search result, following the same
 /// banner-then-poster hierarchy the TMDB rows use. Apps keep their icon
 /// pipeline; channels fall back to their listing artwork.
@@ -397,13 +483,13 @@ fn search_artwork_request(item: &SearchResultItem) -> Option<crate::artwork::Req
                 .chain(entry.poster_artwork()),
             false,
         ),
-        SearchResultItem::Channel { listing, .. } => {
-            let candidates = listing
-                .as_ref()?
-                .hero_artwork
-                .iter()
-                .cloned()
-                .chain(listing.as_ref().and_then(|l| l.artwork.clone()));
+        SearchResultItem::Channel {
+            listing,
+            watchlist_item,
+            ..
+        } => {
+            let candidates =
+                channel_artwork_candidates(listing.as_deref(), watchlist_item.as_deref());
             crate::artwork::Request::new(candidates, false)
         }
         SearchResultItem::App { .. } => None,
@@ -496,17 +582,21 @@ impl Home {
                     .await;
                 let result = if let Ok(runtime) = &*crate::MEDIA_RUNTIME {
                     let q = query_for_task.clone();
-                    runtime
-                        .spawn(async move {
-                            let client = crate::catalog::tmdb_client()
-                                .await
-                                .map_err(str::to_owned)?
-                                .ok_or_else(|| "TMDB access token is not configured".to_owned())?;
-                            client
-                                .search_multi(&q, 12)
-                                .await
-                                .map_err(|e| format!("TMDB search failed: {e}"))
-                        })
+                    // AbortOnDropHandle: dropping the outer task (a new
+                    // keystroke replaced it, or search closed) aborts the
+                    // in-flight TMDB request on the shared media runtime
+                    // instead of leaving it running to completion.
+                    let request = AbortOnDropHandle::new(runtime.spawn(async move {
+                        let client = crate::catalog::tmdb_client()
+                            .await
+                            .map_err(str::to_owned)?
+                            .ok_or_else(|| "TMDB access token is not configured".to_owned())?;
+                        client
+                            .search_multi(&q, 12)
+                            .await
+                            .map_err(|e| format!("TMDB search failed: {e}"))
+                    }));
+                    request
                         .await
                         .unwrap_or_else(|_| Err("TMDB search interrupted".to_owned()))
                 } else {
@@ -551,6 +641,10 @@ impl Home {
                 |pkg| self.launcher.app(pkg).is_some(),
             );
             self.global_search.cache_valid = true;
+            // The rebuild may have shifted or shrunk the groups under a
+            // selection the user already made (async TMDB results, cached
+            // local results): keep the selection on the grid.
+            self.global_search.clamp_selection();
         }
         &self.global_search.cached_groups
     }
@@ -1640,6 +1734,170 @@ mod tests {
         let up = move_search_selection(up, &lengths, "up", 1);
         assert_eq!(up, Some(SearchSelection { group: 0, item: 0 }));
         assert_eq!(move_search_selection(up, &lengths, "up", 1), None);
+    }
+
+    #[test]
+    fn search_state_clamps_selection_after_grid_rebuild() {
+        fn app_item(id: &str) -> SearchResultItem {
+            SearchResultItem::App {
+                app: TvApp {
+                    id: id.into(),
+                    label: id.into(),
+                },
+            }
+        }
+
+        let mut state = SearchState::default();
+        state.cached_groups = vec![
+            SearchGroup {
+                title: "A",
+                items: vec![app_item("a1"), app_item("a2")],
+            },
+            SearchGroup {
+                title: "B",
+                items: vec![app_item("b1"), app_item("b2"), app_item("b3")],
+            },
+        ];
+        state.selected = Some(SearchSelection { group: 1, item: 2 });
+
+        // Async TMDB results arrive after the user selected into the local
+        // results and rebuild the grid to a single shorter group: the stale
+        // selection must clamp into the grid, not panic or silently vanish.
+        state.cached_groups = vec![SearchGroup {
+            title: "MOVIES & TV",
+            items: vec![app_item("a1")],
+        }];
+        state.clamp_selection();
+        assert_eq!(state.selected, Some(SearchSelection { group: 0, item: 0 }));
+
+        // Item out of bounds within a still-existing group keeps its row.
+        state.cached_groups = vec![SearchGroup {
+            title: "MOVIES & TV",
+            items: vec![app_item("a1"), app_item("a2"), app_item("a3")],
+        }];
+        state.selected = Some(SearchSelection { group: 0, item: 9 });
+        state.clamp_selection();
+        assert_eq!(state.selected, Some(SearchSelection { group: 0, item: 2 }));
+
+        // An in-bounds selection survives a rebuild untouched.
+        state.selected = Some(SearchSelection { group: 0, item: 1 });
+        state.clamp_selection();
+        assert_eq!(state.selected, Some(SearchSelection { group: 0, item: 1 }));
+
+        // Rebuilding to an empty result set has nothing to focus.
+        state.cached_groups.clear();
+        state.clamp_selection();
+        assert_eq!(state.selected, None);
+    }
+
+    #[test]
+    fn search_dpad_navigation_bounds_checks_stale_selection() {
+        let lengths = [7, 2];
+        let columns = 3;
+
+        // Group index out of bounds (grid shrank above the selection):
+        // Up used to index `group_lengths[sel.group - 1]` and panic. It must
+        // clamp into the last group instead.
+        let stale_group = Some(SearchSelection { group: 5, item: 0 });
+        assert_eq!(
+            move_search_selection(stale_group, &lengths, "up", columns),
+            Some(SearchSelection { group: 0, item: 6 })
+        );
+        // Same for Down: clamp into the grid instead of panicking.
+        assert_eq!(
+            move_search_selection(stale_group, &lengths, "down", columns),
+            Some(SearchSelection { group: 1, item: 0 })
+        );
+
+        // Item out of bounds used to move further out and silently lose
+        // focus (Left saturated into the void). It must clamp first so the
+        // step keeps focus on the grid.
+        let stale_item = Some(SearchSelection { group: 0, item: 9 });
+        assert_eq!(
+            move_search_selection(stale_item, &lengths, "left", columns),
+            Some(SearchSelection { group: 0, item: 5 })
+        );
+        assert_eq!(
+            move_search_selection(stale_item, &lengths, "up", columns),
+            Some(SearchSelection { group: 0, item: 3 })
+        );
+
+        // Empty grid: a stale selection has nothing to focus.
+        assert_eq!(
+            move_search_selection(stale_item, &[], "left", columns),
+            None
+        );
+    }
+
+    #[test]
+    fn watchlist_search_hits_produce_tile_artwork_candidates() {
+        // TMDB watchlist hit (no listing): the shared watchlist tile helper
+        // resolves its banner-then-poster hierarchy to the best candidate.
+        let tmdb_item = WatchlistItem::Tmdb {
+            kind: CatalogKind::Movie,
+            tmdb_id: 693134,
+            title: "Dune: Part Two".into(),
+            year: Some(2024),
+            backdrop_path: None,
+            card_backdrop_path: Some("/card.jpg".into()),
+            poster_path: Some("/poster.jpg".into()),
+            overview: None,
+            saved_at: 100,
+        };
+        let candidates = channel_artwork_candidates(None, Some(&tmdb_item));
+        assert_eq!(
+            candidates,
+            vec!["https://image.tmdb.org/t/p/w780/card.jpg".to_owned()]
+        );
+
+        // Channel watchlist hit: own artwork then hero artwork, matching the
+        // tile order used for watchlist rows elsewhere.
+        let channel_item = WatchlistItem::Channel {
+            key: MediaKey::from_listing(
+                &Listing {
+                    id: "tv:plex:1".into(),
+                    package: "tv.plex".into(),
+                    publisher: "Plex".into(),
+                    source: ListingSource::Channel(ChannelKey::by_display_name("tv.plex", "Live")),
+                    channel_name: None,
+                    title: "Plex Live".into(),
+                    artwork: None,
+                    description: None,
+                    intent: None,
+                    played: None,
+                    progress: None,
+                    hero_artwork: Vec::new(),
+                    catalog_kind: None,
+                    release_year: None,
+                    season: None,
+                    episode: None,
+                    episode_title: None,
+                    content_rating: None,
+                },
+                None,
+            ),
+            title: "Plex Live".into(),
+            publisher: "Plex".into(),
+            package: "tv.plex".into(),
+            intent: None,
+            artwork: Some("https://example.com/art.png".into()),
+            hero_artwork: vec!["https://example.com/hero.png".into()],
+            description: None,
+            saved_at: 100,
+            matched_tmdb_kind: None,
+            matched_tmdb_id: None,
+        };
+        let candidates = channel_artwork_candidates(None, Some(&channel_item));
+        assert_eq!(
+            candidates,
+            vec![
+                "https://example.com/art.png".to_owned(),
+                "https://example.com/hero.png".to_owned(),
+            ]
+        );
+
+        // Neither listing nor watchlist item: no candidates.
+        assert!(channel_artwork_candidates(None, None).is_empty());
     }
 
     #[test]
