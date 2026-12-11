@@ -31,6 +31,12 @@ jobs:
       - name: Cache cargo registry & target
         uses: Swatinem/rust-cache@v2
 
+      # yeslogic-fontconfig-sys build script needs system fontconfig headers.
+      - name: Install fontconfig dev packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype6-dev
+
       - name: Format check
         run: just fmt
 
@@ -55,10 +61,6 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      # Puts sdkmanager on PATH (not guaranteed on hosted runners).
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       # Only the version-pinned NDK directory is cached; the rest of the SDK
       # ships with the runner image (licenses pre-accepted) or is auto-installed
       # by AGP (platform 36 / build-tools) during the Gradle build.
@@ -71,7 +73,7 @@ jobs:
 
       - name: Install Android NDK
         if: steps.android-ndk.outputs.cache-hit != 'true'
-        run: sdkmanager --install "ndk;27.2.12479018"
+        run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "ndk;27.2.12479018"
 
       - name: Install Rust Android targets
         run: rustup target add armv7-linux-androideabi aarch64-linux-android
