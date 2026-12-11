@@ -31,11 +31,12 @@ jobs:
       - name: Cache cargo registry & target
         uses: Swatinem/rust-cache@v2
 
-      # yeslogic-fontconfig-sys build script needs system fontconfig headers.
-      - name: Install fontconfig dev packages
+      # System deps for linking the GPUI fixture: fontconfig headers for
+      # yeslogic-fontconfig-sys, X11 dev libs for rust-lld (-xcb, -lxkbcommon).
+      - name: Install fontconfig & X11 dev packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype6-dev
+          sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype6-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
 
       - name: Format check
         run: just fmt
