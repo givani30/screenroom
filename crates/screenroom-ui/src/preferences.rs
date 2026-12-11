@@ -172,6 +172,44 @@ impl StoredPreferences {
 }
 
 impl Preferences {
+    /// Serializes the full user state (preferences, Watchlist/hidden media,
+    /// and pinned apps) into the backup JSON document. The preferences half
+    /// goes through `StoredPreferences`, the same snapshot the Android host
+    /// persists, so backup and device storage never drift apart.
+    pub(crate) fn backup_payload(&self, favorites: &[String]) -> Result<String, String> {
+        let created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_millis() as i64)
+            .unwrap_or(0);
+        let backup = screenroom_core::backup::create_backup(
+            created_at,
+            (&StoredPreferences::from_preferences(self)).into(),
+            self.library.clone(),
+            favorites.to_vec(),
+        );
+        screenroom_core::backup::backup_to_json(&backup).map_err(|error| error.to_string())
+    }
+
+    /// Restores a backup document through the same migration path startup
+    /// uses (`StoredPreferences::into_preferences`), then leaves the caller
+    /// to persist the result. Returns the pinned-app order from the backup
+    /// for the launcher, or a human-readable error for toast display.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn restored_from_backup(&mut self, payload: &str) -> Result<Vec<String>, String> {
+        use screenroom_core::backup::BackupError;
+        let backup = screenroom_core::backup::parse_backup(payload).map_err(|error| match error {
+            BackupError::UnsupportedVersion { found, supported } => format!(
+                "Backup schema version {found} is newer than this build supports (up to {supported}); update Screenroom, then import again"
+            ),
+            error => format!("Could not read backup: {error}"),
+        })?;
+        let stored: StoredPreferences = backup.preferences.into();
+        let mut preferences = stored.into_preferences();
+        preferences.library = backup.library;
+        *self = preferences;
+        Ok(backup.favorites)
+    }
+
     pub fn is_listing_hidden(&self, id: &str, played: Option<i64>) -> bool {
         self.hidden_listings
             .get(id)
@@ -242,6 +280,48 @@ impl Preferences {
     }
 }
 
+impl From<&StoredPreferences> for screenroom_core::backup::StoredPreferencesSnapshot {
+    fn from(stored: &StoredPreferences) -> Self {
+        Self {
+            completed_onboarding: stored.completed_onboarding,
+            compact_ui: stored.compact_ui,
+            clock24: stored.clock24,
+            glow: stored.glow,
+            reduce_motion: stored.reduce_motion,
+            graphics_backend: stored.graphics_backend.clone(),
+            media_cache_bytes: stored.media_cache_bytes,
+            wallpaper: stored.wallpaper.clone(),
+            rows: stored.rows.clone(),
+            preferred_initial_row: stored.preferred_initial_row.clone(),
+            hidden_rows: stored.hidden_rows.clone(),
+            discovery_row_order: stored.discovery_row_order.clone(),
+            rows_schema_version: stored.rows_schema_version,
+            hidden_listings: stored.hidden_listings.clone(),
+        }
+    }
+}
+
+impl From<screenroom_core::backup::StoredPreferencesSnapshot> for StoredPreferences {
+    fn from(snapshot: screenroom_core::backup::StoredPreferencesSnapshot) -> Self {
+        Self {
+            completed_onboarding: snapshot.completed_onboarding,
+            compact_ui: snapshot.compact_ui,
+            clock24: snapshot.clock24,
+            glow: snapshot.glow,
+            reduce_motion: snapshot.reduce_motion,
+            graphics_backend: snapshot.graphics_backend,
+            media_cache_bytes: snapshot.media_cache_bytes,
+            wallpaper: snapshot.wallpaper,
+            rows: snapshot.rows,
+            preferred_initial_row: snapshot.preferred_initial_row,
+            hidden_rows: snapshot.hidden_rows,
+            discovery_row_order: snapshot.discovery_row_order,
+            rows_schema_version: snapshot.rows_schema_version,
+            hidden_listings: snapshot.hidden_listings,
+        }
+    }
+}
+
 impl Home {
     pub(crate) fn finish_settings_change(
         &mut self,
@@ -282,6 +362,96 @@ impl Home {
                 .detach();
         }
         self.finish_settings_change(window, cx);
+    }
+
+    /// Settings > System: "Back up to file…". Serializes the snapshot and
+    /// hands it to the Android host, which asks the user where to save it via
+    /// the SAF create-document picker. The completion toast arrives through
+    /// `HostEvent::BackupExported` once the host has written the file.
+    pub(crate) fn begin_backup_export(&mut self, cx: &mut gpui::Context<Self>) {
+        match self
+            .preferences
+            .backup_payload(self.launcher.favorite_ids())
+        {
+            Ok(payload) => {
+                #[cfg(target_os = "android")]
+                crate::android::begin_backup_export(&payload);
+                #[cfg(not(target_os = "android"))]
+                {
+                    let _ = payload;
+                    self.show_settings_toast("Backup & restore runs on the Android TV app", cx);
+                }
+            }
+            Err(error) => self.show_settings_toast(format!("Could not build backup: {error}"), cx),
+        }
+    }
+
+    /// Settings > System: "Restore from backup…". Opens the SAF open-document
+    /// picker on Android; the picked file's contents come back through
+    /// `HostEvent::BackupImported`.
+    pub(crate) fn begin_backup_import(&mut self, cx: &mut gpui::Context<Self>) {
+        #[cfg(target_os = "android")]
+        {
+            let _ = cx;
+            crate::android::begin_backup_import();
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = cx;
+            self.show_settings_toast("Backup & restore runs on the Android TV app", cx);
+        }
+    }
+
+    /// Applies a backup payload picked by the user: validates the schema
+    /// version, migrates through `StoredPreferences::into_preferences` like
+    /// startup, then persists everything (preferences, library, pins) to the
+    /// host and refreshes the live UI.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn backup_import_finished(
+        &mut self,
+        payload: Option<String>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let Some(payload) = payload else {
+            self.show_settings_toast("Could not read the selected backup file", cx);
+            return;
+        };
+        match self.preferences.restored_from_backup(&payload) {
+            Err(error) => self.show_settings_toast(error, cx),
+            Ok(favorites) => self.restore_backup_state(favorites, window, cx),
+        }
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn restore_backup_state(
+        &mut self,
+        favorites: Vec<String>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.launcher.restore_favorites(favorites);
+        #[cfg(target_os = "android")]
+        {
+            crate::android::save_preferences(&self.preferences);
+            if let Ok(library_payload) = serde_json::to_string(&self.preferences.library) {
+                cx.background_executor()
+                    .spawn(async move {
+                        crate::android::save_library_payload(&library_payload);
+                    })
+                    .detach();
+            }
+            crate::android::save_favorites(self.launcher.favorite_ids());
+        }
+        self.finish_settings_change(window, cx);
+        // Keep the settings surface consistent with the restored state.
+        let (wallpaper_id, _) = crate::wallpapers::set(&self.preferences.wallpaper);
+        self.settings.wallpaper_index = crate::wallpapers::SETS
+            .iter()
+            .position(|(id, _)| *id == wallpaper_id)
+            .unwrap_or(0);
+        self.show_settings_toast("Backup restored", cx);
+        cx.notify();
     }
 }
 
@@ -411,5 +581,106 @@ mod tests {
         prefs.hide_media(key.clone());
         assert_eq!(prefs.restore_hidden_media(), 1);
         assert_eq!(prefs.hidden_media_count(), 0);
+    }
+
+    fn populated_preferences() -> Preferences {
+        use screenroom_core::library::{MediaKey, WatchlistItem};
+        use screenroom_core::tv_listings::CatalogKind;
+
+        let mut prefs = Preferences {
+            completed_onboarding: true,
+            compact_ui: true,
+            clock24: false,
+            glow: false,
+            reduce_motion: true,
+            graphics_backend: GraphicsBackend::Vulkan,
+            media_cache_bytes: 4_096,
+            wallpaper: "aurora".to_owned(),
+            preferred_initial_row: Some("favorites".to_owned()),
+            ..Preferences::default()
+        };
+        prefs.hide_listing("watch-next:1".into(), Some(1_000));
+        prefs.add_to_watchlist(WatchlistItem::Tmdb {
+            kind: CatalogKind::Movie,
+            tmdb_id: 693134,
+            title: "Dune: Part Two".into(),
+            year: Some(2024),
+            backdrop_path: None,
+            card_backdrop_path: None,
+            poster_path: None,
+            overview: None,
+            saved_at: 1,
+        });
+        prefs.hide_media(MediaKey::youtube("Way9Dexny3w").unwrap());
+        prefs
+    }
+
+    #[test]
+    fn backup_snapshot_conversion_round_trips_stored_preferences() {
+        let stored = StoredPreferences::from_preferences(&populated_preferences());
+
+        // Straight JSON round-trip through the core backup snapshot type.
+        let json = serde_json::to_string(&stored).unwrap();
+        let snapshot: screenroom_core::backup::StoredPreferencesSnapshot =
+            serde_json::from_str(&json).unwrap();
+        let restored: StoredPreferences = snapshot.into();
+        assert_eq!(restored.into_preferences().rows.len(), stored.rows.len());
+
+        // The exhaustive From impls must agree with the serde view field for
+        // field, so a new field cannot silently drop out of backups.
+        let via_from: screenroom_core::backup::StoredPreferencesSnapshot = (&stored).into();
+        assert_eq!(
+            serde_json::to_value(&via_from).unwrap(),
+            serde_json::to_value(&stored).unwrap()
+        );
+    }
+
+    #[test]
+    fn backup_payload_round_trips_everything_and_rejects_tampering() {
+        use screenroom_core::backup::{BACKUP_SCHEMA_VERSION, parse_backup};
+
+        let mut prefs = populated_preferences();
+        let favorites = vec![
+            "com.stremio.one".to_owned(),
+            "org.smarttube.stable".to_owned(),
+        ];
+        let json = prefs.backup_payload(&favorites).unwrap();
+
+        let backup = parse_backup(&json).unwrap();
+        assert_eq!(backup.schema_version, BACKUP_SCHEMA_VERSION);
+        assert_eq!(backup.favorites, favorites);
+        assert_eq!(
+            backup.preferences.hidden_listings.get("watch-next:1"),
+            Some(&1_000)
+        );
+        assert_eq!(backup.preferences.graphics_backend, "vulkan");
+        assert_eq!(backup.library.watchlist.len(), 1);
+        assert_eq!(backup.library.hidden_media.len(), 1);
+
+        // Restoring into a fresh state reproduces the original preferences
+        // through the startup migration path.
+        let mut restored = Preferences::default();
+        let restored_favorites = restored.restored_from_backup(&json).unwrap();
+        assert_eq!(restored_favorites, favorites);
+        assert!(restored.completed_onboarding);
+        assert_eq!(restored.graphics_backend, GraphicsBackend::Vulkan);
+        assert_eq!(restored.wallpaper, "aurora");
+        assert_eq!(restored.rows, prefs.rows);
+        assert_eq!(restored.hidden_listings, prefs.hidden_listings);
+        assert_eq!(restored.library, prefs.library);
+
+        // A future schema version is reported as an actionable error instead
+        // of silently applying nothing or corrupting state.
+        let mut tampered: serde_json::Value = serde_json::from_str(&json).unwrap();
+        tampered["schemaVersion"] = serde_json::json!(BACKUP_SCHEMA_VERSION + 1);
+        let error = prefs
+            .restored_from_backup(&tampered.to_string())
+            .unwrap_err();
+        assert!(
+            error.contains("newer than this build"),
+            "unexpected error: {error}"
+        );
+        // Failed imports leave the live preferences untouched.
+        assert_eq!(prefs.graphics_backend, GraphicsBackend::Vulkan);
     }
 }

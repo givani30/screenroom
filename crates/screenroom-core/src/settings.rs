@@ -186,6 +186,8 @@ pub enum SettingsTarget {
     OverlayPermission,
     AccessibilityOverride,
     AndroidSettings,
+    BackupExport,
+    BackupImport,
     GraphicsBackend,
     ClearCache,
     // Credits

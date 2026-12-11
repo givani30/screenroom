@@ -18,6 +18,11 @@ pub enum HostEvent {
     Search,
     PackagesChanged,
     ListingsChanged,
+    /// The host finished writing the backup file (`true` = success).
+    BackupExported(bool),
+    /// The host read the picked backup file, or `None` when the user
+    /// cancelled or the file could not be read.
+    BackupImported(Option<String>),
 }
 
 static HOST_EVENTS: LazyLock<(
@@ -67,6 +72,37 @@ extern "system" fn Java_local_screenroom_HomeActivity_nativeListingsChanged(
     _activity: *mut std::ffi::c_void,
 ) {
     let _ = HOST_EVENTS.0.try_send(HostEvent::ListingsChanged);
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_local_screenroom_HomeActivity_nativeBackupExportFinished(
+    _env: *mut std::ffi::c_void,
+    _activity: *mut std::ffi::c_void,
+    success: jni::sys::jboolean,
+) {
+    let _ = HOST_EVENTS.0.try_send(HostEvent::BackupExported(success));
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_local_screenroom_HomeActivity_nativeBackupImportPayload(
+    _env: *mut std::ffi::c_void,
+    _activity: *mut std::ffi::c_void,
+    payload: jni::sys::jstring,
+) {
+    let payload = with_env(|env| {
+        if payload.is_null() {
+            return Ok(None);
+        }
+        let string = unsafe { jni::objects::JString::from_raw(env, payload) };
+        Ok(Some(
+            string
+                .try_to_string(env)
+                .map_err(|error| error.to_string())?,
+        ))
+    });
+    let _ = HOST_EVENTS
+        .0
+        .try_send(HostEvent::BackupImported(payload.ok().flatten()));
 }
 
 #[derive(Deserialize)]
@@ -338,7 +374,6 @@ pub fn launch_trailer(youtube_key: &str) {
 }
 
 static LIBRARY_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 pub fn save_preferences(settings: &crate::preferences::Preferences) {
     match serde_json::to_string(&crate::preferences::StoredPreferences::from_preferences(
         settings,
@@ -353,6 +388,19 @@ pub fn save_library_payload(payload: &str) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     send_string(jni_str!("saveLibrarySnapshot"), payload);
+}
+
+/// Hands a serialized backup document to the host, which asks the user where
+/// to save it via the SAF create-document picker and reports the outcome
+/// through `HostEvent::BackupExported`.
+pub fn begin_backup_export(payload: &str) {
+    send_string(jni_str!("beginBackupExport"), payload);
+}
+
+/// Asks the host to open the SAF open-document picker for a backup JSON file;
+/// the contents arrive through `HostEvent::BackupImported`.
+pub fn begin_backup_import() {
+    send_action(jni_str!("beginBackupImport"));
 }
 
 pub fn clear_media_cache() -> bool {
