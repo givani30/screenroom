@@ -1791,22 +1791,42 @@ impl Home {
                             .items_center()
                             .justify_center()
                             .when_some(self.app_artwork.get(&app.id), |tile, art| {
+                                // Banner art fills the 16:9 tile; square app
+                                // icons letterbox to a centered fit so they
+                                // are not stretched across the tile.
+                                let fit = if art.banner {
+                                    gpui::ObjectFit::Cover
+                                } else {
+                                    gpui::ObjectFit::Contain
+                                };
                                 tile.child(
                                     img(ImageSource::Image(art.image.clone()))
                                         .absolute()
                                         .inset_0()
                                         .size_full()
-                                        .object_fit(gpui::ObjectFit::Cover),
+                                        .object_fit(fit),
                                 )
                             })
                             .when(!has_banner, |tile| {
-                                tile.child(
+                                // Same bottom readability scrim the media
+                                // cards use, with the label anchored on it.
+                                tile.child(div().absolute().inset_0().bg(linear_gradient(
+                                    180.0,
+                                    linear_color_stop(rgba(0x0a0d1300), 0.42),
+                                    linear_color_stop(rgba(0x0a0d13d8), 1.0),
+                                )))
+                                .child(
                                     div()
-                                        .relative()
-                                        .px(rems(0.4))
+                                        .absolute()
+                                        .bottom(rems(0.25))
+                                        .w_full()
+                                        .px(rems(0.3))
                                         .text_size(rems(0.8125))
+                                        .line_height(rems(1.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(0xffffff))
+                                        .truncate()
+                                        .text_center()
                                         .child(app.label.clone()),
                                 )
                             })
