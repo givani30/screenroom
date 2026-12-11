@@ -13,6 +13,10 @@
             <action android:name="android.intent.action.MAIN"/>
             <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
         </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN"/>
+            <category android:name="android.intent.category.HOME"/>
+        </intent>
     </queries>
     <application android:label="${screenroomLabel}" android:icon="@mipmap/ic_screenroom"
         android:banner="@drawable/screenroom_tv_banner" android:allowBackup="false"
