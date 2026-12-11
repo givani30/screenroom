@@ -202,13 +202,13 @@ fn row_cache_prune_specs(
 }
 
 /// Whether a row's in-memory entries should suppress the disk-cache update a
-/// fetch just read for it. Keyed on the fetch state rather than on the
-/// entries themselves: after `invalidate_rows` (restore, reset, cache clear)
-/// stale entries can linger, but their fetch state is gone — a fresh disk
-/// cache must still re-emit the row so removed ids disappear from it.
+/// fetch just read for it. Only a row whose fetch state is `Loaded` suppresses
+/// it: after `invalidate_rows` (restore, reset, cache clear) stale entries can
+/// linger and a previously failed row has no usable entries, so in both cases
+/// a fresh disk cache must still re-emit the row.
 #[cfg(any(target_os = "android", test))]
 fn row_suppresses_cached_update(row_states: &HashMap<String, RowFetchState>, row_id: &str) -> bool {
-    row_states.contains_key(row_id)
+    matches!(row_states.get(row_id), Some(RowFetchState::Loaded(_)))
 }
 
 /// Which pass of `ensure_nearby_tmdb_rows` is running.
@@ -414,7 +414,14 @@ impl Catalog {
             let count = page.entries.len();
             self.rows.insert(row_id.to_owned(), page.entries);
             self.rebuild_index();
-            self.note_page_loaded(row_id, page.page, Some(page.total_pages));
+            // A page-1 response replaces the row, so pagination restarts at
+            // page 1: keeping the previous max (e.g. after a freshness
+            // refresh of a scrolled shelf) would make the next trailing
+            // prefetch skip pages 2..N — and once MAX_PAGES_PER_ROW had been
+            // reached, pagination could never resume.
+            let state = self.row_pages.entry(row_id.to_owned()).or_default();
+            state.loaded_pages = 1;
+            state.has_more = 1 < page.total_pages;
             return count;
         }
         let mut seen: HashSet<(Kind, u64)> = self
@@ -1167,8 +1174,17 @@ impl MatchTarget {
 #[cfg(target_os = "android")]
 static MATCH_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Highest match-cache revision handed to the disk save guarded by
+/// `MATCH_SAVE_LOCK`. A detached save whose revision is not newer than this
+/// is skipped, so a slow save cannot overwrite a newer snapshot with an
+/// older one. Reset together with the in-memory cache, whose revision
+/// counter restarts from zero.
+#[cfg(target_os = "android")]
+static MATCH_SAVE_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[cfg(target_os = "android")]
 pub(crate) fn reset_match_cache() {
+    MATCH_SAVE_REVISION.store(0, std::sync::atomic::Ordering::Release);
     if let Ok(mut guard) = MATCH_CACHE.try_lock() {
         *guard = Some(MatchCache::default());
         return;
@@ -1297,15 +1313,27 @@ impl Home {
                 let mut guard = MATCH_CACHE.lock().await;
                 let cache = guard.as_mut()?;
                 cache.record(&query, client.language(), now, result.clone());
-                serde_json::to_string(cache).ok()
+                let revision = cache.revision();
+                serde_json::to_string(cache)
+                    .ok()
+                    .map(|payload| (payload, revision))
             };
-            if let Some(payload) = payload {
+            if let Some((payload, revision)) = payload {
                 // Run detached so focus changes cannot cancel a pending disk save
                 // after the in-memory cache was mutated.
                 tokio::task::spawn_blocking(move || {
                     let _save_guard = MATCH_SAVE_LOCK
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    // Claim the revision before writing: the write itself runs
+                    // under the same lock, so a save that is not newer than one
+                    // already claimed (or completed) is dropped instead of
+                    // overwriting a newer snapshot with an older one.
+                    if MATCH_SAVE_REVISION.fetch_max(revision, std::sync::atomic::Ordering::AcqRel)
+                        >= revision
+                    {
+                        return;
+                    }
                     android::save_catalog_matches(&payload);
                 });
             }
@@ -1645,6 +1673,40 @@ mod tests {
         // (its in-memory entries are already current).
         let loaded = HashMap::from([("row".to_string(), RowFetchState::Loaded(Instant::now()))]);
         assert!(row_suppresses_cached_update(&loaded, "row"));
+    }
+
+    #[test]
+    fn page_one_refresh_resets_pagination_progress() {
+        let mut catalog = Catalog::default();
+        catalog.apply_row_page("row", sample_page(1, 500, &[1, 2, 3]));
+        catalog.apply_row_page("row", sample_page(2, 500, &[4]));
+        assert_eq!(catalog.next_pending_page("row"), Some(3));
+
+        // A freshness refresh replaces the row with the page-1 snapshot:
+        // pagination must restart from scratch, or the next prefetch would
+        // resume from the old page counter and skip pages 2..N.
+        catalog.apply_row_page("row", sample_page(1, 500, &[1, 2, 3]));
+        assert_eq!(entry_ids(&catalog, "row"), vec![1, 2, 3]);
+        assert_eq!(catalog.next_pending_page("row"), Some(2));
+
+        // With the pre-refresh state (loaded_pages already at the max), the
+        // next prefetch used to come back empty and pagination died.
+        assert_eq!(
+            catalog.apply_row_page("row", sample_page(2, 500, &[4, 5])),
+            2
+        );
+        assert_eq!(entry_ids(&catalog, "row"), vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn failed_row_accepts_fresh_cache_data() {
+        let mut catalog = Catalog::default();
+        // A row that already failed its fetch still accepts fresh disk-cache
+        // data on retry: suppressing it would leave the row empty until the
+        // next full refresh.
+        let failed = HashMap::from([("row".to_string(), RowFetchState::Failed(Instant::now()))]);
+        assert!(!row_suppresses_cached_update(&failed, "row"));
+        assert!(catalog.row_entries("row").is_empty());
     }
 
     fn sample_nearby_rows(count: usize) -> Vec<(usize, String, TmdbRowSpec)> {
