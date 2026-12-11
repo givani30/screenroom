@@ -24,12 +24,16 @@ use crate::{
     },
 };
 
-pub(crate) struct PaneBuilder<E = gpui::AnyElement> {
+/// Builds a scrollable pane's children while recording which child index each
+/// focus target maps to. Generic over both the element type and the target key
+/// so non-settings panes (e.g. onboarding) can use their own target enum
+/// instead of borrowing [`SettingsTarget`] variants.
+pub(crate) struct PaneBuilder<E = gpui::AnyElement, K = SettingsTarget> {
     children: Vec<E>,
-    targets: Vec<(SettingsTarget, usize)>,
+    targets: Vec<(K, usize)>,
 }
 
-impl<E> PaneBuilder<E> {
+impl<E, K> PaneBuilder<E, K> {
     pub(crate) fn new() -> Self {
         Self {
             children: Vec::new(),
@@ -41,13 +45,22 @@ impl<E> PaneBuilder<E> {
         self.children.push(child);
     }
 
-    pub(crate) fn push_target(&mut self, target: SettingsTarget, child: E) {
+    pub(crate) fn push_target(&mut self, target: K, child: E) {
         let index = self.children.len();
         self.children.push(child);
         self.targets.push((target, index));
     }
 
-    pub(crate) fn finish(self) -> (Vec<E>, Vec<(SettingsTarget, usize)>) {
+    /// Pushes one child that multiple focus targets map to (e.g. an action bar
+    /// containing several buttons).
+    pub(crate) fn push_targets(&mut self, targets: impl IntoIterator<Item = K>, child: E) {
+        let index = self.children.len();
+        self.children.push(child);
+        self.targets
+            .extend(targets.into_iter().map(|target| (target, index)));
+    }
+
+    pub(crate) fn finish(self) -> (Vec<E>, Vec<(K, usize)>) {
         (self.children, self.targets)
     }
 }
